@@ -1,0 +1,8 @@
+[package]
+name = "shhh-core"
+description = "Channel-agnostic model for Shhh: threads, messages, and the sources that feed them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

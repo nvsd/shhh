@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/shhh-core", "crates/shhh-app"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+shhh-core = { path = "crates/shhh-core" }
+# Rune is pre-release: pin a `dev` revision (dev is never rewritten).
+rune = { git = "https://github.com/anomalyco/rune", rev = "f20a4e3ec6ab1729db23ede1e30fa680e4575c6d" }

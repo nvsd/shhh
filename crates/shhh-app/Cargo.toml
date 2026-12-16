@@ -1,0 +1,15 @@
+[package]
+name = "shhh-app"
+description = "Shhh desktop app: one inbox for every way you communicate, built with Rune."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "shhh"
+
+[[bin]]
+name = "shhh"
+path = "src/main.rs"
+
+[dependencies]
+shhh-core.workspace = true
+rune = { workspace = true, default-features = true }

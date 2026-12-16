@@ -2013,7 +2013,13 @@ dependencies = [
 name = "shhh-gm"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
  "shhh-core",
+ "shhh-sync",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

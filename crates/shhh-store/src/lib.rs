@@ -1,0 +1,1188 @@
+//! Shhh's local database, the single source of truth every screen reads.
+//!
+//! One SQLite file (encrypted with SQLCipher when the `sqlcipher` feature is on, with a key the
+//! app keeps in the keychain), WAL mode, numbered migrations, and an FTS5 index over message
+//! text kept in step by triggers. Attachments live beside it in `blobs/<sha256>`.
+//!
+//! Only the sync engine's writer task calls [`Store::apply`] and the outbox methods; readers
+//! open their own [`Store`] on the same file.
+
+#![forbid(unsafe_code)]
+
+mod schema;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use shhh_core::event::{Envelope, Event, MessageUpsert, ThreadUpsert};
+use shhh_core::model::{
+    Account, AccountId, AccountState, HistoryTurn, MessageId, MessageStatus, Part, Participant,
+    Reaction, ThreadKind, plain_text,
+};
+use shhh_core::{Channel, ThreadId, now_unix};
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("the database key is wrong or the file is not a Shhh database")]
+    BadKey,
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// What one [`Store::apply`] changed, so the UI re-reads only those rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub threads: BTreeSet<ThreadId>,
+    pub accounts: BTreeSet<AccountId>,
+    /// Threads removed outright.
+    pub gone: BTreeSet<ThreadId>,
+    /// Typing indicators, which are not stored.
+    pub typing: Vec<(ThreadId, String)>,
+    /// Secrets to write to the keychain. Never stored here.
+    pub secrets: Vec<(AccountId, Vec<u8>)>,
+    /// Incoming messages that are new and unread, for notifications.
+    pub fresh: Vec<MessageId>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.threads.is_empty()
+            && self.accounts.is_empty()
+            && self.gone.is_empty()
+            && self.typing.is_empty()
+            && self.secrets.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Changes) {
+        self.threads.extend(other.threads);
+        self.accounts.extend(other.accounts);
+        self.gone.extend(other.gone);
+        self.typing.extend(other.typing);
+        self.secrets.extend(other.secrets);
+        self.fresh.extend(other.fresh);
+    }
+}
+
+/// A row of the thread list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSummary {
+    pub id: ThreadId,
+    pub account: AccountId,
+    pub remote_id: String,
+    pub channel: Channel,
+    pub kind: ThreadKind,
+    pub title: String,
+    pub subtitle: String,
+    pub unread: u32,
+    pub pinned: bool,
+    pub muted: bool,
+    pub last_activity: u64,
+    pub preview: String,
+    pub preview_from_me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub id: MessageId,
+    pub thread: ThreadId,
+    pub remote_id: String,
+    pub local_id: Option<String>,
+    pub sender: Option<String>,
+    pub sender_name: String,
+    pub from_me: bool,
+    pub sent_at: u64,
+    pub text: String,
+    pub parts: Vec<Part>,
+    pub status: MessageStatus,
+    pub edited_at: Option<u64>,
+    pub reply_to: Option<String>,
+    pub reactions: Vec<Reaction>,
+    pub ai: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub message: MessageId,
+    pub thread: ThreadId,
+    pub thread_title: String,
+    pub channel: Channel,
+    pub sender_name: String,
+    pub from_me: bool,
+    pub sent_at: u64,
+    /// Matched text with the hit wrapped in `[` `]`.
+    pub snippet: String,
+}
+
+/// An outbox row ready to hand to its connector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxItem {
+    pub local_id: String,
+    pub account: AccountId,
+    pub thread: ThreadId,
+    pub remote_thread: String,
+    pub body: String,
+    pub reply_to: Option<String>,
+    pub attempts: u32,
+}
+
+/// Which threads the list shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboxQuery {
+    pub unread_only: bool,
+    pub channel: Option<Channel>,
+    pub account: Option<AccountId>,
+    /// Free text matched against titles, subtitles, participants and message text.
+    pub text: String,
+    pub limit: u32,
+    /// Skip this many rows (paging).
+    pub offset: u32,
+}
+
+pub struct Store {
+    conn: Connection,
+    blobs: Option<PathBuf>,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database at `path`, with `blobs/` beside it. With the
+    /// `sqlcipher` feature, `key` encrypts it; pass the same key every time.
+    pub fn open(path: &Path, key: Option<&[u8]>) -> Result<Store> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        let blobs = path.with_file_name("blobs");
+        let mut store = Store {
+            conn,
+            blobs: Some(blobs),
+        };
+        store.init(key)?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Store> {
+        let mut store = Store {
+            conn: Connection::open_in_memory()?,
+            blobs: None,
+        };
+        store.init(None)?;
+        Ok(store)
+    }
+
+    fn init(&mut self, key: Option<&[u8]>) -> Result<()> {
+        if let Some(key) = key {
+            if cfg!(feature = "sqlcipher") {
+                let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                self.conn
+                    .execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))?;
+            }
+        }
+        // A wrong key shows up on the first real read.
+        if self
+            .conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .is_err()
+        {
+            return Err(StoreError::BadKey);
+        }
+        self.conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        self.migrate()
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        for (i, sql) in schema::MIGRATIONS.iter().enumerate().skip(version as usize) {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", i + 1))?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    // ---- accounts ------------------------------------------------------------------------
+
+    /// Adds an account or updates its label and handle (signing in again to the same address).
+    pub fn upsert_account(&self, a: &Account) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO accounts (id, channel, label, handle, state, state_detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET label = ?3, handle = ?4, state = ?5, state_detail = ?6",
+            params![
+                a.id.0,
+                a.channel.key(),
+                a.label,
+                a.handle,
+                a.state.key(),
+                a.state.detail(),
+                now_unix() as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, channel, label, handle, state, state_detail FROM accounts
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Account {
+                id: AccountId(r.get(0)?),
+                channel: Channel::from_key(&r.get::<_, String>(1)?).unwrap_or(Channel::Other),
+                label: r.get(2)?,
+                handle: r.get(3)?,
+                state: AccountState::from_parts(&r.get::<_, String>(4)?, r.get(5)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn account(&self, id: &AccountId) -> Result<Option<Account>> {
+        Ok(self.accounts()?.into_iter().find(|a| &a.id == id))
+    }
+
+    pub fn set_account_state(&self, id: &AccountId, state: &AccountState) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET state = ?2, state_detail = ?3 WHERE id = ?1",
+            params![id.0, state.key(), state.detail()],
+        )?;
+        Ok(())
+    }
+
+    /// Removes an account and, through foreign keys, all its threads and messages.
+    pub fn remove_account(&self, id: &AccountId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM accounts WHERE id = ?1", params![id.0])?;
+        Ok(())
+    }
+
+    pub fn cursor(&self, id: &AccountId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT cursor FROM accounts WHERE id = ?1", params![id.0], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    // ---- applying events -----------------------------------------------------------------
+
+    /// Applies a batch of connector events in one transaction. Upserts by remote id, so a
+    /// replayed or duplicated event changes nothing.
+    pub fn apply(&mut self, batch: &[Envelope]) -> Result<Changes> {
+        let mut changes = Changes::default();
+        let tx = self.conn.transaction()?;
+        for env in batch {
+            apply_one(&tx, env, &mut changes)?;
+        }
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    // ---- outbox --------------------------------------------------------------------------
+
+    /// Writes a pending message and its outbox row. Returns the outbox id and the message id
+    /// the UI shows at once (in quieter ink until it is sent).
+    pub fn enqueue_send(
+        &mut self,
+        thread: &ThreadId,
+        body: &str,
+        reply_to: Option<&str>,
+    ) -> Result<(String, MessageId)> {
+        let (account, _) = thread
+            .split()
+            .ok_or_else(|| StoreError::NotFound(thread.0.clone()))?;
+        let local = shhh_core::local_id();
+        let remote = format!("local:{local}");
+        let id = MessageId::scoped(&account, &remote);
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM threads WHERE id = ?1", params![thread.0], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(StoreError::NotFound(thread.0.clone()));
+        }
+        let parts = serde_json::to_string(&[Part::text(body)]).unwrap_or_default();
+        tx.execute(
+            "INSERT INTO messages (id, account_id, thread_id, remote_id, local_id, sender_name,
+                 from_me, sent_at, body_text, parts, status, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', 1, ?6, ?7, ?8, 'pending', ?9)",
+            params![id.0, account.0, thread.0, remote, local, now as i64, body, parts, reply_to],
+        )?;
+        tx.execute(
+            "INSERT INTO outbox (local_id, account_id, thread_id, body, reply_to, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![local, account.0, thread.0, body, reply_to, now as i64],
+        )?;
+        bump_thread(&tx, &thread.0, now, body, true)?;
+        tx.execute(
+            "UPDATE threads SET unread = 0, read_at = max(read_at, ?2) WHERE id = ?1",
+            params![thread.0, now as i64],
+        )?;
+        tx.execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
+        tx.commit()?;
+        Ok((local, id))
+    }
+
+    /// Queued sends, oldest first, and marks them in flight.
+    pub fn take_outbox(&mut self, limit: u32) -> Result<Vec<OutboxItem>> {
+        let tx = self.conn.transaction()?;
+        let items = {
+            let mut stmt = tx.prepare(
+                "SELECT o.local_id, o.account_id, o.thread_id, t.remote_id, o.body, o.reply_to,
+                        o.attempts
+                 FROM outbox o JOIN threads t ON t.id = o.thread_id
+                 WHERE o.state = 'queued' ORDER BY o.created_at, o.local_id LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit], |r| {
+                Ok(OutboxItem {
+                    local_id: r.get(0)?,
+                    account: AccountId(r.get(1)?),
+                    thread: ThreadId(r.get(2)?),
+                    remote_thread: r.get(3)?,
+                    body: r.get(4)?,
+                    reply_to: r.get(5)?,
+                    attempts: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for it in &items {
+            tx.execute(
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE local_id = ?1",
+                params![it.local_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(items)
+    }
+
+    /// The network took it: drop the outbox row and mark the message sent (with its real id).
+    pub fn mark_sent(
+        &mut self,
+        local_id: &str,
+        remote_id: Option<&str>,
+        sent_at: u64,
+    ) -> Result<Option<ThreadId>> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, account_id, thread_id FROM messages WHERE local_id = ?1",
+                params![local_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM outbox WHERE local_id = ?1", params![local_id])?;
+        let Some((id, account, thread)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        // The echo may already have arrived under the real id; then it owns that id.
+        let taken = remote_id.is_some_and(|rid| {
+            tx.query_row(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2 AND id != ?3",
+                params![account, rid, id],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+        });
+        match remote_id {
+            Some(rid) if !taken => {
+                let new_id = MessageId::scoped(&AccountId(account), rid);
+                tx.execute(
+                    "UPDATE messages SET id = ?2, remote_id = ?3, status = 'sent',
+                         status_detail = NULL, sent_at = ?4 WHERE id = ?1",
+                    params![id, new_id.0, rid, sent_at as i64],
+                )?;
+            }
+            Some(_) => {
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE messages SET status = 'sent', status_detail = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(ThreadId(thread)))
+    }
+
+    /// The send failed. With `retry`, it goes back in the queue; otherwise the message shows
+    /// red with `reason` and waits for a retry tap ([`Store::retry_send`]).
+    pub fn mark_send_failed(
+        &mut self,
+        local_id: &str,
+        reason: &str,
+        retry: bool,
+    ) -> Result<Option<ThreadId>> {
+        let state = if retry { "queued" } else { "failed" };
+        self.conn.execute(
+            "UPDATE outbox SET state = ?2 WHERE local_id = ?1",
+            params![local_id, state],
+        )?;
+        if !retry {
+            self.conn.execute(
+                "UPDATE messages SET status = 'failed', status_detail = ?2 WHERE local_id = ?1",
+                params![local_id, reason],
+            )?;
+        }
+        self.thread_of_local(local_id)
+    }
+
+    /// Puts a failed send back in the queue.
+    pub fn retry_send(&mut self, local_id: &str) -> Result<Option<ThreadId>> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'queued' WHERE local_id = ?1",
+            params![local_id],
+        )?;
+        self.conn.execute(
+            "UPDATE messages SET status = 'pending', status_detail = NULL WHERE local_id = ?1",
+            params![local_id],
+        )?;
+        self.thread_of_local(local_id)
+    }
+
+    /// After a crash, sends that were in flight go back in the queue.
+    pub fn requeue_in_flight(&self) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("UPDATE outbox SET state = 'queued' WHERE state = 'sending'", [])?)
+    }
+
+    fn thread_of_local(&self, local_id: &str) -> Result<Option<ThreadId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE local_id = ?1",
+                params![local_id],
+                |r| r.get(0).map(ThreadId),
+            )
+            .optional()?)
+    }
+
+    // ---- reading -------------------------------------------------------------------------
+
+    pub fn inbox(&self, q: &InboxQuery) -> Result<Vec<ThreadSummary>> {
+        let mut sql = String::from(
+            "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
+                    t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me
+             FROM threads t WHERE 1 = 1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if q.unread_only {
+            sql.push_str(" AND t.unread > 0");
+        }
+        if let Some(c) = q.channel {
+            sql.push_str(" AND t.channel = ?");
+            args.push(c.key().to_owned().into());
+        }
+        if let Some(a) = &q.account {
+            sql.push_str(" AND t.account_id = ?");
+            args.push(a.0.clone().into());
+        }
+        let text = q.text.trim();
+        if !text.is_empty() {
+            let like = format!("%{}%", text.replace('%', "\\%").replace('_', "\\_"));
+            sql.push_str(
+                " AND (t.title LIKE ? ESCAPE '\\' OR t.subtitle LIKE ? ESCAPE '\\'
+                   OR EXISTS (SELECT 1 FROM participants p WHERE p.thread_id = t.id
+                              AND (p.name LIKE ? ESCAPE '\\' OR p.handle LIKE ? ESCAPE '\\'))",
+            );
+            for _ in 0..4 {
+                args.push(like.clone().into());
+            }
+            if let Some(fts) = fts_query(text) {
+                sql.push_str(
+                    " OR t.id IN (SELECT m.thread_id FROM messages_fts f
+                                  JOIN messages m ON m.seq = f.rowid
+                                  WHERE messages_fts MATCH ?)",
+                );
+                args.push(fts.into());
+            }
+            sql.push(')');
+        }
+        sql.push_str(" ORDER BY t.pinned DESC, t.last_activity DESC, t.id LIMIT ? OFFSET ?");
+        args.push(i64::from(if q.limit == 0 { 200 } else { q.limit }).into());
+        args.push(i64::from(q.offset).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), summary_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn thread(&self, id: &ThreadId) -> Result<Option<ThreadSummary>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
+                        t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me
+                 FROM threads t WHERE t.id = ?1",
+                params![id.0],
+                summary_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn participants(&self, thread: &ThreadId) -> Result<Vec<Participant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_id, name, handle, is_me FROM participants WHERE thread_id = ?1
+             ORDER BY is_me, name",
+        )?;
+        let rows = stmt.query_map(params![thread.0], |r| {
+            Ok(Participant {
+                remote_id: r.get(0)?,
+                name: r.get(1)?,
+                handle: r.get(2)?,
+                is_me: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The latest `limit` messages before `before` (unix seconds; `None` for the newest),
+    /// returned oldest first.
+    pub fn messages(
+        &self,
+        thread: &ThreadId,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, thread_id, remote_id, local_id, sender_id, sender_name, from_me, sent_at,
+                    body_text, parts, status, status_detail, edited_at, reply_to, reactions, ai
+             FROM messages WHERE thread_id = ?1 AND sent_at < ?2
+             ORDER BY sent_at DESC, seq DESC LIMIT ?3",
+        )?;
+        let before = before.map_or(i64::MAX, |b| b as i64);
+        let mut rows = stmt
+            .query_map(params![thread.0, before, limit], message_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, thread_id, remote_id, local_id, sender_id, sender_name, from_me,
+                        sent_at, body_text, parts, status, status_detail, edited_at, reply_to,
+                        reactions, ai
+                 FROM messages WHERE id = ?1",
+                params![id.0],
+                message_from_row,
+            )
+            .optional()?)
+    }
+
+    /// The last `n` turns of a thread as plain text, oldest first, for AI providers.
+    pub fn history(&self, thread: &ThreadId, n: u32) -> Result<Vec<HistoryTurn>> {
+        Ok(self
+            .messages(thread, None, n)?
+            .into_iter()
+            .filter(|m| !matches!(m.status, MessageStatus::Failed(_)))
+            .map(|m| HistoryTurn {
+                from_me: m.from_me,
+                author: if m.from_me { "Me".into() } else { m.sender_name },
+                text: m.text,
+                sent_at: m.sent_at,
+            })
+            .collect())
+    }
+
+    /// Full-text search across every account, best matches first.
+    pub fn search(&self, text: &str, limit: u32) -> Result<Vec<SearchHit>> {
+        let Some(fts) = fts_query(text) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.thread_id, t.title, t.channel, m.sender_name, m.from_me, m.sent_at,
+                    snippet(messages_fts, 0, '[', ']', '…', 12)
+             FROM messages_fts f
+             JOIN messages m ON m.seq = f.rowid
+             JOIN threads t ON t.id = m.thread_id
+             WHERE messages_fts MATCH ?1
+             ORDER BY bm25(messages_fts), m.sent_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts, limit], |r| {
+            Ok(SearchHit {
+                message: MessageId(r.get(0)?),
+                thread: ThreadId(r.get(1)?),
+                thread_title: r.get(2)?,
+                channel: Channel::from_key(&r.get::<_, String>(3)?).unwrap_or(Channel::Other),
+                sender_name: r.get(4)?,
+                from_me: r.get(5)?,
+                sent_at: r.get::<_, i64>(6)? as u64,
+                snippet: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks a thread read here. Returns its remote id and the remote id of its newest message,
+    /// for the connector's `mark_read`.
+    pub fn mark_read(&self, thread: &ThreadId) -> Result<Option<(String, String)>> {
+        let newest: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT remote_id, sent_at FROM messages WHERE thread_id = ?1
+                 AND remote_id NOT LIKE 'local:%' ORDER BY sent_at DESC, seq DESC LIMIT 1",
+                params![thread.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        self.conn.execute(
+            "UPDATE threads SET unread = 0, read_at = max(read_at, ?2) WHERE id = ?1",
+            params![thread.0, newest.as_ref().map_or(0, |n| n.1)],
+        )?;
+        let remote: Option<String> = self
+            .conn
+            .query_row("SELECT remote_id FROM threads WHERE id = ?1", params![thread.0], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(remote.zip(newest.map(|n| n.0)))
+    }
+
+    pub fn set_pinned(&self, thread: &ThreadId, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET pinned = ?2 WHERE id = ?1",
+            params![thread.0, pinned],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_draft(&self, thread: &ThreadId, body: &str, ai: bool) -> Result<()> {
+        if body.is_empty() {
+            self.conn
+                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO drafts (thread_id, body, ai) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3",
+                params![thread.0, body, ai],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The saved draft and whether an AI wrote it.
+    pub fn draft(&self, thread: &ThreadId) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT body, ai FROM drafts WHERE thread_id = ?1",
+                params![thread.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// The store in the shape today's UI renders: threads with their latest messages.
+    pub fn core_threads(&self, limit: u32, messages_per_thread: u32) -> Result<Vec<shhh_core::Thread>> {
+        let summaries = self.inbox(&InboxQuery {
+            limit,
+            ..Default::default()
+        })?;
+        let mut out = Vec::with_capacity(summaries.len());
+        for s in summaries {
+            let messages = self
+                .messages(&s.id, None, messages_per_thread)?
+                .into_iter()
+                .map(|m| shhh_core::Message {
+                    id: m.id.0,
+                    author: if m.from_me { "You".into() } else { m.sender_name },
+                    from_me: m.from_me,
+                    body: m.text,
+                    sent_at: m.sent_at,
+                })
+                .collect();
+            out.push(shhh_core::Thread {
+                id: s.id,
+                channel: s.channel,
+                title: s.title,
+                subtitle: s.subtitle,
+                messages,
+                unread: s.unread,
+                pinned: s.pinned,
+            });
+        }
+        Ok(out)
+    }
+
+    // ---- blobs ---------------------------------------------------------------------------
+
+    /// Writes bytes once to `blobs/<sha256>` and returns the hash.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
+        let hash: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if let Some(dir) = &self.blobs {
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join(&hash);
+            if !path.exists() {
+                let tmp = dir.join(format!("{hash}.tmp"));
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(tmp, path)?;
+            }
+        }
+        Ok(hash)
+    }
+
+    pub fn blob_path(&self, sha256: &str) -> Option<PathBuf> {
+        let p = self.blobs.as_ref()?.join(sha256);
+        p.exists().then_some(p)
+    }
+}
+
+fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
+    Ok(ThreadSummary {
+        id: ThreadId(r.get(0)?),
+        account: AccountId(r.get(1)?),
+        remote_id: r.get(2)?,
+        channel: Channel::from_key(&r.get::<_, String>(3)?).unwrap_or(Channel::Other),
+        kind: ThreadKind::from_key(&r.get::<_, String>(4)?),
+        title: r.get(5)?,
+        subtitle: r.get(6)?,
+        unread: r.get(7)?,
+        pinned: r.get(8)?,
+        muted: r.get(9)?,
+        last_activity: r.get::<_, i64>(10)? as u64,
+        preview: r.get(11)?,
+        preview_from_me: r.get(12)?,
+    })
+}
+
+fn message_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let parts: String = r.get(9)?;
+    let reactions: String = r.get(14)?;
+    Ok(StoredMessage {
+        id: MessageId(r.get(0)?),
+        thread: ThreadId(r.get(1)?),
+        remote_id: r.get(2)?,
+        local_id: r.get(3)?,
+        sender: r.get(4)?,
+        sender_name: r.get(5)?,
+        from_me: r.get(6)?,
+        sent_at: r.get::<_, i64>(7)? as u64,
+        text: r.get(8)?,
+        parts: serde_json::from_str(&parts).unwrap_or_default(),
+        status: MessageStatus::from_parts(&r.get::<_, String>(10)?, r.get(11)?),
+        edited_at: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+        reply_to: r.get(13)?,
+        reactions: serde_json::from_str(&reactions).unwrap_or_default(),
+        ai: r.get(15)?,
+    })
+}
+
+/// Turns what someone typed into an FTS5 query: every word must appear, the last as a prefix
+/// (so results come while typing). Quotes keep operators in the input from meaning anything.
+fn fts_query(text: &str) -> Option<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '@' && c != '.')
+        .map(|w| w.trim_matches(|c: char| c == '\'' || c == '.'))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{}\"", w.replace('"', "")))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let mut q = words.join(" ");
+    q.push('*');
+    Some(q)
+}
+
+fn account_channel(tx: &Transaction<'_>, account: &AccountId) -> rusqlite::Result<Channel> {
+    let key: Option<String> = tx
+        .query_row(
+            "SELECT channel FROM accounts WHERE id = ?1",
+            params![account.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(key
+        .and_then(|k| Channel::from_key(&k))
+        .or_else(|| account.channel())
+        .unwrap_or(Channel::Other))
+}
+
+/// Makes sure the account row exists (events can arrive for an account the engine added but
+/// whose row a test skipped).
+fn ensure_account(tx: &Transaction<'_>, account: &AccountId) -> rusqlite::Result<()> {
+    let channel = account.channel().unwrap_or(Channel::Other);
+    tx.execute(
+        "INSERT OR IGNORE INTO accounts (id, channel, label, handle, created_at)
+         VALUES (?1, ?2, ?3, ?3, ?4)",
+        params![account.0, channel.key(), account.who(), now_unix() as i64],
+    )?;
+    Ok(())
+}
+
+fn apply_one(tx: &Transaction<'_>, env: &Envelope, ch: &mut Changes) -> Result<()> {
+    let account = &env.account;
+    match &env.event {
+        Event::Account { state } => {
+            ensure_account(tx, account)?;
+            tx.execute(
+                "UPDATE accounts SET state = ?2, state_detail = ?3 WHERE id = ?1",
+                params![account.0, state.key(), state.detail()],
+            )?;
+            ch.accounts.insert(account.clone());
+        }
+        Event::Profile { label, handle } => {
+            ensure_account(tx, account)?;
+            tx.execute(
+                "UPDATE accounts SET label = coalesce(?2, label), handle = coalesce(?3, handle)
+                 WHERE id = ?1",
+                params![account.0, label, handle],
+            )?;
+            ch.accounts.insert(account.clone());
+        }
+        Event::Cursor { cursor } => {
+            ensure_account(tx, account)?;
+            tx.execute(
+                "UPDATE accounts SET cursor = ?2 WHERE id = ?1",
+                params![account.0, cursor],
+            )?;
+        }
+        Event::Secret { secret } => ch.secrets.push((account.clone(), secret.clone())),
+        Event::Thread(t) => {
+            ensure_account(tx, account)?;
+            upsert_thread(tx, account, t)?;
+            ch.threads.insert(ThreadId::scoped(account, &t.remote_id));
+        }
+        Event::ThreadGone { thread } => {
+            let id = ThreadId::scoped(account, thread);
+            tx.execute("DELETE FROM threads WHERE id = ?1", params![id.0])?;
+            ch.gone.insert(id);
+        }
+        Event::Message(m) => {
+            ensure_account(tx, account)?;
+            let thread = ThreadId::scoped(account, &m.thread);
+            if let Some(fresh) = upsert_message(tx, account, &thread, m)? {
+                ch.fresh.push(fresh);
+            }
+            ch.threads.insert(thread);
+        }
+        Event::MessageGone { thread, message } => {
+            let id = MessageId::scoped(account, message);
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![id.0])?;
+            let thread = ThreadId::scoped(account, thread);
+            refresh_preview(tx, &thread.0)?;
+            ch.threads.insert(thread);
+        }
+        Event::Read {
+            thread,
+            up_to,
+            by_me,
+        } => {
+            let tid = ThreadId::scoped(account, thread);
+            if *by_me {
+                let at: Option<i64> = match up_to {
+                    Some(r) => tx
+                        .query_row(
+                            "SELECT sent_at FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                            params![account.0, r],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                    None => None,
+                };
+                let at = at.unwrap_or(i64::MAX);
+                tx.execute(
+                    "UPDATE threads SET read_at = max(read_at, min(?2, last_activity)),
+                         unread = (SELECT count(*) FROM messages m WHERE m.thread_id = ?1
+                                   AND m.from_me = 0 AND m.sent_at > ?2)
+                     WHERE id = ?1",
+                    params![tid.0, at],
+                )?;
+            } else if let Some(r) = up_to {
+                // They read ours: everything of mine up to that point shows as read.
+                let at: Option<i64> = tx
+                    .query_row(
+                        "SELECT sent_at FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                        params![account.0, r],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(at) = at {
+                    tx.execute(
+                        "UPDATE messages SET status = 'read' WHERE thread_id = ?1 AND from_me = 1
+                         AND sent_at <= ?2 AND status IN ('sent', 'delivered')",
+                        params![tid.0, at],
+                    )?;
+                }
+            }
+            ch.threads.insert(tid);
+        }
+        Event::Typing { thread, who } => {
+            ch.typing.push((ThreadId::scoped(account, thread), who.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_thread(tx: &Transaction<'_>, account: &AccountId, t: &ThreadUpsert) -> rusqlite::Result<()> {
+    let id = ThreadId::scoped(account, &t.remote_id);
+    let channel = t.channel_hint.map_or_else(|| account_channel(tx, account), Ok)?;
+    tx.execute(
+        "INSERT INTO threads (id, account_id, remote_id, channel, kind, title, subtitle, unread,
+                              pinned, muted, last_activity)
+         VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, ''), coalesce(?7, ''), coalesce(?8, 0),
+                 coalesce(?9, 0), coalesce(?10, 0), coalesce(?11, 0))
+         ON CONFLICT (id) DO UPDATE SET
+             channel = ?4,
+             kind = ?5,
+             title = coalesce(?6, title),
+             subtitle = coalesce(?7, subtitle),
+             unread = coalesce(?8, unread),
+             pinned = coalesce(?9, pinned),
+             muted = coalesce(?10, muted),
+             last_activity = max(last_activity, coalesce(?11, 0))",
+        params![
+            id.0,
+            account.0,
+            t.remote_id,
+            channel.key(),
+            t.kind.key(),
+            t.title,
+            t.subtitle,
+            t.unread,
+            t.pinned,
+            t.muted,
+            t.last_activity.map(|v| v as i64),
+        ],
+    )?;
+    if !t.participants.is_empty() {
+        tx.execute("DELETE FROM participants WHERE thread_id = ?1", params![id.0])?;
+        for p in &t.participants {
+            tx.execute(
+                "INSERT OR REPLACE INTO participants (thread_id, remote_id, name, handle, is_me)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id.0, p.remote_id, p.name, p.handle, p.is_me],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Inserts or updates a message. Returns its id when it is new and unread.
+fn upsert_message(
+    tx: &Transaction<'_>,
+    account: &AccountId,
+    thread: &ThreadId,
+    m: &MessageUpsert,
+) -> rusqlite::Result<Option<MessageId>> {
+    // A message can arrive before its thread (Discord DMs, an email in a new thread).
+    let thread_exists = tx
+        .query_row("SELECT 1 FROM threads WHERE id = ?1", params![thread.0], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !thread_exists {
+        let channel = account_channel(tx, account)?;
+        let kind = match channel {
+            Channel::Email => ThreadKind::EmailThread,
+            Channel::Ai => ThreadKind::AiChat,
+            _ => ThreadKind::Direct,
+        };
+        tx.execute(
+            "INSERT INTO threads (id, account_id, remote_id, channel, kind, title)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                thread.0,
+                account.0,
+                m.thread,
+                channel.key(),
+                kind.key(),
+                if m.from_me { String::new() } else { m.sender_name.clone() }
+            ],
+        )?;
+    }
+
+    let text = plain_text(&m.parts);
+    let parts = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
+    let id = MessageId::scoped(account, &m.remote_id);
+
+    // Our own send echoed back: adopt the pending row instead of adding a second one.
+    if let Some(local) = &m.local_id {
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE local_id = ?1 AND account_id = ?2",
+                params![local, account.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(pid) = pending {
+            if pid != id.0 {
+                tx.execute(
+                    "DELETE FROM messages WHERE id = ?1 AND local_id IS NULL",
+                    params![id.0],
+                )?;
+                tx.execute(
+                    "UPDATE messages SET id = ?2, remote_id = ?3, sent_at = ?4 WHERE id = ?1",
+                    params![pid, id.0, m.remote_id, m.sent_at as i64],
+                )?;
+            }
+            tx.execute("DELETE FROM outbox WHERE local_id = ?1", params![local])?;
+        }
+    }
+
+    let existed = tx
+        .query_row("SELECT 1 FROM messages WHERE id = ?1", params![id.0], |_| Ok(()))
+        .optional()?
+        .is_some();
+    let reactions = m
+        .reactions
+        .as_ref()
+        .map(|r| serde_json::to_string(r).unwrap_or_else(|_| "[]".into()));
+    if existed {
+        tx.execute(
+            "UPDATE messages SET
+                 sender_id = coalesce(?2, sender_id),
+                 sender_name = CASE WHEN ?3 = '' THEN sender_name ELSE ?3 END,
+                 body_text = ?4, parts = ?5,
+                 status = CASE WHEN status = 'read' AND ?6 IN ('sent', 'delivered') THEN status
+                               ELSE ?6 END,
+                 status_detail = ?7,
+                 edited_at = coalesce(?8, edited_at),
+                 reply_to = coalesce(?9, reply_to),
+                 reactions = coalesce(?10, reactions),
+                 ai = max(ai, ?11)
+             WHERE id = ?1",
+            params![
+                id.0,
+                m.sender,
+                m.sender_name,
+                text,
+                parts,
+                m.status.key(),
+                status_detail(&m.status),
+                m.edited_at.map(|v| v as i64),
+                m.reply_to,
+                reactions,
+                m.ai,
+            ],
+        )?;
+        refresh_preview(tx, &thread.0)?;
+        return Ok(None);
+    }
+
+    tx.execute(
+        "INSERT INTO messages (id, account_id, thread_id, remote_id, local_id, sender_id,
+             sender_name, from_me, sent_at, body_text, parts, status, status_detail, edited_at,
+             reply_to, reactions, ai)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 coalesce(?15, '[]'), ?16)",
+        params![
+            id.0,
+            account.0,
+            thread.0,
+            m.remote_id,
+            m.sender,
+            m.sender_name,
+            m.from_me,
+            m.sent_at as i64,
+            text,
+            parts,
+            m.status.key(),
+            status_detail(&m.status),
+            m.edited_at.map(|v| v as i64),
+            m.reply_to,
+            reactions,
+            m.ai,
+        ],
+    )?;
+    bump_thread(tx, &thread.0, m.sent_at, &text, m.from_me)?;
+
+    if m.from_me && !m.historical {
+        tx.execute(
+            "UPDATE threads SET unread = 0, read_at = max(read_at, ?2) WHERE id = ?1",
+            params![thread.0, m.sent_at as i64],
+        )?;
+        return Ok(None);
+    }
+    if !m.from_me && !m.historical {
+        let n = tx.execute(
+            "UPDATE threads SET unread = unread + 1 WHERE id = ?1 AND read_at < ?2",
+            params![thread.0, m.sent_at as i64],
+        )?;
+        if n > 0 {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn status_detail(s: &MessageStatus) -> Option<&str> {
+    match s {
+        MessageStatus::Failed(d) => Some(d),
+        _ => None,
+    }
+}
+
+fn bump_thread(
+    tx: &Transaction<'_>,
+    thread: &str,
+    at: u64,
+    text: &str,
+    from_me: bool,
+) -> rusqlite::Result<()> {
+    let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview: String = preview.chars().take(200).collect();
+    tx.execute(
+        "UPDATE threads SET last_activity = ?2, preview = ?3, preview_from_me = ?4
+         WHERE id = ?1 AND last_activity <= ?2",
+        params![thread, at as i64, preview, from_me],
+    )?;
+    Ok(())
+}
+
+fn refresh_preview(tx: &Transaction<'_>, thread: &str) -> rusqlite::Result<()> {
+    let newest: Option<(String, bool, i64)> = tx
+        .query_row(
+            "SELECT body_text, from_me, sent_at FROM messages WHERE thread_id = ?1
+             ORDER BY sent_at DESC, seq DESC LIMIT 1",
+            params![thread],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((text, from_me, at)) = newest {
+        let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview: String = preview.chars().take(200).collect();
+        tx.execute(
+            "UPDATE threads SET preview = ?2, preview_from_me = ?3,
+                 last_activity = max(last_activity, ?4) WHERE id = ?1",
+            params![thread, preview, from_me, at],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

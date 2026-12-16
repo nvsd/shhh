@@ -5,19 +5,41 @@
 //! and send replies back to it. The [`Inbox`] merges every source into one list sorted by
 //! recent activity, which is what the UI renders.
 //!
+//! The backend speaks a richer model (see [`model`], [`event`], [`connector`] and [`login`]):
+//! every signed-in identity is an [`Account`], each runs a long-lived [`Connector`] that pushes
+//! [`Event`]s into the local store, and each is added through a [`Login`] state machine the UI
+//! renders as one sheet. The older [`Source`] / [`Inbox`] pair stays for the current UI until it
+//! reads from the store.
+//!
 //! Nothing here depends on the UI framework, so connectors can be built and tested on their own.
 
 #![forbid(unsafe_code)]
 
+pub mod connector;
+pub mod event;
 mod inbox;
+pub mod login;
 pub mod mock;
+pub mod model;
+pub mod secrets;
 mod time;
 
+pub use connector::{Backfill, Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
+pub use event::{Envelope, Event, MessageUpsert, ThreadUpsert};
 pub use inbox::{Filter, Inbox};
+pub use login::{Login, LoginInput, LoginStep, NewAccount};
+pub use model::{
+    Account, AccountId, AccountState, HistoryTurn, MessageId, MessageStatus, Part, Participant,
+    Reaction, ThreadKind, local_id,
+};
+pub use secrets::{MemorySecrets, SecretStore};
 pub use time::{now_unix, relative_label};
 
-/// A communication surface. Add a variant here (and a [`Source`]) to bring a new one in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A communication surface. Add a variant here (and a [`Connector`]) to bring a new one in.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Channel {
     /// SMS / RCS through Google Messages.
     GoogleMessages,
@@ -40,6 +62,22 @@ impl Channel {
         Channel::Ai,
         Channel::Other,
     ];
+
+    /// Stable lowercase key used in account ids, the database and the keychain service name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Channel::GoogleMessages => "gmessages",
+            Channel::GoogleFi => "fi",
+            Channel::Discord => "discord",
+            Channel::Email => "email",
+            Channel::Ai => "ai",
+            Channel::Other => "other",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Channel> {
+        Channel::ALL.into_iter().find(|c| c.key() == key)
+    }
 
     /// Full name, for headers and accessibility labels.
     pub fn name(self) -> &'static str {
@@ -102,13 +140,31 @@ impl Channel {
     }
 }
 
-/// Stable id of a thread, unique across every source.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Stable id of a thread, unique across every account: `{account}/{remote}`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ThreadId(pub String);
 
 impl ThreadId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The id of `remote` within `account`.
+    pub fn scoped(account: &model::AccountId, remote: &str) -> Self {
+        ThreadId(format!("{}/{remote}", account.0))
+    }
+
+    /// Splits into the account id and the network's own id.
+    pub fn split(&self) -> Option<(model::AccountId, &str)> {
+        model::split_scoped(&self.0).map(|(a, r)| (model::AccountId(a.to_owned()), r))
+    }
+}
+
+impl std::fmt::Display for ThreadId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

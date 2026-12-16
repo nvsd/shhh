@@ -1,0 +1,8 @@
+[package]
+name = "shhh-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shhh-core.workspace = true

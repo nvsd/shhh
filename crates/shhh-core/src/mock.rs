@@ -186,3 +186,124 @@ pub fn sample_threads(now: u64) -> Vec<Thread> {
             .done(),
     ]
 }
+
+/// Sample data through the real pipeline: one account per channel (`{channel}:sample`), each
+/// emitting the sample threads as events and echoing sends back as sent messages.
+pub mod connector {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use crate::connector::{Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
+    use crate::event::{Event, MessageUpsert, ThreadUpsert};
+    use crate::model::{AccountId, AccountState, MessageStatus, Part, Participant, ThreadKind};
+    use crate::{Channel, Thread};
+
+    pub struct MockConnector {
+        channel: Channel,
+        threads: Vec<Thread>,
+        sink: EventSink,
+    }
+
+    impl MockConnector {
+        pub fn new(channel: Channel, now: u64, init: ConnectorInit) -> Self {
+            let threads = super::sample_threads(now)
+                .into_iter()
+                .filter(|t| t.channel == channel)
+                .collect();
+            MockConnector {
+                channel,
+                threads,
+                sink: init.sink,
+            }
+        }
+
+        /// Account ids of the sample accounts, one per channel that has sample threads.
+        pub fn accounts(now: u64) -> Vec<(AccountId, Channel)> {
+            let mut out: Vec<(AccountId, Channel)> = Vec::new();
+            for t in super::sample_threads(now) {
+                if !out.iter().any(|(_, c)| *c == t.channel) {
+                    out.push((AccountId::new(t.channel, "sample"), t.channel));
+                }
+            }
+            out
+        }
+    }
+
+    pub fn thread_events(t: &Thread) -> Vec<Event> {
+        let kind = match t.channel {
+            Channel::Email => ThreadKind::EmailThread,
+            Channel::Ai => ThreadKind::AiChat,
+            _ if t.subtitle.starts_with('#') || t.subtitle.contains(" · #") => ThreadKind::Channel,
+            _ => ThreadKind::Direct,
+        };
+        let mut authors: Vec<String> = Vec::new();
+        for m in &t.messages {
+            if !m.from_me && !authors.contains(&m.author) {
+                authors.push(m.author.clone());
+            }
+        }
+        let mut events = vec![Event::Thread(ThreadUpsert {
+            remote_id: t.id.0.clone(),
+            kind,
+            title: Some(t.title.clone()),
+            subtitle: Some(t.subtitle.clone()),
+            participants: authors
+                .iter()
+                .map(|a| Participant {
+                    remote_id: a.clone(),
+                    name: a.clone(),
+                    handle: None,
+                    is_me: false,
+                })
+                .collect(),
+            unread: Some(t.unread),
+            pinned: Some(t.pinned),
+            muted: None,
+            last_activity: Some(t.last_activity()),
+            channel_hint: None,
+        })];
+        for m in &t.messages {
+            events.push(Event::Message(MessageUpsert {
+                remote_id: m.id.clone(),
+                thread: t.id.0.clone(),
+                sender: (!m.from_me).then(|| m.author.clone()),
+                sender_name: m.author.clone(),
+                from_me: m.from_me,
+                sent_at: m.sent_at,
+                parts: vec![Part::text(m.body.clone())],
+                status: MessageStatus::Sent,
+                ai: t.channel == Channel::Ai && !m.from_me,
+                historical: true,
+                ..Default::default()
+            }));
+        }
+        events
+    }
+
+    #[async_trait]
+    impl Connector for MockConnector {
+        fn channel(&self) -> Channel {
+            self.channel
+        }
+
+        async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
+            self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+            for t in &self.threads {
+                for e in thread_events(t) {
+                    self.sink.emit(e).await?;
+                }
+            }
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
+            let now = crate::now_unix();
+            Ok(SendReceipt {
+                remote_id: Some(format!("{}-sent-{}", out.thread, out.local_id)),
+                sent_at: now,
+            })
+        }
+    }
+}

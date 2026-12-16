@@ -1,0 +1,8 @@
+[package]
+name = "shhh-gm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shhh-core.workspace = true

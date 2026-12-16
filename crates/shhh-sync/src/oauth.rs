@@ -288,6 +288,86 @@ async fn token_request(
     })
 }
 
+/// Shhh's own Google OAuth client (a Desktop app client in Zack's Google Cloud project), baked
+/// in at build time from `SHHH_GOOGLE_CLIENT_ID` and `SHHH_GOOGLE_CLIENT_SECRET`. The same
+/// variables at run time override them, for development. Desktop client secrets are not
+/// secret by Google's own definition, so shipping them in the binary is the intended use.
+pub fn google(scopes: &[&str]) -> Option<OAuthClient> {
+    let id = std::env::var("SHHH_GOOGLE_CLIENT_ID")
+        .ok()
+        .or_else(|| option_env!("SHHH_GOOGLE_CLIENT_ID").map(str::to_owned))
+        .filter(|s| !s.is_empty())?;
+    let secret = std::env::var("SHHH_GOOGLE_CLIENT_SECRET")
+        .ok()
+        .or_else(|| option_env!("SHHH_GOOGLE_CLIENT_SECRET").map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    let mut all = vec!["openid", "email", "profile"];
+    all.extend_from_slice(scopes);
+    Some(OAuthClient {
+        auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+        token_url: "https://oauth2.googleapis.com/token".into(),
+        client_id: id,
+        client_secret: secret,
+        scopes: all.into_iter().map(str::to_owned).collect(),
+        extra_auth_params: vec![
+            ("access_type".into(), "offline".into()),
+            // Always ask, so Google always returns a refresh token.
+            ("prompt".into(), "consent select_account".into()),
+            ("include_granted_scopes".into(), "true".into()),
+        ],
+        redirect_path: "/".into(),
+        port: 0,
+    })
+}
+
+/// Why Google sign-in isn't available in this build, in words for the sign-in sheet.
+pub const GOOGLE_NOT_CONFIGURED: &str = "This build has no Google sign-in client. Build Shhh \
+with SHHH_GOOGLE_CLIENT_ID (and SHHH_GOOGLE_CLIENT_SECRET) set to a Desktop OAuth client; \
+see docs/backend.md.";
+
+/// Keeps an OAuth token fresh for a connector, and reports each refresh so the engine can put
+/// it in the keychain.
+pub struct TokenKeeper {
+    client: OAuthClient,
+    http: reqwest::Client,
+    tokens: tokio::sync::Mutex<TokenSet>,
+}
+
+impl TokenKeeper {
+    pub fn new(client: OAuthClient, http: reqwest::Client, tokens: TokenSet) -> Self {
+        TokenKeeper {
+            client,
+            http,
+            tokens: tokio::sync::Mutex::new(tokens),
+        }
+    }
+
+    /// A working access token, refreshed when stale. `Some(new)` in the second slot when it
+    /// changed, for [`shhh_core::Event::Secret`].
+    pub async fn access_token(&self) -> Result<(String, Option<TokenSet>), OAuthError> {
+        let mut t = self.tokens.lock().await;
+        if !t.is_stale() {
+            return Ok((t.access_token.clone(), None));
+        }
+        let refresh_token = t
+            .refresh_token
+            .clone()
+            .ok_or_else(|| OAuthError::InvalidGrant("no refresh token".into()))?;
+        let fresh = refresh(&self.http, &self.client, &refresh_token).await?;
+        *t = fresh.clone();
+        Ok((fresh.access_token.clone(), Some(fresh)))
+    }
+
+    /// Forces the next [`access_token`](Self::access_token) to refresh (after a 401).
+    pub async fn invalidate(&self) {
+        self.tokens.lock().await.expires_at = 0;
+    }
+
+    pub async fn current(&self) -> TokenSet {
+        self.tokens.lock().await.clone()
+    }
+}
+
 /// Opens a URL in the system browser. Best effort: the sign-in sheet also shows the link.
 pub fn open_in_browser(url: &str) -> bool {
     #[cfg(target_os = "macos")]

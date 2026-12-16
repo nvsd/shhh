@@ -19,7 +19,7 @@ version = "0.1.0"
 [workspace.dependencies]
 shhh-core = { path = "crates/shhh-core" }
 shhh-store = { path = "crates/shhh-store", default-features = false }
-shhh-sync = { path = "crates/shhh-sync" }
+shhh-sync = { path = "crates/shhh-sync", default-features = false }
 shhh-gmail = { path = "crates/shhh-gmail" }
 shhh-discord = { path = "crates/shhh-discord" }
 shhh-gm = { path = "crates/shhh-gm" }

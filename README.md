@@ -15,11 +15,17 @@ desktop client.
 - **Conversation panel** with a header that says which channel and handle you're talking on,
   chat bubbles (sender names in group threads), and a composer that replies through the thread's
   own channel.
+- **Mini mode** (`--mini`): a composer that floats above your other windows. A drawer grows up
+  from behind it when something arrives (a message, an AI result, an alert) so you can reply in
+  place, and one grows down under it for `/` commands, the `@` picker and status. It runs on sample
+  data for now.
 - Light and dark themes follow the system.
 
 The window still shows sample data. The backend that connects real accounts (Gmail, Discord,
 Google Messages and Fi, Claude, ChatGPT, Gemini) is in place and usable from `shhh-cli`; see
 [docs/backend.md](docs/backend.md).
+
+![Mini mode, light](docs/screenshots/mini-light.png)
 
 ## Layout
 
@@ -44,11 +50,13 @@ Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`, rustup installs it).
 
 ```sh
 cargo run -p shhh-app                      # open the window
+cargo run -p shhh-app -- --mini            # mini mode, floating over your desktop
 cargo test --workspace                     # backend + headless UI tests
 cargo run -p shhh-app --bin shhh-cli -- accounts   # the backend from a terminal
 # render headless, no display needed:
 cargo run -p shhh-app -- --snap target/shhh.png --theme dark
 cargo run -p shhh-app -- --snap target/shhh.png --scene discord   # also: email, ai, unread, search, draft
+cargo run -p shhh-app -- --mini --snap target/mini.png --scene both   # --list-scenes names the rest
 ```
 
 On Linux, opening a window needs `libxkbcommon0` and `libwayland-client0` (see Rune's README).

@@ -16,6 +16,7 @@ use shhh_core::{Channel, Filter, Inbox, Thread, ThreadId, mock, now_unix, relati
 pub mod backend;
 pub mod logs;
 pub mod mcp;
+pub mod mini;
 pub mod ops;
 pub mod sandbox;
 

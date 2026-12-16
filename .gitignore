@@ -2,3 +2,4 @@
 *.png
 !docs/screenshots/*.png
 .shhh-dev/
+.env.google

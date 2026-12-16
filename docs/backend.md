@@ -50,14 +50,17 @@ cargo test --workspace
 - **Go** (1.26, or any Go that can download its toolchain) builds `shhh-gm`. Without Go the build
   still works and Google Messages says the helper is missing. `SHHH_SKIP_GO=1` skips it on purpose;
   `SHHH_GM_BIN` points at a helper built elsewhere.
-- **Google sign-in** needs a Desktop OAuth client, baked in at build time:
+- **Google sign-in** needs a Desktop OAuth client, baked in at build time. Put it in
+  `.env.google` at the repo root (git ignores it) and every `cargo build`/`cargo run` picks it
+  up; exported variables of the same names win:
 
   ```sh
-  export SHHH_GOOGLE_CLIENT_ID=…apps.googleusercontent.com
-  export SHHH_GOOGLE_CLIENT_SECRET=…        # Desktop clients' secret isn't secret; Google requires it
-  export SHHH_GOOGLE_PROJECT=my-project     # optional: lets Gemini use Google sign-in instead of a key
-  cargo build --release
+  SHHH_GOOGLE_CLIENT_ID=…apps.googleusercontent.com
+  SHHH_GOOGLE_CLIENT_SECRET=…        # Desktop clients' secret isn't secret; Google requires it
+  SHHH_GOOGLE_PROJECT=my-project     # optional: lets Gemini use Google sign-in instead of a key
   ```
+
+  `shhh-cli doctor` says whether the build has it.
 
   Setup in Google Cloud Console: create a project, enable the Gmail API (and the Generative
   Language API for Gemini), set up the OAuth consent screen with the `https://mail.google.com/`

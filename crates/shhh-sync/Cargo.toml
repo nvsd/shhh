@@ -4,6 +4,7 @@ description = "Shhh's sync engine: the single writer, outbox, connector supervis
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [features]
 default = ["sqlcipher"]

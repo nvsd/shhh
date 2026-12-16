@@ -452,7 +452,45 @@ impl EngineHandle {
             .and_then(|r| r.connector.clone())
     }
 
+    /// An account's saved secret, for helpers outside a connector (the AI layer reuses an AI
+    /// account's key). Never log it.
+    pub async fn secret(&self, id: &AccountId) -> Result<Option<Vec<u8>>> {
+        let secrets = self.inner.secrets.clone();
+        let key = id.0.clone();
+        blocking(move || secrets.get(&key))
+            .await
+            .map_err(EngineError::Secrets)
+    }
+
     // ---- messages ------------------------------------------------------------------------
+
+    /// Starts a thread that lives only here until its first message (a new AI chat).
+    pub async fn start_thread(
+        &self,
+        account: &AccountId,
+        kind: shhh_core::ThreadKind,
+        title: &str,
+    ) -> Result<ThreadId> {
+        let remote = shhh_core::local_id();
+        let id = ThreadId::scoped(account, &remote);
+        let t = title.to_owned();
+        let env = Envelope {
+            account: account.clone(),
+            event: Event::Thread(shhh_core::ThreadUpsert {
+                remote_id: remote,
+                kind,
+                title: Some(t),
+                last_activity: Some(shhh_core::now_unix()),
+                ..Default::default()
+            }),
+        };
+        self.write(move |s| match s.apply(std::slice::from_ref(&env)) {
+            Ok(ch) => (Ok(()), ch),
+            Err(e) => (Err(e), Changes::default()),
+        })
+        .await??;
+        Ok(id)
+    }
 
     /// Queues a message. It shows at once as pending; the outbox sends it.
     pub async fn send(

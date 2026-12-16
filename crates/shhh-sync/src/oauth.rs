@@ -1,0 +1,348 @@
+//! OAuth 2.0 for desktop apps: authorization code with PKCE and a one-shot loopback redirect.
+//!
+//! Shhh listens on a random `127.0.0.1` port, opens the system browser at the provider's
+//! consent page, takes the one redirect that comes back, and closes the listener. One helper
+//! serves Google (Gmail, Gemini) and OpenAI (Sign in with ChatGPT).
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// A provider and the app's registration with it.
+#[derive(Clone, Debug)]
+pub struct OAuthClient {
+    pub auth_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    /// Desktop clients have a "secret" that is not secret (Google says so); some have none.
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+    /// Extra query parameters for the consent page (`access_type=offline`, `prompt=consent`).
+    pub extra_auth_params: Vec<(String, String)>,
+    /// Path the redirect uses on the loopback host, `/` for Google, `/auth/callback` for others.
+    pub redirect_path: String,
+    /// Fixed loopback port, for providers that only accept a registered one. `0` picks any.
+    pub port: u16,
+}
+
+/// What the token endpoint returned, with expiry made absolute.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TokenSet {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Unix seconds when `access_token` stops working.
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+}
+
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenSet {
+    /// Expired or about to (within a minute).
+    pub fn is_stale(&self) -> bool {
+        self.expires_at <= now() + 60
+    }
+
+    /// Claims of the OpenID id token, unverified (it came straight from the token endpoint
+    /// over TLS, which is what OpenID Connect allows for this flow).
+    pub fn id_claims(&self) -> Option<serde_json::Value> {
+        let token = self.id_token.as_ref()?;
+        let payload = token.split('.').nth(1)?;
+        let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OAuthError {
+    #[error("sign-in was cancelled or denied: {0}")]
+    Denied(String),
+    #[error("sign-in timed out")]
+    TimedOut,
+    #[error("the sign-in reply didn't match this request")]
+    StateMismatch,
+    /// The refresh token was revoked or expired: sign in again.
+    #[error("sign-in expired: {0}")]
+    InvalidGrant(String),
+    #[error("network: {0}")]
+    Http(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// A started sign-in: open [`url`](Self::url), then await [`finish`](Self::finish).
+pub struct PendingAuth {
+    pub url: String,
+    listener: TcpListener,
+    client: OAuthClient,
+    verifier: String,
+    state: String,
+    redirect_uri: String,
+}
+
+impl PendingAuth {
+    pub async fn start(client: OAuthClient) -> Result<PendingAuth, OAuthError> {
+        let listener = TcpListener::bind(("127.0.0.1", client.port))
+            .await
+            .map_err(|e| OAuthError::Other(format!("couldn't open a local port: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| OAuthError::Other(e.to_string()))?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}{}", client.redirect_path);
+        let verifier = random_token(48);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = random_token(16);
+        let mut url = url::Url::parse(&client.auth_url).map_err(|e| OAuthError::Other(e.to_string()))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("response_type", "code")
+                .append_pair("client_id", &client.client_id)
+                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("scope", &client.scopes.join(" "))
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", &state);
+            for (k, v) in &client.extra_auth_params {
+                q.append_pair(k, v);
+            }
+        }
+        Ok(PendingAuth {
+            url: url.into(),
+            listener,
+            client,
+            verifier,
+            state,
+            redirect_uri,
+        })
+    }
+
+    /// Waits (up to ten minutes) for the browser to come back, then trades the code for tokens.
+    pub async fn finish(self, http: &reqwest::Client) -> Result<TokenSet, OAuthError> {
+        let code = tokio::time::timeout(Duration::from_secs(600), self.wait_for_code())
+            .await
+            .map_err(|_| OAuthError::TimedOut)??;
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", code),
+            ("redirect_uri", self.redirect_uri.clone()),
+            ("client_id", self.client.client_id.clone()),
+            ("code_verifier", self.verifier.clone()),
+        ];
+        if let Some(s) = &self.client.client_secret {
+            form.push(("client_secret", s.clone()));
+        }
+        token_request(http, &self.client.token_url, &form, None).await
+    }
+
+    async fn wait_for_code(&self) -> Result<String, OAuthError> {
+        loop {
+            let (mut sock, _) = self
+                .listener
+                .accept()
+                .await
+                .map_err(|e| OAuthError::Other(e.to_string()))?;
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let Some(target) = req
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("GET "))
+                .and_then(|l| l.split(' ').next())
+            else {
+                continue;
+            };
+            let Ok(url) = url::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                continue;
+            };
+            let get = |k: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == k)
+                    .map(|(_, v)| v.into_owned())
+            };
+            let (code, error) = (get("code"), get("error"));
+            if code.is_none() && error.is_none() {
+                // A favicon request or similar.
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let ok = code.is_some() && get("state").as_deref() == Some(&self.state);
+            let body = if ok {
+                "<!doctype html><meta charset=utf-8><title>Shhh</title>\
+                 <body style=\"font:16px system-ui;margin:4em;color:#222\">\
+                 Signed in. You can close this tab and go back to Shhh.</body>"
+            } else {
+                "<!doctype html><meta charset=utf-8><title>Shhh</title>\
+                 <body style=\"font:16px system-ui;margin:4em;color:#222\">\
+                 Sign-in didn't finish. Go back to Shhh to try again.</body>"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            if let Some(e) = error {
+                return Err(OAuthError::Denied(e));
+            }
+            if get("state").as_deref() != Some(&self.state) {
+                return Err(OAuthError::StateMismatch);
+            }
+            return Ok(code.unwrap_or_default());
+        }
+    }
+}
+
+/// Trades a refresh token for a fresh access token. Keeps the old refresh token when the
+/// provider doesn't rotate it.
+pub async fn refresh(
+    http: &reqwest::Client,
+    client: &OAuthClient,
+    refresh_token: &str,
+) -> Result<TokenSet, OAuthError> {
+    let mut form = vec![
+        ("grant_type", "refresh_token".to_owned()),
+        ("refresh_token", refresh_token.to_owned()),
+        ("client_id", client.client_id.clone()),
+    ];
+    if let Some(s) = &client.client_secret {
+        form.push(("client_secret", s.clone()));
+    }
+    token_request(http, &client.token_url, &form, Some(refresh_token)).await
+}
+
+async fn token_request(
+    http: &reqwest::Client,
+    url: &str,
+    form: &[(&str, String)],
+    old_refresh: Option<&str>,
+) -> Result<TokenSet, OAuthError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        access_token: String,
+        refresh_token: Option<String>,
+        expires_in: Option<u64>,
+        id_token: Option<String>,
+        #[serde(default)]
+        scope: String,
+    }
+    let resp = http
+        .post(url)
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| OAuthError::Http(e.to_string()))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| OAuthError::Http(e.to_string()))?;
+    if !status.is_success() {
+        let err: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let code = err["error"].as_str().unwrap_or_default();
+        let desc = err["error_description"].as_str().unwrap_or(code).to_owned();
+        return Err(if code == "invalid_grant" {
+            OAuthError::InvalidGrant(desc)
+        } else if status.is_server_error() {
+            OAuthError::Http(format!("{status}: {desc}"))
+        } else {
+            OAuthError::Other(format!("{status}: {desc}"))
+        });
+    }
+    let raw: Raw = serde_json::from_str(&text).map_err(|e| OAuthError::Other(e.to_string()))?;
+    Ok(TokenSet {
+        access_token: raw.access_token,
+        refresh_token: raw.refresh_token.or_else(|| old_refresh.map(str::to_owned)),
+        expires_at: now() + raw.expires_in.unwrap_or(3600),
+        id_token: raw.id_token,
+        scope: raw.scope,
+    })
+}
+
+/// Opens a URL in the system browser. Best effort: the sign-in sheet also shows the link.
+pub fn open_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let cmd = ("open", vec![url]);
+    #[cfg(target_os = "windows")]
+    let cmd = ("rundll32", vec!["url.dll,FileProtocolHandler", url]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmd = ("xdg-open", vec![url]);
+    std::process::Command::new(cmd.0)
+        .args(cmd.1)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn loopback_takes_the_code_and_checks_state() {
+        let client = OAuthClient {
+            auth_url: "https://example.com/auth".into(),
+            token_url: "https://example.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            scopes: vec!["a".into(), "b".into()],
+            extra_auth_params: vec![("access_type".into(), "offline".into())],
+            redirect_path: "/".into(),
+            port: 0,
+        };
+        let pending = PendingAuth::start(client).await.unwrap();
+        let url = url::Url::parse(&pending.url).unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["scope"], "a b");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["access_type"], "offline");
+        let redirect = q["redirect_uri"].clone();
+        let state = q["state"].clone();
+
+        let browser = tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            http.get(format!("{redirect}favicon.ico")).send().await.ok();
+            http.get(format!("{redirect}?state={state}&code=abc"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        });
+        let code = pending.wait_for_code().await.unwrap();
+        assert_eq!(code, "abc");
+        assert!(browser.await.unwrap().contains("Signed in"));
+    }
+}

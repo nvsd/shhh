@@ -1025,6 +1025,14 @@ fn upsert_message(
         )?;
     }
 
+    // Senders we haven't seen in this thread join its participants.
+    if let (false, Some(sender)) = (m.from_me, &m.sender) {
+        tx.execute(
+            "INSERT OR IGNORE INTO participants (thread_id, remote_id, name) VALUES (?1, ?2, ?3)",
+            params![thread.0, sender, m.sender_name],
+        )?;
+    }
+
     let text = plain_text(&m.parts);
     let parts = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
     let id = MessageId::scoped(account, &m.remote_id);

@@ -1,0 +1,214 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use async_trait::async_trait;
+use shhh_core::connector::{Backfill, SendReceipt};
+use shhh_core::event::MessageUpsert;
+use shhh_core::model::{MessageStatus, Part};
+use shhh_core::secrets::MemorySecrets;
+
+use super::*;
+
+struct TestFactory {
+    sends: Arc<AtomicU32>,
+}
+
+struct TestConnector {
+    sink: EventSink,
+    secret: Vec<u8>,
+    sends: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl Connector for TestConnector {
+    fn channel(&self) -> Channel {
+        Channel::Discord
+    }
+
+    async fn run(self: Arc<Self>, cursor: Option<String>) -> std::result::Result<(), ConnectorError> {
+        assert_eq!(self.secret, b"token");
+        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        if cursor.is_none() {
+            self.sink
+                .emit(Event::Message(MessageUpsert {
+                    remote_id: "100".into(),
+                    thread: "dm1".into(),
+                    sender: Some("u1".into()),
+                    sender_name: "Grace".into(),
+                    sent_at: 1000,
+                    parts: vec![Part::text("are you there?")],
+                    ..Default::default()
+                }))
+                .await?;
+            self.sink.emit(Event::Cursor { cursor: "c1".into() }).await?;
+            self.sink.emit(Event::Secret { secret: b"token".to_vec() }).await?;
+        }
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
+    async fn send(&self, out: Outgoing) -> std::result::Result<SendReceipt, ConnectorError> {
+        let n = self.sends.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return Err(ConnectorError::Transient("flaky".into()));
+        }
+        assert_eq!(out.thread, "dm1");
+        assert_eq!(out.recipients, vec!["u1".to_string()]);
+        Ok(SendReceipt {
+            remote_id: Some(format!("sent-{}", out.local_id)),
+            sent_at: 2000,
+        })
+    }
+
+    async fn backfill(
+        &self,
+        thread: &str,
+        before: Option<&str>,
+        _limit: u32,
+    ) -> std::result::Result<Backfill, ConnectorError> {
+        assert_eq!(before, Some("100"));
+        Ok(Backfill {
+            messages: vec![MessageUpsert {
+                remote_id: "50".into(),
+                thread: thread.into(),
+                sender_name: "Grace".into(),
+                sent_at: 500,
+                parts: vec![Part::text("older")],
+                ..Default::default()
+            }],
+            more: false,
+        })
+    }
+}
+
+struct TestLogin;
+
+#[async_trait]
+impl Login for TestLogin {
+    async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
+        match input {
+            None => LoginStep::ShowQr {
+                data: "https://discord.com/ra/x".into(),
+                hint: "Scan".into(),
+            },
+            Some(_) => LoginStep::Done(NewAccount {
+                channel: Channel::Discord,
+                who: "42".into(),
+                label: "ada".into(),
+                handle: "@ada".into(),
+                secret: b"token".to_vec(),
+            }),
+        }
+    }
+}
+
+impl ConnectorFactory for TestFactory {
+    fn channel(&self) -> Channel {
+        Channel::Discord
+    }
+
+    fn build(&self, init: ConnectorInit) -> std::result::Result<Arc<dyn Connector>, ConnectorError> {
+        Ok(Arc::new(TestConnector {
+            sink: init.sink,
+            secret: init.secret,
+            sends: self.sends.clone(),
+        }))
+    }
+
+    fn login(&self, _variant: Option<&str>) -> Box<dyn Login> {
+        Box::new(TestLogin)
+    }
+}
+
+async fn wait_for<T>(engine: &EngineHandle, f: impl Fn(&Store) -> Option<T> + Send + Clone + 'static) -> T
+where
+    T: Send + 'static,
+{
+    for _ in 0..400 {
+        let g = f.clone();
+        if let Some(v) = engine.query(move |s| g(s)).await {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = f;
+    panic!("timed out waiting");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_in_sync_send_retry_and_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let sends = Arc::new(AtomicU32::new(0));
+    let engine = Engine::start(EngineConfig {
+        db_path: dir.path().join("shhh.db"),
+        secrets: secrets.clone(),
+        registry: Registry::new().with(TestFactory { sends: sends.clone() }),
+        encrypt: true,
+        autostart: true,
+    })
+    .await
+    .unwrap();
+    assert!(secrets.get(DB_KEY_ID).unwrap().is_some(), "database key generated");
+    let mut changes = engine.subscribe();
+
+    let mut flow = engine.login(Channel::Discord, None).unwrap();
+    assert!(matches!(flow.next(None).await, LoginStep::ShowQr { .. }));
+    assert!(matches!(
+        flow.next(Some(LoginInput::Cancel)).await,
+        LoginStep::Done(_)
+    ));
+    let account = AccountId::new(Channel::Discord, "42");
+    assert_eq!(secrets.get(account.as_str()).unwrap().unwrap(), b"token");
+
+    let thread = ThreadId::scoped(&account, "dm1");
+    let t = thread.clone();
+    wait_for(&engine, move |s| s.thread(&t).ok().flatten().filter(|t| t.unread == 1)).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got.secrets.is_empty(), "secrets never reach listeners");
+    let a = account.clone();
+    wait_for(&engine, move |s| {
+        s.account(&a).ok().flatten().filter(|a| a.state == AccountState::Live)
+    })
+    .await;
+    let a = account.clone();
+    wait_for(&engine, move |s| s.cursor(&a).ok().flatten()).await;
+
+    engine.mark_read(&thread).await.unwrap();
+    let id = engine.send(&thread, "yes!", None).await.unwrap();
+    // First attempt fails transiently, so it stays pending and goes back in the queue.
+    let i = id.clone();
+    wait_for(&engine, move |s| {
+        s.message(&i).ok().flatten().filter(|m| m.status == MessageStatus::Pending)
+    })
+    .await;
+    engine.inner.outbox_wake.notify_one();
+    let t = thread.clone();
+    let sent = wait_for(&engine, move |s| {
+        s.messages(&t, None, 10)
+            .ok()
+            .and_then(|m| m.into_iter().find(|m| m.from_me && m.status == MessageStatus::Sent))
+    })
+    .await;
+    assert!(sent.remote_id.starts_with("sent-"));
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+
+    assert!(!engine.backfill(&thread, 50).await.unwrap());
+    let t = thread.clone();
+    wait_for(&engine, move |s| {
+        s.messages(&t, None, 10).ok().filter(|m| m.len() == 3)
+    })
+    .await;
+    // Backfilled history isn't unread.
+    assert_eq!(
+        engine.query({ let t = thread.clone(); move |s| s.thread(&t).unwrap().unwrap().unread }).await,
+        0
+    );
+
+    engine.remove_account(&account, true).await.unwrap();
+    assert!(secrets.get(account.as_str()).unwrap().is_none());
+    assert!(engine.accounts().await.unwrap().is_empty());
+    engine.shutdown();
+}

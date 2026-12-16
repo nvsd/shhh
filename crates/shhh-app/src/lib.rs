@@ -13,6 +13,8 @@ use rune::{
 };
 use shhh_core::{Channel, Filter, Inbox, Thread, ThreadId, mock, now_unix, relative_label};
 
+pub mod backend;
+
 pub const SIDEBAR_W: f32 = 340.0;
 
 pub struct State {

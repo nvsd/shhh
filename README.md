@@ -17,20 +17,26 @@ desktop client.
   own channel.
 - Light and dark themes follow the system.
 
-Data is sample data for now. Nothing is connected to a real account yet.
+The window still shows sample data. The backend that connects real accounts (Gmail, Discord,
+Google Messages and Fi, Claude, ChatGPT, Gemini) is in place and usable from `shhh-cli`; see
+[docs/backend.md](docs/backend.md).
 
 ## Layout
 
 | Crate | What it holds |
 | --- | --- |
-| `crates/shhh-core` | Rune-free model: `Channel`, `Thread`, `Message`, the `Source` trait every connector implements, and `Inbox`, which merges sources, filters, searches and routes replies. `mock` has sample data. |
-| `crates/shhh-app` | The Rune window (`view`, `State`) and the `shhh` binary. |
+| `crates/shhh-core` | Model, the `Connector` and `Login` traits, events. `mock` has the sample data the window shows. |
+| `crates/shhh-store` | Encrypted SQLite (SQLCipher) with full-text search and the outbox. |
+| `crates/shhh-sync` | The engine: single writer, per-account supervisor, outbox, sign-in, OAuth. |
+| `crates/shhh-gmail`, `shhh-discord`, `shhh-gm`, `shhh-ai` | One connector per network. |
+| `bridge/gm` | Go helper embedding libgm for Google Messages and Fi (AGPL-3.0). |
+| `crates/shhh-app` | The Rune window, the `shhh` and `shhh-cli` binaries. |
 
 ### Adding a channel
 
 1. Add a variant to `Channel` (name, glyph, colour, reply hint).
-2. Implement `Source` for it (`threads()` and `send()`).
-3. Pass it to `Inbox::new` alongside the others.
+2. Write a crate with a `Connector` (streams events, sends) and a `Login` (the sign-in steps).
+3. Register its factory in `crates/shhh-app/src/backend.rs`.
 
 ## Run it
 
@@ -38,7 +44,8 @@ Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`, rustup installs it).
 
 ```sh
 cargo run -p shhh-app                      # open the window
-cargo test --workspace                     # model + headless UI tests
+cargo test --workspace                     # backend + headless UI tests
+cargo run -p shhh-app --bin shhh-cli -- accounts   # the backend from a terminal
 # render headless, no display needed:
 cargo run -p shhh-app -- --snap target/shhh.png --theme dark
 cargo run -p shhh-app -- --snap target/shhh.png --scene discord   # also: email, ai, unread, search, draft

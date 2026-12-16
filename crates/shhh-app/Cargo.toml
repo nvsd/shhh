@@ -13,3 +13,14 @@ path = "src/main.rs"
 [dependencies]
 shhh-core.workspace = true
 rune = { workspace = true, default-features = true }
+shhh-sync = { workspace = true, features = ["sqlcipher"] }
+shhh-gmail.workspace = true
+shhh-discord.workspace = true
+shhh-gm.workspace = true
+shhh-ai.workspace = true
+tokio.workspace = true
+qrcode = { version = "0.14", default-features = false }
+
+[[bin]]
+name = "shhh-cli"
+path = "src/bin/shhh-cli.rs"

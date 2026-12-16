@@ -55,7 +55,7 @@ impl AiSecret {
         let http = providers::http();
         let auth = match (&self.api_key, &self.google) {
             (Some(k), _) => Auth::ApiKey(k.clone()),
-            (None, Some(t)) => Auth::Google(TokenKeeper::new(oauth::google(GEMINI_SCOPES)?, http.clone(), t.clone())),
+            (None, Some(t)) => Auth::Google(Box::new(TokenKeeper::new(oauth::google(GEMINI_SCOPES)?, http.clone(), t.clone()))),
             (None, None) => return None,
         };
         Some(Client::new(self.provider, auth, http))
@@ -161,14 +161,13 @@ impl Login for AiLogin {
                     Err(e) => LoginStep::Failed { reason: e.to_string() },
                 };
             }
-            if let Some(client) = oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some()) {
-                if let Ok(p) = PendingAuth::start(client).await {
+            if let Some(client) = oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some())
+                && let Ok(p) = PendingAuth::start(client).await {
                     let url = p.url.clone();
                     oauth::open_in_browser(&url);
                     self.pending = Some(p);
                     return LoginStep::OpenBrowser { url };
                 }
-            }
         }
         self.ask()
     }

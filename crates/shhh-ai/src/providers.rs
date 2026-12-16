@@ -82,7 +82,7 @@ pub struct Turn {
 pub enum Auth {
     ApiKey(String),
     /// Google OAuth (Gemini through the same Google client as Gmail).
-    Google(TokenKeeper),
+    Google(Box<TokenKeeper>),
 }
 
 /// Anything that can complete a conversation.

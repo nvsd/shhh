@@ -332,20 +332,18 @@ impl GmailConnector {
             for h in v["history"].as_array().into_iter().flatten() {
                 for key in ["messagesAdded", "messagesDeleted", "labelsAdded", "labelsRemoved"] {
                     for item in h[key].as_array().into_iter().flatten() {
-                        if let Some(t) = item["message"]["threadId"].as_str() {
-                            if !changed.iter().any(|c| c == t) {
+                        if let Some(t) = item["message"]["threadId"].as_str()
+                            && !changed.iter().any(|c| c == t) {
                                 changed.push(t.to_owned());
                             }
-                        }
-                        if key == "messagesDeleted" {
-                            if let (Some(t), Some(m)) =
+                        if key == "messagesDeleted"
+                            && let (Some(t), Some(m)) =
                                 (item["message"]["threadId"].as_str(), item["message"]["id"].as_str())
                             {
                                 self.sink
                                     .emit(Event::MessageGone { thread: t.into(), message: m.into() })
                                     .await?;
                             }
-                        }
                     }
                 }
             }

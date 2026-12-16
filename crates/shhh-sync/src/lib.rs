@@ -539,15 +539,14 @@ impl EngineHandle {
                 (r, ch)
             })
             .await??;
-        if let (Some((rthread, rmsg)), Some((account, _))) = (remote, thread.split()) {
-            if let Some(c) = self.connector(&account) {
+        if let (Some((rthread, rmsg)), Some((account, _))) = (remote, thread.split())
+            && let Some(c) = self.connector(&account) {
                 tokio::spawn(async move {
                     if let Err(e) = c.mark_read(&rthread, &rmsg).await {
                         tracing::warn!(error = %e, "mark_read on the network failed");
                     }
                 });
             }
-        }
         Ok(())
     }
 

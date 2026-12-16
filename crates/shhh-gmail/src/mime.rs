@@ -91,14 +91,13 @@ impl GmailMessage {
 /// the name.
 pub fn parse_address(raw: &str) -> (String, String) {
     let raw = raw.trim();
-    if let (Some(lt), Some(gt)) = (raw.rfind('<'), raw.rfind('>')) {
-        if lt < gt {
+    if let (Some(lt), Some(gt)) = (raw.rfind('<'), raw.rfind('>'))
+        && lt < gt {
             let addr = raw[lt + 1..gt].trim().to_lowercase();
             let name = raw[..lt].trim().trim_matches('"').trim().to_owned();
             let name = if name.is_empty() { addr.clone() } else { name };
             return (name, addr);
         }
-    }
     let addr = raw.trim_matches(|c| c == '<' || c == '>').to_lowercase();
     (addr.clone(), addr)
 }
@@ -170,12 +169,11 @@ fn walk(p: &Payload, text: &mut Vec<String>, html: &mut Vec<String>, files: &mut
         });
         return;
     }
-    if mime == "text/plain" || mime == "text/html" {
-        if let Some(bytes) = p.body.data.as_deref().and_then(decode_b64) {
+    if (mime == "text/plain" || mime == "text/html")
+        && let Some(bytes) = p.body.data.as_deref().and_then(decode_b64) {
             let s = String::from_utf8_lossy(&bytes).into_owned();
             if mime == "text/plain" { text.push(s) } else { html.push(s) }
         }
-    }
     if mime == "multipart/alternative" {
         // Prefer the richest alternative for HTML but keep the plain one for text.
         for c in &p.parts {

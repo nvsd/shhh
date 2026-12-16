@@ -178,13 +178,12 @@ impl Store {
     }
 
     fn init(&mut self, key: Option<&[u8]>) -> Result<()> {
-        if let Some(key) = key {
-            if cfg!(feature = "sqlcipher") {
+        if let Some(key) = key
+            && cfg!(feature = "sqlcipher") {
                 let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
                 self.conn
                     .execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))?;
             }
-        }
         // A wrong key shows up on the first real read.
         if self
             .conn

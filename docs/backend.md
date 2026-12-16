@@ -69,24 +69,64 @@ Other knobs: `SHHH_DATA_DIR` (where the database goes; default is the platform's
 folder), `SHHH_DISCORD_BUILD` (pin Discord's client build number instead of reading it from
 discord.com), `SHHH_GM_DEBUG=1` (helper logs to stderr).
 
-## shhh-cli
+## Driving it without the window
 
-Same database and keychain as the app.
+Three ways in, all running the same code (`crates/shhh-app/src/ops.rs`) against the same
+database and keychain as the app.
+
+### shhh-cli
 
 ```sh
-shhh-cli add gmail            # opens the browser
-shhh-cli add discord          # prints a QR code in the terminal
-shhh-cli add claude           # asks for the key
-shhh-cli add messages         # needs cookies pasted from a browser sign-in (the app does this itself)
-shhh-cli accounts
-shhh-cli sync                 # stay connected and print what arrives; Ctrl-C to stop
-shhh-cli inbox --unread
-shhh-cli read 'discord:4242/1234567890'
+shhh-cli status                # accounts, connection state, counts, the outbox
+shhh-cli doctor                # keychain, Google client, Go helper, which services are reachable
+shhh-cli logs 100              # the log file's tail (never message text or secrets)
+shhh-cli add sandbox           # offline test network, see below
+shhh-cli add gmail             # opens the browser
+shhh-cli add discord           # prints a QR code in the terminal
+shhh-cli add claude            # asks for the key
+shhh-cli add messages          # needs cookies pasted from a browser sign-in (the app does this itself)
+shhh-cli sync                  # stay connected and print what arrives; Ctrl-C to stop
+shhh-cli inbox --unread --channel discord
+shhh-cli read 'discord:4242/1234567890' --mark-read
 shhh-cli send 'email:ada@example.com/18c…' 'Sounds good, see you then'
+shhh-cli retry <local-id> | older <thread> | pin <thread> | mark-read <thread>
 shhh-cli search invoice
 shhh-cli ask 'when is the dentist appointment?'
+shhh-cli draft <thread> 'say yes but ask to move it to 3pm'
 shhh-cli chat claude 'summarise RFC 9110 in three lines'
 ```
+
+`--json` on any command prints the raw result instead of text, for scripts. `SHHH_DATA_DIR`
+points it at another database (the default is the app's).
+
+### MCP server
+
+`shhh-cli mcp` serves the same operations as MCP tools over stdio: `status`, `doctor`, `logs`,
+`inbox`, `read_thread`, `send_message`, `retry_send`, `search`, `load_older`, `mark_read`,
+`pin_thread`, `wait_for_events`, `sign_in_start`/`sign_in_next`, `remove_account`, `ai_ask`,
+`ai_draft`, `ai_summarise`, `ai_chat`, `sandbox_say`. The engine keeps running between calls, so
+accounts stay connected and an agent can send something, then `wait_for_events` to see what
+came back.
+
+The repo's `.mcp.json` registers it for Claude Code, using `.shhh-dev/` as its data folder so
+testing never touches the real inbox. To work against the real accounts instead:
+`claude mcp add shhh -- /path/to/shhh-cli mcp`.
+
+### The sandbox network
+
+`add sandbox` (or `sign_in_start` with `network: sandbox`) adds a pretend network that needs no
+internet or account: ten sample threads labelled as Messages, Fi, Discord, email and AI; every
+message you send gets a typing indicator and a reply; `older` loads three pages of history.
+Words in a message steer it: `#fail` fails the send temporarily (the outbox retries, then gives
+up), `#fatal` fails it for good, `#quiet` gets no reply. `shhh-cli sandbox say <thread> <text>`
+makes the other person write to you. `SHHH_SANDBOX_CHATTER=<seconds>` makes someone write every
+so often. `cargo test -p shhh-app --test sandbox` runs the whole backend this way.
+
+### Logs
+
+Always written to `<data dir>/logs/shhh.log` (5 MB, one old file kept). `SHHH_LOG=debug` (or
+`SHHH_LOG=shhh_discord=debug,info`) raises the level and also prints to stderr. Logs record
+account states, reconnects, send failures and tool calls, never message text or secrets.
 
 ## How each connector works
 

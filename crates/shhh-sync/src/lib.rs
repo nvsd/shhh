@@ -36,11 +36,16 @@ pub trait ConnectorFactory: Send + Sync {
     fn channel(&self) -> Channel;
 
     fn build(&self, init: ConnectorInit)
-        -> std::result::Result<Arc<dyn Connector>, ConnectorError>;
+    -> std::result::Result<Arc<dyn Connector>, ConnectorError>;
 
     /// Starts adding an account. `variant` picks among flavours of one channel (the AI
     /// provider: `claude`, `openai`, `gemini`).
     fn login(&self, variant: Option<&str>) -> Box<dyn Login>;
+
+    /// Whether the account can't start without its keychain entry. Only test networks say no.
+    fn needs_secret(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Default, Clone)]
@@ -199,9 +204,7 @@ fn database_key(secrets: &dyn SecretStore) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> T + Send + 'static,
-) -> T {
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f)
         .await
         .expect("blocking task panicked")
@@ -246,24 +249,49 @@ fn writer_loop(
         let changes = match next {
             Next::Done => return,
             Next::Job(job) => job(&mut store),
-            Next::Events(batch) => match store.apply(&batch) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!(error = %e, n = batch.len(), "applying events failed");
-                    // Retry one by one so one bad event doesn't drop a whole batch.
-                    let mut all = Changes::default();
-                    for env in batch {
-                        match store.apply(std::slice::from_ref(&env)) {
-                            Ok(c) => all.merge(c),
-                            Err(e) => tracing::error!(error = %e, ?env.event, "dropped event"),
-                        }
+            Next::Events(batch) => {
+                for env in &batch {
+                    if let Event::Account { state } = &env.event {
+                        tracing::info!(account = %env.account, state = state.key(), detail = state.detail().unwrap_or(""), "account state");
                     }
-                    all
                 }
-            },
+                match store.apply(&batch) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!(error = %e, n = batch.len(), "applying events failed");
+                        // Retry one by one so one bad event doesn't drop a whole batch.
+                        let mut all = Changes::default();
+                        for env in batch {
+                            match store.apply(std::slice::from_ref(&env)) {
+                                Ok(c) => all.merge(c),
+                                // Never log the event itself: it can hold message text or a secret.
+                                Err(e) => {
+                                    tracing::error!(error = %e, account = %env.account, kind = event_kind(&env.event), "dropped event")
+                                }
+                            }
+                        }
+                        all
+                    }
+                }
+            }
         };
         let Some(inner) = inner.upgrade() else { return };
         publish(&inner, changes);
+    }
+}
+
+fn event_kind(e: &Event) -> &'static str {
+    match e {
+        Event::Account { .. } => "account",
+        Event::Profile { .. } => "profile",
+        Event::Thread(_) => "thread",
+        Event::ThreadGone { .. } => "thread_gone",
+        Event::Message(_) => "message",
+        Event::MessageGone { .. } => "message_gone",
+        Event::Read { .. } => "read",
+        Event::Typing { .. } => "typing",
+        Event::Cursor { .. } => "cursor",
+        Event::Secret { .. } => "secret",
     }
 }
 
@@ -334,17 +362,18 @@ impl EngineHandle {
     }
 
     /// Writes events as if a connector had sent them (backfill results, tests, imports).
+    /// Applies events as if `account`'s connector had sent them, and returns once they're
+    /// stored (backfill pages, test tools).
     pub async fn ingest(&self, account: &AccountId, events: Vec<Event>) -> Result<()> {
-        for event in events {
-            self.inner
-                .events
-                .send(Envelope {
-                    account: account.clone(),
-                    event,
-                })
-                .await
-                .map_err(|_| EngineError::Stopped)?;
-        }
+        let batch: Vec<Envelope> = events
+            .into_iter()
+            .map(|event| Envelope { account: account.clone(), event })
+            .collect();
+        self.write(move |s| match s.apply(&batch) {
+            Ok(ch) => (Ok(()), ch),
+            Err(e) => (Err(e), Changes::default()),
+        })
+        .await??;
         Ok(())
     }
 
@@ -499,7 +528,8 @@ impl EngineHandle {
         body: &str,
         reply_to: Option<&str>,
     ) -> Result<MessageId> {
-        let (thread, body, reply_to) = (thread.clone(), body.to_owned(), reply_to.map(str::to_owned));
+        let (thread, body, reply_to) =
+            (thread.clone(), body.to_owned(), reply_to.map(str::to_owned));
         let id = self
             .write(move |s| {
                 let r = s.enqueue_send(&thread, &body, reply_to.as_deref());
@@ -540,13 +570,14 @@ impl EngineHandle {
             })
             .await??;
         if let (Some((rthread, rmsg)), Some((account, _))) = (remote, thread.split())
-            && let Some(c) = self.connector(&account) {
-                tokio::spawn(async move {
-                    if let Err(e) = c.mark_read(&rthread, &rmsg).await {
-                        tracing::warn!(error = %e, "mark_read on the network failed");
-                    }
-                });
-            }
+            && let Some(c) = self.connector(&account)
+        {
+            tokio::spawn(async move {
+                if let Err(e) = c.mark_read(&rthread, &rmsg).await {
+                    tracing::warn!(error = %e, "mark_read on the network failed");
+                }
+            });
+        }
         Ok(())
     }
 
@@ -557,9 +588,11 @@ impl EngineHandle {
             .split()
             .ok_or_else(|| EngineError::Store(StoreError::NotFound(thread.0.clone())))?;
         let remote = remote.to_owned();
-        let connector = self
-            .connector(&account)
-            .ok_or(EngineError::Connector(ConnectorError::Transient("not connected".into())))?;
+        let connector =
+            self.connector(&account)
+                .ok_or(EngineError::Connector(ConnectorError::Transient(
+                    "not connected".into(),
+                )))?;
         let t = thread.clone();
         let oldest = self
             .query(move |s| {
@@ -655,7 +688,9 @@ async fn supervise(
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let Some(strong) = inner.upgrade() else { return };
+        let Some(strong) = inner.upgrade() else {
+            return;
+        };
         let sink = EventSink::new(account.clone(), strong.events.clone());
         let emit_state = |state: AccountState| {
             let sink = sink.clone();
@@ -668,6 +703,7 @@ async fn supervise(
         let key = account.0.clone();
         let secret = match blocking(move || secrets.get(&key)).await {
             Ok(Some(s)) => s,
+            Ok(None) if !factory.needs_secret() => Vec::new(),
             Ok(None) => {
                 emit_state(AccountState::NeedsSignIn("Sign in again".into())).await;
                 return;
@@ -740,11 +776,15 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
     loop {
         {
             // Holding the engine while waiting is fine: shutdown aborts this task.
-            let Some(strong) = inner.upgrade() else { return };
+            let Some(strong) = inner.upgrade() else {
+                return;
+            };
             let wake = strong.outbox_wake.notified();
             let _ = tokio::time::timeout(Duration::from_secs(30), wake).await;
         }
-        let Some(strong) = inner.upgrade() else { return };
+        let Some(strong) = inner.upgrade() else {
+            return;
+        };
         let engine = EngineHandle { inner: strong };
         let Ok(items) = engine
             .write(|s| (s.take_outbox(50), Changes::default()))
@@ -819,7 +859,9 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
                             tracing::info!(error = %e, attempts, "send failed; will retry");
                             s.mark_send_failed(&local, &e, true).map(|_| ())
                         }
-                        Err(e) => s.mark_send_failed(&local, &e.to_string(), false).map(|_| ()),
+                        Err(e) => s
+                            .mark_send_failed(&local, &e.to_string(), false)
+                            .map(|_| ()),
                     };
                     if let Err(e) = r {
                         tracing::error!(error = %e, "recording a send result failed");

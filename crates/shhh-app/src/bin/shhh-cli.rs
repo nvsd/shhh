@@ -1,112 +1,166 @@
-//! Shhh without the window: sign in, sync, read, send and search from a terminal. Uses the same
-//! database and keychain as the app, so anything set up here shows up there.
+//! Shhh without the window. Same database, keychain and code paths as the app.
 //!
 //! ```text
-//! shhh-cli accounts
-//! shhh-cli add gmail | discord | messages | claude | openai | gemini
-//! shhh-cli remove <account-id> [--delete-data]
-//! shhh-cli sync [seconds]
-//! shhh-cli inbox [--unread] [count]
-//! shhh-cli read <thread-id> [count]
-//! shhh-cli send <thread-id> <text…>
+//! shhh-cli status | doctor | logs [n]
+//! shhh-cli add <gmail|discord|messages|claude|openai|gemini|sandbox>
+//! shhh-cli remove <account> [--delete-data]
+//! shhh-cli sync [seconds]                 stay connected, print what changes
+//! shhh-cli inbox [--unread] [--channel c] [n]
+//! shhh-cli read <thread> [n] [--mark-read]
+//! shhh-cli send <thread> <text…>
+//! shhh-cli retry <local-id> | older <thread> | mark-read <thread> | pin <thread> | unpin <thread>
 //! shhh-cli search <text…>
-//! shhh-cli ask <question…>
+//! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
+//! shhh-cli sandbox say <thread> <text…>
+//! shhh-cli mcp                            serve all of this over MCP (stdio)
 //! ```
+//!
+//! `--json` prints the raw result instead of text, for scripts.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-use shhh_ai::Provider;
-use shhh_app::backend;
-use shhh_core::model::MessageStatus;
-use shhh_core::{AccountId, Channel, LoginInput, LoginStep, MessageId, ThreadId, ThreadKind, relative_label};
-use shhh_sync::{EngineHandle, InboxQuery};
+use serde_json::Value;
+use shhh_app::ops::{self, Ops};
+use shhh_app::{backend, logs, mcp};
+use shhh_core::{LoginInput, LoginStep, relative_label};
 
-type Res = Result<(), String>;
+const USAGE: &str = "usage: shhh-cli [--json] <command>
+  status | doctor | logs [n]
+  add <gmail|discord|messages|claude|openai|gemini|sandbox> | remove <account> [--delete-data]
+  sync [seconds]
+  inbox [--unread] [--channel email|discord|gmessages|fi|ai|other] [n]
+  read <thread> [n] [--mark-read] | send <thread> <text> | retry <local-id>
+  older <thread> | mark-read <thread> | pin <thread> | unpin <thread>
+  search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
+  chat <claude|openai|gemini> <text>
+  sandbox say <thread> <text>
+  mcp";
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let json = take_flag(&mut args, "--json");
+    let serving = args.first().map(String::as_str) == Some("mcp");
+    logs::init(!serving);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
-    if let Err(e) = rt.block_on(run(args)) {
-        eprintln!("{e}");
+    if let Err(e) = rt.block_on(run(args, json)) {
+        if json {
+            println!("{}", serde_json::json!({"error": e}));
+        } else {
+            eprintln!("{e}");
+        }
         std::process::exit(1);
     }
 }
 
-const USAGE: &str = "usage: shhh-cli <accounts | add <gmail|discord|messages|claude|openai|gemini> | remove <id> \
-                     | sync [seconds] | inbox [--unread] [n] | read <thread> [n] | send <thread> <text> \
-                     | search <text> | ask <question> | chat <provider> <text>>";
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != flag);
+    args.len() != before
+}
 
-async fn run(args: Vec<String>) -> Res {
-    let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(USAGE.into());
-    };
-    let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-    let keychain = backend::KeychainSecrets::default();
-    if !keychain.is_persistent() {
+fn take_option(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    args.remove(i);
+    (i < args.len()).then(|| args.remove(i))
+}
+
+async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let cmd = args.remove(0);
+    if cmd == "logs" {
+        println!("{}", logs::tail(args.first().and_then(|n| n.parse().ok()).unwrap_or(60)));
+        return Ok(());
+    }
+    // Commands that talk to networks start the accounts; the rest only read the database.
+    let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");
+    let engine = backend::start(live).await.map_err(|e| e.to_string())?;
+    if !json && cmd != "mcp" && !backend::KeychainSecrets::default().is_persistent() {
         eprintln!("note: no system keychain here, so sign-ins last only for this run");
     }
-    // Only `sync`, `send` and `chat` need connections; the rest read the database.
-    let live = matches!(cmd, "sync" | "add" | "send" | "chat");
-    let engine = backend::start(live).await.map_err(|e| e.to_string())?;
-    let result = match cmd {
-        "accounts" => accounts(&engine).await,
-        "add" => add(&engine, rest.first().copied().unwrap_or_default()).await,
-        "remove" => remove(&engine, &rest).await,
-        "sync" => sync(&engine, rest.first().and_then(|s| s.parse().ok())).await,
-        "inbox" => inbox(&engine, &rest).await,
-        "read" => read(&engine, &rest).await,
-        "send" => send(&engine, &rest).await,
-        "search" => search(&engine, &rest.join(" ")).await,
-        "ask" => ask(&engine, &rest.join(" ")).await,
-        "chat" => chat(&engine, &rest).await,
-        _ => Err(USAGE.into()),
-    };
+    let ops = Ops { engine: engine.clone() };
+    let result = command(&ops, &cmd, args, json).await;
     engine.shutdown();
     result
 }
 
-async fn accounts(engine: &EngineHandle) -> Res {
-    let list = engine.accounts().await.map_err(|e| e.to_string())?;
-    if list.is_empty() {
-        println!("No accounts yet. Try: shhh-cli add gmail");
+async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Result<(), String> {
+    let wait = Duration::from_secs(60);
+    match cmd {
+        "mcp" => return mcp::serve(Ops { engine: o.engine.clone() }).await,
+        "sync" => return sync(o, args.first().and_then(|s| s.parse().ok()), json).await,
+        _ => {}
     }
-    for a in list {
-        println!("{:<40} {:<16} {:<28} {}", a.id.as_str(), a.channel.name(), a.handle, a.state.key());
+    let mark = take_flag(&mut args, "--mark-read");
+    let delete = take_flag(&mut args, "--delete-data");
+    let unread = take_flag(&mut args, "--unread");
+    let channel = take_option(&mut args, "--channel");
+    let arg = |i: usize, what: &str| args.get(i).cloned().ok_or_else(|| format!("{cmd}: which {what}?"));
+    let rest = |from: usize| args.get(from..).map(|a| a.join(" ")).unwrap_or_default();
+    let out = match cmd {
+        "add" => return add(o, &arg(0, "network")?, json).await,
+        "status" => o.status().await?,
+        "doctor" => o.doctor().await?,
+        "accounts" => o.accounts().await?,
+        "remove" => o.remove(&arg(0, "account")?, delete).await?,
+        "inbox" => {
+            let limit = args.iter().find_map(|s| s.parse().ok()).unwrap_or(30);
+            o.inbox(unread, channel.as_deref(), "", limit).await?
+        }
+        "read" => o.read(&arg(0, "thread")?, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30), mark).await?,
+        "send" => o.send(&arg(0, "thread")?, &rest(1), None, wait).await?,
+        "retry" => o.retry(&arg(0, "message (local id)")?).await?,
+        "older" => o.backfill(&arg(0, "thread")?, 50).await?,
+        "mark-read" => o.mark_read(&arg(0, "thread")?).await?,
+        "pin" => o.pin(&arg(0, "thread")?, true).await?,
+        "unpin" => o.pin(&arg(0, "thread")?, false).await?,
+        "search" => o.search(&rest(0), 30).await?,
+        "ask" => o.ask(&rest(0), None).await?,
+        "draft" => {
+            let instruction = rest(1);
+            o.draft(&arg(0, "thread")?, Some(instruction.as_str()).filter(|s| !s.is_empty()), None).await?
+        }
+        "summarise" | "summarize" => o.summarise(&arg(0, "thread")?, None).await?,
+        "chat" => o.chat(&arg(0, "AI")?, &rest(1), Duration::from_secs(120)).await?,
+        "sandbox" if args.first().map(String::as_str) == Some("say") => o.sandbox_say(&arg(1, "thread")?, &rest(2), None).await?,
+        _ => return Err(USAGE.into()),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        print_human(cmd, &out);
     }
     Ok(())
 }
 
-async fn add(engine: &EngineHandle, what: &str) -> Res {
-    let (channel, variant) = match what {
-        "gmail" | "email" => (Channel::Email, None),
-        "discord" => (Channel::Discord, None),
-        "messages" | "gm" | "fi" => (Channel::GoogleMessages, None),
-        p => match Provider::from_key(if p == "chatgpt" { "openai" } else { p }) {
-            Some(p) => (Channel::Ai, Some(p.key())),
-            None => return Err("add what? gmail, discord, messages, claude, openai or gemini".into()),
-        },
-    };
-    let mut flow = engine.login(channel, variant).map_err(|e| e.to_string())?;
+async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
+    let (channel, variant) = ops::network(network)?;
+    let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
     let mut input = None;
     loop {
         let step = flow.next(input.take()).await;
+        if json {
+            println!("{}", ops::step_json(&step));
+        }
         match step {
             LoginStep::OpenBrowser { url } => {
                 if !shhh_sync::oauth::open_in_browser(&url) {
                     println!("Open this in your browser:\n{url}");
-                } else {
+                } else if !json {
                     println!("Finish signing in in your browser…");
                 }
             }
-            LoginStep::ShowQr { data, hint } => {
+            LoginStep::ShowQr { data, hint } if !json => {
                 print_qr(&data);
                 println!("{hint}");
             }
-            LoginStep::Confirming { who } => println!("Scanned by {who}. Confirm on your phone…"),
-            LoginStep::ConfirmEmoji { emoji } => println!("On your phone, tap {emoji}"),
+            LoginStep::Confirming { who } if !json => println!("Scanned by {who}. Confirm on your phone…"),
+            LoginStep::ConfirmEmoji { emoji } if !json => println!("On your phone, tap {emoji}"),
             LoginStep::WebSignIn { url, cookies, extract_js } => {
                 // The app opens a sign-in window and reads these itself. Here, sign in with a
                 // browser and paste them.
@@ -122,8 +176,7 @@ async fn add(engine: &EngineHandle, what: &str) -> Res {
                     "from any messages.google.com request in the network tab. Needed: {}",
                     cookies.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
                 );
-                let raw = prompt("cookie: ");
-                input = Some(LoginInput::Cookies(parse_cookies(&raw)));
+                input = Some(LoginInput::Cookies(parse_cookies(&prompt("cookie: "))));
             }
             LoginStep::AskSecret { label, hint, url } => {
                 println!("{hint}");
@@ -133,191 +186,158 @@ async fn add(engine: &EngineHandle, what: &str) -> Res {
                 input = Some(LoginInput::Secret(prompt(&format!("{label}: "))));
             }
             LoginStep::Done(acct) => {
-                println!("Added {} ({}). Syncing in the background with `shhh-cli sync`.", acct.label, acct.handle);
+                if !json {
+                    println!("Added {} ({}). `shhh-cli sync` keeps it connected.", acct.label, acct.handle);
+                }
+                // Give the first sync a moment so `inbox` right after has something.
+                let _ = o.events(3, 1000).await;
                 return Ok(());
             }
             LoginStep::Failed { reason } => return Err(reason),
+            _ => {}
         }
     }
 }
 
-async fn remove(engine: &EngineHandle, rest: &[&str]) -> Res {
-    let id = rest.first().ok_or("remove which account? see `shhh-cli accounts`")?;
-    let delete = rest.contains(&"--delete-data");
-    engine
-        .remove_account(&AccountId(id.to_string()), delete)
-        .await
-        .map_err(|e| e.to_string())?;
-    println!("Removed {id}{}", if delete { " and its messages" } else { "" });
-    Ok(())
-}
-
-async fn sync(engine: &EngineHandle, seconds: Option<u64>) -> Res {
-    let mut changes = engine.subscribe();
-    println!("Syncing. Ctrl-C to stop.");
+async fn sync(o: &Ops, seconds: Option<u64>, json: bool) -> Result<(), String> {
+    if !json {
+        println!("Syncing. Ctrl-C to stop.");
+    }
     let until = seconds.map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
     loop {
-        let next = async {
-            match until {
-                Some(t) => tokio::time::timeout_at(t, changes.recv()).await.ok(),
-                None => Some(changes.recv().await),
-            }
+        let chunk = match until {
+            Some(t) => t.saturating_duration_since(tokio::time::Instant::now()).as_secs().min(5),
+            None => 5,
         };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            c = next => match c {
-                None => return Ok(()),
-                Some(Ok(c)) => {
-                    for a in &c.accounts {
-                        if let Ok(list) = engine.accounts().await
-                            && let Some(acct) = list.iter().find(|x| &x.id == a) {
-                                let detail = acct.state.detail().map(|d| format!(" ({d})")).unwrap_or_default();
-                                println!("{} is {}{detail}", acct.id.as_str(), acct.state.key());
-                            }
-                    }
-                    for m in c.fresh.clone() {
-                        if let Some(msg) = engine.query(move |s| s.message(&m).ok().flatten()).await {
-                            println!("new  {}  {}: {}", msg.thread.as_str(), msg.sender_name, one_line(&msg.text, 80));
-                        }
-                    }
-                    if !c.threads.is_empty() && c.fresh.is_empty() {
-                        println!("{} thread(s) updated", c.threads.len());
-                    }
-                }
-                Some(Err(_)) => {}
-            }
-        }
-    }
-}
-
-async fn inbox(engine: &EngineHandle, rest: &[&str]) -> Res {
-    let unread_only = rest.contains(&"--unread");
-    let limit = rest.iter().find_map(|s| s.parse().ok()).unwrap_or(30);
-    let rows = engine
-        .query(move |s| s.inbox(&InboxQuery { unread_only, limit, ..Default::default() }))
-        .await
-        .map_err(|e| e.to_string())?;
-    let now = shhh_core::now_unix();
-    for t in rows {
-        let unread = if t.unread > 0 { format!("({})", t.unread) } else { String::new() };
-        println!(
-            "{:<8} {:<16} {:<28} {:>5} {}\n         {}",
-            relative_label(t.last_activity, now),
-            t.channel.short_name(),
-            one_line(&t.title, 28),
-            unread,
-            t.id.as_str(),
-            one_line(&format!("{}{}", if t.preview_from_me { "You: " } else { "" }, t.preview), 90),
-        );
-    }
-    Ok(())
-}
-
-async fn read(engine: &EngineHandle, rest: &[&str]) -> Res {
-    let id = ThreadId(rest.first().ok_or("read which thread? see `shhh-cli inbox`")?.to_string());
-    let limit = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
-    let tid = id.clone();
-    let msgs = engine.query(move |s| s.messages(&tid, None, limit)).await.map_err(|e| e.to_string())?;
-    let now = shhh_core::now_unix();
-    for m in &msgs {
-        let who = if m.from_me { "You" } else { m.sender_name.as_str() };
-        let status = match &m.status {
-            MessageStatus::Failed(why) => format!("  [failed: {why}]"),
-            MessageStatus::Pending => "  [sending]".into(),
-            _ => String::new(),
-        };
-        println!("{:<8} {who}: {}{status}", relative_label(m.sent_at, now), m.text);
-    }
-    engine.mark_read(&id).await.map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-async fn send(engine: &EngineHandle, rest: &[&str]) -> Res {
-    let (Some(thread), true) = (rest.first(), rest.len() > 1) else {
-        return Err("send <thread-id> <text>".into());
-    };
-    let id = engine
-        .send(&ThreadId(thread.to_string()), &rest[1..].join(" "), None)
-        .await
-        .map_err(|e| e.to_string())?;
-    wait_sent(engine, id).await
-}
-
-async fn wait_sent(engine: &EngineHandle, id: MessageId) -> Res {
-    for _ in 0..120 {
-        let m = id.clone();
-        let status = engine.query(move |s| s.message(&m).ok().flatten().map(|m| m.status)).await;
-        match status {
-            Some(MessageStatus::Pending) | None => tokio::time::sleep(Duration::from_millis(500)).await,
-            Some(MessageStatus::Failed(why)) => return Err(format!("Not sent: {why}")),
-            Some(_) => {
-                println!("Sent.");
-                return Ok(());
-            }
-        }
-    }
-    Err("Still sending after a minute; it stays queued and goes out next time Shhh runs.".into())
-}
-
-async fn search(engine: &EngineHandle, text: &str) -> Res {
-    let q = text.to_owned();
-    let hits = engine.query(move |s| s.search(&q, 30)).await.map_err(|e| e.to_string())?;
-    let now = shhh_core::now_unix();
-    for h in hits {
-        let who = if h.from_me { "You".into() } else { h.sender_name };
-        println!(
-            "{:<8} {:<16} {} — {who}: {}\n         {}",
-            relative_label(h.sent_at, now),
-            h.channel.short_name(),
-            h.thread_title,
-            one_line(&h.snippet, 90),
-            h.thread.as_str()
-        );
-    }
-    Ok(())
-}
-
-/// The first AI account added, for `ask`.
-async fn any_ai(engine: &EngineHandle) -> Result<Provider, String> {
-    let list = engine.accounts().await.map_err(|e| e.to_string())?;
-    list.iter()
-        .filter(|a| a.channel == Channel::Ai)
-        .find_map(|a| Provider::from_key(a.id.who()))
-        .ok_or_else(|| "Add an AI first: shhh-cli add claude".into())
-}
-
-async fn ask(engine: &EngineHandle, question: &str) -> Res {
-    let provider = any_ai(engine).await?;
-    let client = shhh_ai::client_for(engine, provider).await.map_err(|e| e.to_string())?;
-    let answer = shhh_ai::layer::ask_inbox(&client, engine, question).await.map_err(|e| e.to_string())?;
-    println!("{}", answer.text);
-    Ok(())
-}
-
-async fn chat(engine: &EngineHandle, rest: &[&str]) -> Res {
-    let provider = rest
-        .first()
-        .and_then(|p| Provider::from_key(p))
-        .ok_or("chat <claude|openai|gemini> <text>")?;
-    let account = AccountId::new(Channel::Ai, provider.key());
-    let thread = engine
-        .start_thread(&account, ThreadKind::AiChat, shhh_ai::NEW_CHAT_TITLE)
-        .await
-        .map_err(|e| e.to_string())?;
-    let sent = engine.send(&thread, &rest[1..].join(" "), None).await.map_err(|e| e.to_string())?;
-    wait_sent(engine, sent).await?;
-    for _ in 0..240 {
-        let t = thread.clone();
-        let reply = engine
-            .query(move |s| s.messages(&t, None, 10).ok().and_then(|m| m.into_iter().rev().find(|m| !m.from_me)))
-            .await;
-        if let Some(r) = reply {
-            println!("{}: {}\n\n(thread {})", r.sender_name, r.text, thread.as_str());
+        if chunk == 0 {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let batch = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            b = o.events(chunk, 10_000) => b?,
+        };
+        let quiet = ["accounts", "threads", "gone", "new_messages", "typing"]
+            .iter()
+            .all(|k| batch[k].as_array().is_none_or(|a| a.is_empty()));
+        if quiet {
+            continue;
+        }
+        if json {
+            println!("{batch}");
+            continue;
+        }
+        for a in batch["accounts"].as_array().into_iter().flatten() {
+            let detail = a["detail"].as_str().map(|d| format!(" ({d})")).unwrap_or_default();
+            println!("{} is {}{detail}", s(a, "id"), s(a, "state"));
+        }
+        for m in batch["new_messages"].as_array().into_iter().flatten() {
+            println!("new  {}  {}: {}", s(m, "thread"), s(m, "sender"), one_line(s(m, "text"), 80));
+        }
+        for t in batch["typing"].as_array().into_iter().flatten() {
+            println!("…    {}  {} is typing", s(t, "thread"), s(t, "who"));
+        }
+        let n = batch["threads"].as_array().map_or(0, Vec::len);
+        if n > 0 && batch["new_messages"].as_array().is_none_or(|a| a.is_empty()) {
+            println!("{n} thread(s) updated");
+        }
     }
-    Err("No reply after two minutes.".into())
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+
+fn print_human(cmd: &str, out: &Value) {
+    let now = shhh_core::now_unix();
+    let ago = |v: &Value| relative_label(v.as_u64().unwrap_or(0), now);
+    match cmd {
+        "status" => {
+            println!("data: {}", s(out, "data_dir"));
+            let accounts = out["accounts"].as_array().cloned().unwrap_or_default();
+            if accounts.is_empty() {
+                println!("No accounts yet. Try: shhh-cli add sandbox   (or gmail, discord, messages, claude)");
+            }
+            for a in &accounts {
+                let detail = a["detail"].as_str().map(|d| format!(" ({d})")).unwrap_or_default();
+                println!(
+                    "{:<34} {:<14} {:>4} threads {:>4} unread {:>6} msgs  {}",
+                    s(a, "id"),
+                    format!("{}{detail}", s(a, "state")),
+                    a["threads"],
+                    a["unread_threads"],
+                    a["messages"],
+                    s(a, "handle")
+                );
+            }
+            for m in out["outbox"].as_array().into_iter().flatten() {
+                println!(
+                    "outbox {:<8} {} attempt {}  {}: {}",
+                    s(m, "state"),
+                    s(m, "local_id"),
+                    m["attempts"],
+                    s(m, "thread"),
+                    one_line(s(m, "body"), 50)
+                );
+            }
+        }
+        "accounts" => {
+            for a in out.as_array().into_iter().flatten() {
+                println!("{:<34} {:<10} {:<28} {}", s(a, "id"), s(a, "channel"), s(a, "handle"), s(a, "state"));
+            }
+        }
+        "inbox" => {
+            for t in out.as_array().into_iter().flatten() {
+                let unread = t["unread"].as_u64().filter(|u| *u > 0).map(|u| format!("({u})")).unwrap_or_default();
+                let you = if t["preview_from_me"].as_bool() == Some(true) { "You: " } else { "" };
+                println!(
+                    "{:<8} {:<9} {:<28} {:>5} {}\n         {}{}",
+                    ago(&t["last_activity"]),
+                    s(t, "channel"),
+                    one_line(s(t, "title"), 28),
+                    unread,
+                    s(t, "id"),
+                    you,
+                    one_line(s(t, "preview"), 90)
+                );
+            }
+        }
+        "read" => {
+            let t = &out["thread"];
+            println!("{} · {} · {}", s(t, "title"), s(t, "channel"), s(t, "subtitle"));
+            for m in out["messages"].as_array().into_iter().flatten() {
+                let status = match s(m, "status") {
+                    "failed" => format!("  [failed: {}]  (retry {})", s(m, "error"), s(m, "local_id")),
+                    "pending" => "  [sending]".into(),
+                    _ => String::new(),
+                };
+                println!("{:<8} {}: {}{status}", ago(&m["sent_at"]), s(m, "sender"), s(m, "text"));
+            }
+        }
+        "search" => {
+            for h in out.as_array().into_iter().flatten() {
+                println!(
+                    "{:<8} {:<9} {} · {}: {}\n         {}",
+                    ago(&h["sent_at"]),
+                    s(h, "channel"),
+                    s(h, "thread_title"),
+                    s(h, "sender"),
+                    one_line(s(h, "snippet"), 80),
+                    s(h, "thread")
+                );
+            }
+        }
+        "send" => match s(out, "status") {
+            "failed" => println!("Not sent: {}", s(out, "error")),
+            "pending" => println!("Still sending; it stays queued and goes out next time Shhh runs."),
+            st => println!("Sent ({st})."),
+        },
+        "ask" => println!("{}", s(out, "answer")),
+        "draft" => println!("{}", s(out, "draft")),
+        "summarise" | "summarize" => println!("{}", s(out, "summary")),
+        "chat" => println!("{}: {}\n\n(thread {})", s(out, "from"), s(out, "reply"), s(out, "thread")),
+        "older" => println!("{}", if out["more"].as_bool() == Some(true) { "Loaded; there's more." } else { "Loaded; that's everything." }),
+        _ => println!("{}", serde_json::to_string_pretty(out).unwrap_or_default()),
+    }
 }
 
 fn prompt(label: &str) -> String {
@@ -374,5 +394,12 @@ mod tests {
         assert_eq!(m["SID"], "abc");
         assert_eq!(m["OSID"], "x=y");
         assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn options() {
+        let mut a: Vec<String> = ["inbox", "--channel", "email", "5"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(take_option(&mut a, "--channel").as_deref(), Some("email"));
+        assert_eq!(a, vec!["inbox", "5"]);
     }
 }

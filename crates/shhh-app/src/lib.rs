@@ -14,6 +14,10 @@ use rune::{
 use shhh_core::{Channel, Filter, Inbox, Thread, ThreadId, mock, now_unix, relative_label};
 
 pub mod backend;
+pub mod logs;
+pub mod mcp;
+pub mod ops;
+pub mod sandbox;
 
 pub const SIDEBAR_W: f32 = 340.0;
 

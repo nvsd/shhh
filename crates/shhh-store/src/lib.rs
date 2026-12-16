@@ -344,6 +344,52 @@ impl Store {
         Ok((local, id))
     }
 
+    /// Everything in the outbox, oldest first, with its state (`queued`, `sending`, `failed`).
+    /// For status screens and debugging; doesn't change anything.
+    pub fn outbox(&self) -> Result<Vec<(OutboxItem, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.local_id, o.account_id, o.thread_id, t.remote_id, o.body, o.reply_to,
+                    o.attempts, o.state
+             FROM outbox o JOIN threads t ON t.id = o.thread_id
+             ORDER BY o.created_at, o.local_id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    OutboxItem {
+                        local_id: r.get(0)?,
+                        account: AccountId(r.get(1)?),
+                        thread: ThreadId(r.get(2)?),
+                        remote_thread: r.get(3)?,
+                        body: r.get(4)?,
+                        reply_to: r.get(5)?,
+                        attempts: r.get(6)?,
+                    },
+                    r.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Per account: (threads, unread threads, messages).
+    pub fn stats(&self) -> Result<Vec<(AccountId, u64, u64, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id,
+                    (SELECT COUNT(*) FROM threads t WHERE t.account_id = a.id),
+                    (SELECT COUNT(*) FROM threads t WHERE t.account_id = a.id AND t.unread > 0),
+                    (SELECT COUNT(*) FROM messages m JOIN threads t ON t.id = m.thread_id
+                      WHERE t.account_id = a.id)
+             FROM accounts a ORDER BY a.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((AccountId(r.get(0)?), r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Queued sends, oldest first, and marks them in flight.
     pub fn take_outbox(&mut self, limit: u32) -> Result<Vec<OutboxItem>> {
         let tx = self.conn.transaction()?;
@@ -583,6 +629,19 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
         Ok(rows)
+    }
+
+    /// A message by the outbox id it was sent with. Its own id changes once the network gives
+    /// it one, so this is how to follow a send.
+    pub fn message_by_local(&self, local_id: &str) -> Result<Option<StoredMessage>> {
+        let id: Option<String> = self
+            .conn
+            .query_row("SELECT id FROM messages WHERE local_id = ?1 ORDER BY seq DESC LIMIT 1", params![local_id], |r| r.get(0))
+            .optional()?;
+        match id {
+            Some(id) => self.message(&MessageId(id)),
+            None => Ok(None),
+        }
     }
 
     pub fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>> {
@@ -1136,7 +1195,7 @@ fn upsert_message(
     }
     if !m.from_me && !m.historical {
         let n = tx.execute(
-            "UPDATE threads SET unread = unread + 1 WHERE id = ?1 AND read_at < ?2",
+            "UPDATE threads SET unread = unread + 1 WHERE id = ?1 AND read_at <= ?2",
             params![thread.0, m.sent_at as i64],
         )?;
         if n > 0 {

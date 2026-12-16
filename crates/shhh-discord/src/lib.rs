@@ -337,6 +337,7 @@ impl DiscordConnector {
             recent.sort_unstable_by(|a, b| b.cmp(a));
             (threads, recent, since)
         };
+        tracing::info!(dms = threads.len(), catch_up = recent.len(), "discord ready");
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
         self.sink.emit(profile_event(&d["user"])).await?;
         for th in threads {
@@ -426,6 +427,7 @@ impl Connector for DiscordConnector {
                 }
                 Err(gateway::GatewayError::Sink(e)) => return Err(e),
                 Err(gateway::GatewayError::Other(e)) => {
+                    tracing::info!(error = %e, resumable = session.id.is_some(), "discord gateway dropped");
                     failures += 1;
                     if failures >= 3 {
                         return Err(ConnectorError::Transient(e));

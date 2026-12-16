@@ -1,0 +1,222 @@
+//! `shhh-cli mcp`: the backend as an MCP server over stdio, so an agent (Claude Code, Claude
+//! Desktop) can sign in, sync, read, send, search and debug Shhh with no window. The engine keeps
+//! running for as long as the server does, so accounts stay connected between calls.
+//!
+//! Register it with Claude Code:
+//! `claude mcp add shhh -- /path/to/shhh-cli mcp`
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use shhh_core::LoginInput;
+use shhh_sync::LoginFlow;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+
+use crate::ops::{self, OpResult, Ops};
+
+const PROTOCOL: &str = "2025-06-18";
+
+struct Server {
+    ops: Ops,
+    flows: Mutex<HashMap<String, LoginFlow>>,
+}
+
+fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": props, "required": required},
+    })
+}
+
+fn tools() -> Vec<Value> {
+    let thread = json!({"type": "string", "description": "Thread id, as inbox returns it"});
+    let limit = json!({"type": "integer", "minimum": 1});
+    let provider = json!({"type": "string", "enum": ["claude", "openai", "gemini"], "description": "Defaults to the first AI added"});
+    vec![
+        tool("status", "Accounts with their connection state and counts, plus everything waiting in the outbox. Start here.", json!({}), &[]),
+        tool("doctor", "Checks what connections depend on: keychain, Google sign-in client, the Google Messages helper, and whether each service is reachable.", json!({}), &[]),
+        tool("logs", "The last lines of Shhh's log file (connector errors, reconnects, account state changes). Never holds message text or secrets.", json!({"lines": limit}), &[]),
+        tool("inbox", "Threads from every account, newest first.", json!({
+            "unread": {"type": "boolean"}, "channel": {"type": "string", "enum": ["email", "discord", "gmessages", "fi", "ai", "other"]},
+            "text": {"type": "string", "description": "Filter by title, people or text"}, "limit": limit}), &[]),
+        tool("read_thread", "Messages in a thread, oldest first, with participants.", json!({"thread": thread, "limit": limit, "mark_read": {"type": "boolean", "description": "Also mark it read on the network (default false)"}}), &["thread"]),
+        tool("send_message", "Sends a message in a thread through its own network and waits for the result.", json!({
+            "thread": thread, "text": {"type": "string"}, "reply_to": {"type": "string", "description": "Remote id of the message to reply to"},
+            "wait_seconds": {"type": "integer", "description": "How long to wait for the send (default 30)"}}), &["thread", "text"]),
+        tool("retry_send", "Puts a failed message back in the outbox.", json!({"local_id": {"type": "string"}}), &["local_id"]),
+        tool("search", "Full-text search over every message.", json!({"text": {"type": "string"}, "limit": limit}), &["text"]),
+        tool("load_older", "Fetches older messages for a thread from its network.", json!({"thread": thread, "limit": limit}), &["thread"]),
+        tool("mark_read", "Marks a thread read here and on its network.", json!({"thread": thread}), &["thread"]),
+        tool("pin_thread", "Pins or unpins a thread.", json!({"thread": thread, "pinned": {"type": "boolean"}}), &["thread", "pinned"]),
+        tool("wait_for_events", "Waits and reports what changed: account states, updated threads, new messages with text, typing. Use after sending or to watch a sync.", json!({
+            "seconds": {"type": "integer", "description": "How long to listen (default 10, max 120)"}, "max_batches": limit}), &[]),
+        tool("sign_in_start", "Starts adding an account. Returns the first step and a flow id for sign_in_next. Networks: gmail, discord, messages, claude, openai, gemini, sandbox (offline test network).", json!({"network": {"type": "string"}}), &["network"]),
+        tool("sign_in_next", "Continues a sign-in. With no input it waits for the step in progress (browser, QR scan, emoji tap). Give `secret` for ask_secret, `cookies` for web_sign_in, or `cancel`.", json!({
+            "flow": {"type": "string"}, "secret": {"type": "string"}, "cookies": {"type": "object", "additionalProperties": {"type": "string"}}, "cancel": {"type": "boolean"}}), &["flow"]),
+        tool("remove_account", "Removes an account and its keychain entry; delete_data also drops its messages.", json!({"account": {"type": "string"}, "delete_data": {"type": "boolean"}}), &["account"]),
+        tool("ai_ask", "Answers a question from the messages stored locally, citing them.", json!({"question": {"type": "string"}, "provider": provider}), &["question"]),
+        tool("ai_draft", "Drafts a reply in the person's voice and saves it as the thread's draft (doesn't send).", json!({"thread": thread, "instruction": {"type": "string"}, "provider": provider}), &["thread"]),
+        tool("ai_summarise", "Summarises a thread.", json!({"thread": thread, "provider": provider}), &["thread"]),
+        tool("ai_chat", "Starts a new chat with an AI account and returns its reply.", json!({"provider": provider, "text": {"type": "string"}}), &["provider", "text"]),
+        tool("sandbox_say", "On the offline sandbox network, makes the other person in a thread send a message, as if it arrived from the network.", json!({"thread": thread, "text": {"type": "string"}, "from": {"type": "string"}}), &["thread", "text"]),
+    ]
+}
+
+fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(Value::as_str)
+}
+
+fn n(a: &Value, k: &str, default: u64) -> u64 {
+    a.get(k).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn need<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
+    s(a, k).filter(|v| !v.is_empty()).ok_or_else(|| format!("missing `{k}`"))
+}
+
+impl Server {
+    async fn call(&self, name: &str, a: &Value) -> OpResult {
+        let o = &self.ops;
+        let wait = Duration::from_secs(n(a, "wait_seconds", 30).min(300));
+        match name {
+            "status" => o.status().await,
+            "doctor" => o.doctor().await,
+            "logs" => Ok(json!(crate::logs::tail(n(a, "lines", 80) as usize))),
+            "inbox" => {
+                o.inbox(a["unread"].as_bool().unwrap_or(false), s(a, "channel"), s(a, "text").unwrap_or(""), n(a, "limit", 30) as u32)
+                    .await
+            }
+            "read_thread" => o.read(need(a, "thread")?, n(a, "limit", 40) as u32, a["mark_read"].as_bool().unwrap_or(false)).await,
+            "send_message" => o.send(need(a, "thread")?, need(a, "text")?, s(a, "reply_to"), wait).await,
+            "retry_send" => o.retry(need(a, "local_id")?).await,
+            "search" => o.search(need(a, "text")?, n(a, "limit", 20) as u32).await,
+            "load_older" => o.backfill(need(a, "thread")?, n(a, "limit", 50) as u32).await,
+            "mark_read" => o.mark_read(need(a, "thread")?).await,
+            "pin_thread" => o.pin(need(a, "thread")?, a["pinned"].as_bool().unwrap_or(true)).await,
+            "wait_for_events" => o.events(n(a, "seconds", 10).min(120), n(a, "max_batches", 1000) as usize).await,
+            "remove_account" => o.remove(need(a, "account")?, a["delete_data"].as_bool().unwrap_or(false)).await,
+            "ai_ask" => o.ask(need(a, "question")?, s(a, "provider")).await,
+            "ai_draft" => o.draft(need(a, "thread")?, s(a, "instruction"), s(a, "provider")).await,
+            "ai_summarise" => o.summarise(need(a, "thread")?, s(a, "provider")).await,
+            "ai_chat" => o.chat(need(a, "provider")?, need(a, "text")?, Duration::from_secs(120)).await,
+            "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
+            "sign_in_start" => {
+                let (channel, variant) = ops::network(need(a, "network")?)?;
+                let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
+                let step = flow.next(None).await;
+                let id = format!("flow{}", shhh_core::local_id());
+                let out = ops::step_json(&step);
+                if !is_final(&out) {
+                    if let Some(url) = out["url"].as_str().filter(|_| out["step"] == "open_browser") {
+                        // Opens on the machine running Shhh, where the loopback redirect lands.
+                        shhh_sync::oauth::open_in_browser(url);
+                    }
+                    self.flows.lock().await.insert(id.clone(), flow);
+                }
+                Ok(json!({"flow": id, "step": out}))
+            }
+            "sign_in_next" => {
+                let id = need(a, "flow")?.to_owned();
+                let input = if a["cancel"].as_bool().unwrap_or(false) {
+                    Some(LoginInput::Cancel)
+                } else if let Some(secret) = s(a, "secret") {
+                    Some(LoginInput::Secret(secret.to_owned()))
+                } else { a.get("cookies").and_then(Value::as_object).map(|c| LoginInput::Cookies(
+                        c.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect::<BTreeMap<_, _>>(),
+                    )) };
+                let mut flow = self.flows.lock().await.remove(&id).ok_or("no sign-in with that id (finished or never started)")?;
+                // Waiting steps (browser, QR, emoji) can take minutes; give up after ten.
+                let step = match tokio::time::timeout(Duration::from_secs(600), flow.next(input)).await {
+                    Ok(step) => step,
+                    Err(_) => return Err("still waiting after 10 minutes; start again".into()),
+                };
+                let out = ops::step_json(&step);
+                if !is_final(&out) {
+                    self.flows.lock().await.insert(id.clone(), flow);
+                }
+                Ok(json!({"flow": id, "step": out}))
+            }
+            _ => Err(format!("no tool called {name}")),
+        }
+    }
+
+    async fn handle(&self, req: Value) -> Option<Value> {
+        let id = req.get("id").cloned();
+        let method = req["method"].as_str().unwrap_or_default();
+        let result: Result<Value, (i64, String)> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "shhh", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Shhh's backend: every account (Gmail, Discord, Google Messages/Fi, AI) in one local store. \
+                                 Call status first. Use sign_in_start with network=sandbox to try everything offline.",
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or_default();
+                let args = req["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
+                tracing::info!(tool = name, "mcp call");
+                let (text, is_error) = match self.call(name, &args).await {
+                    Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                    Err(e) => (e, true),
+                };
+                Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+            }
+            m if m.starts_with("notifications/") => return None,
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        let id = id?;
+        Some(match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, message)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
+        })
+    }
+}
+
+fn is_final(step: &Value) -> bool {
+    matches!(step["step"].as_str(), Some("done" | "failed"))
+}
+
+/// Serves until stdin closes. Requests run concurrently, so a long wait (sign-in, events)
+/// doesn't hold up other calls.
+pub async fn serve(ops: Ops) -> Result<(), String> {
+    let server = std::sync::Arc::new(Server { ops, flows: Mutex::default() });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
+    let writer = tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        while let Some(v) = rx.recv().await {
+            let mut line = serde_json::to_vec(&v).unwrap_or_default();
+            line.push(b'\n');
+            if out.write_all(&line).await.is_err() {
+                break;
+            }
+            let _ = out.flush().await;
+        }
+    });
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})).await;
+                continue;
+            }
+        };
+        let (server, tx) = (server.clone(), tx.clone());
+        tokio::spawn(async move {
+            if let Some(resp) = server.handle(req).await {
+                let _ = tx.send(resp).await;
+            }
+        });
+    }
+    drop(tx);
+    let _ = writer.await;
+    Ok(())
+}

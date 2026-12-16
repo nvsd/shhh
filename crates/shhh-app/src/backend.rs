@@ -59,6 +59,7 @@ pub fn registry() -> Registry {
         .with(shhh_discord::DiscordFactory::default())
         .with(shhh_gm::GmFactory)
         .with(shhh_ai::AiFactory)
+        .with(crate::sandbox::SandboxFactory)
 }
 
 /// Where the database goes: `SHHH_DATA_DIR`, else the platform's app-data folder.

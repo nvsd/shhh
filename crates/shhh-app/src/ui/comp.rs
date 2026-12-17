@@ -141,13 +141,14 @@ pub fn switch(key: impl Into<String>, label: &str, on: bool, t: &Theme) -> El {
 /// Dialog surface: palette, settings, sheets. bg-surface, a strong hairline, radius 16,
 /// shadow-3.
 pub fn card(t: &Theme) -> El {
-    // Opaque surface: the Mac doesn't render the blur, and text must never read through.
-    col().fill(t.over).backdrop_blur(glass_blur()).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
+    // Opaque surface and no backdrop blur: on the Mac a blurred element draws see-through
+    // whatever its fill, and text must never read through a dialog.
+    col().fill(t.over).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
 }
 
 /// Menu surface: the scope menu. Radius 12, shadow-2, 4 px inside.
 pub fn menu_card(t: &Theme) -> El {
-    col().fill(t.over).backdrop_blur(glass_blur()).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
+    col().fill(t.over).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
 }
 
 /// Three signal dots: something is in progress.

@@ -20,10 +20,14 @@ use shhh_core::{Channel, now_unix};
 
 /// Sessions untouched for longer than this aren't loaded at start.
 const RECENT: Duration = Duration::from_secs(30 * 24 * 3600);
-/// At most this many sessions at start, newest first.
+/// At most this many sessions are read, newest first.
 const MAX_SESSIONS: usize = 80;
 /// Messages per session loaded at start; older ones come with "load older".
 const START_MESSAGES: usize = 40;
+/// A first read of a longer transcript takes only its end (Codex sessions reach hundreds of MB).
+const TAIL_BYTES: u64 = 4 << 20;
+/// The most read for a transcript's first line.
+const HEAD_BYTES: u64 = 4 << 20;
 /// A session whose transcript changed this recently, mid-turn, counts as working.
 const WORKING_WINDOW: u64 = 120;
 /// A finished turn waits on you for this long; after that the session is idle.
@@ -165,6 +169,10 @@ pub struct Session {
     pub last_at: u64,
     lines: u64,
     offset: u64,
+    /// Byte position of `partial`'s start, and of the line being read: line ids come from it,
+    /// so they stay the same wherever reading started.
+    line_at: u64,
+    this_line_at: u64,
     partial: String,
     /// Every message so far, for "load older".
     pub entries: Vec<Entry>,
@@ -179,10 +187,16 @@ impl Session {
 
     /// Feeds bytes appended to the transcript; returns the new messages.
     pub fn feed(&mut self, agent: Agent, bytes: &str) -> Vec<Entry> {
-        self.partial.push_str(bytes);
+        // Walk the lines in place: draining each one off the front would copy the rest of a
+        // half-gigabyte transcript once per line.
+        let mut buf = std::mem::take(&mut self.partial);
+        buf.push_str(bytes);
+        let mut start = 0;
         let mut out = Vec::new();
-        while let Some(i) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=i).collect();
+        while let Some(i) = buf[start..].find('\n') {
+            let line = &buf[start..start + i];
+            self.this_line_at = self.line_at + start as u64;
+            start += i + 1;
             self.lines += 1;
             let line = line.trim();
             // Some writers put a record number before the JSON; read from the first brace.
@@ -204,11 +218,33 @@ impl Session {
                 out.push(e);
             }
         }
+        self.line_at += start as u64;
+        self.partial = buf[start..].to_owned();
         out
     }
 
     fn line_id(&self) -> String {
-        format!("{}:{}", self.id, self.lines)
+        format!("{}:{}", self.id, self.this_line_at)
+    }
+
+    /// Starts a first read of a long transcript: its first line (the session's details), then
+    /// only its last `TAIL_BYTES`, from the first whole line there.
+    fn read_tail(&mut self, agent: Agent, path: &Path, len: u64) -> Vec<Entry> {
+        use std::io::{BufRead, Read};
+        let mut head = Vec::new();
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = std::io::BufReader::new(f).take(HEAD_BYTES).read_until(b'\n', &mut head);
+        }
+        if head.ends_with(b"\n") {
+            self.feed(agent, &String::from_utf8_lossy(&head));
+        }
+        let from = len - TAIL_BYTES;
+        let bytes = read_from(path, from);
+        let skip = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+        self.offset = from + bytes.len() as u64;
+        self.line_at = from + skip as u64;
+        self.partial.clear();
+        self.feed(agent, &String::from_utf8_lossy(&bytes[skip..]))
     }
 
     fn claude_line(&mut self, v: &Value) -> Option<Entry> {
@@ -629,9 +665,9 @@ impl AgentConnector {
 
     /// Reads what changed since the last look and tells the engine. The reading is plain file
     /// work, so it runs off the async workers and never holds up other accounts.
-    async fn scan(self: &Arc<Self>, first: bool) -> Result<(), ConnectorError> {
+    async fn scan(self: &Arc<Self>) -> Result<(), ConnectorError> {
         let me = self.clone();
-        let events = tokio::task::spawn_blocking(move || me.collect(first))
+        let events = tokio::task::spawn_blocking(move || me.collect())
             .await
             .map_err(|e| ConnectorError::Fatal(format!("Couldn't read {}'s sessions: {e}", self.agent.name())))?;
         for (i, e) in events.into_iter().enumerate() {
@@ -644,16 +680,28 @@ impl AgentConnector {
     }
 
     /// The events for what changed since the last look.
-    fn collect(&self, first: bool) -> Vec<Event> {
+    fn collect(&self) -> Vec<Event> {
         let now = now_unix();
         let files = self.transcripts();
         let mut events = Vec::new();
+        let (found, mut old, mut beyond, mut added, mut empty) = (files.len(), 0, 0, 0, 0);
+        let first_look = self.sessions.lock().unwrap().is_empty();
         {
             let mut sessions = self.sessions.lock().unwrap();
             for (i, (path, modified)) in files.into_iter().enumerate() {
                 let known = sessions.contains_key(&path);
-                if !known && first && (i >= MAX_SESSIONS || now.saturating_sub(modified) > RECENT.as_secs()) {
+                // Only the newest sessions, on every look: an old transcript is never taken in
+                // later just because it wasn't read at the start.
+                if !known && now.saturating_sub(modified) > RECENT.as_secs() {
+                    old += 1;
                     continue;
+                }
+                if !known && i >= MAX_SESSIONS {
+                    beyond += 1;
+                    continue;
+                }
+                if !known {
+                    added += 1;
                 }
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
@@ -667,7 +715,9 @@ impl AgentConnector {
                     // Rewritten from the start: read it again.
                     t.session = Session::new(stem_id(&path));
                 }
-                if len > t.session.offset {
+                if t.session.offset == 0 && len > TAIL_BYTES + HEAD_BYTES {
+                    fresh = t.session.read_tail(self.agent, &t.path, len);
+                } else if len > t.session.offset {
                     let bytes = read_from(&t.path, t.session.offset);
                     t.session.offset += bytes.len() as u64;
                     fresh = t.session.feed(self.agent, &String::from_utf8_lossy(&bytes));
@@ -678,6 +728,9 @@ impl AgentConnector {
                 }
                 let s = &mut t.session;
                 if s.entries.is_empty() {
+                    if !known {
+                        empty += 1;
+                    }
                     continue;
                 }
                 let had_fresh = !fresh.is_empty();
@@ -720,6 +773,18 @@ impl AgentConnector {
                 }
             }
         }
+        if first_look || added > 0 {
+            tracing::info!(
+                agent = self.agent.key(),
+                found,
+                added,
+                empty,
+                skipped_old = old,
+                skipped_over_cap = beyond,
+                events = events.len(),
+                "read agent sessions"
+            );
+        }
         events
     }
 
@@ -756,9 +821,12 @@ fn read_from(path: &Path, offset: u64) -> Vec<u8> {
     {
         let _ = f.read_to_end(&mut buf);
     }
-    // Only whole UTF-8: keep a cut multi-byte character for the next read.
-    while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-        buf.pop();
+    // Only whole UTF-8: keep a character cut at the end for the next read. A bad byte inside
+    // stays (it's read lossily) rather than throwing away everything after it.
+    if let Err(e) = std::str::from_utf8(&buf)
+        && e.error_len().is_none()
+    {
+        buf.truncate(e.valid_up_to());
     }
     buf
 }
@@ -802,10 +870,10 @@ impl Connector for AgentConnector {
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
         tokio::time::sleep(STARTUP_DELAY).await;
-        self.scan(true).await?;
+        self.scan().await?;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            self.scan(false).await?;
+            self.scan().await?;
         }
     }
 
@@ -890,6 +958,7 @@ impl Connector for AgentConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn wrapped_prompts_give_what_was_said() {
@@ -1003,6 +1072,84 @@ mod tests {
         let mut s = Session::new("x".into());
         let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
         assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "continue"), (false, "Done."), (true, "continue")]);
+    }
+
+    #[test]
+    fn old_sessions_stay_out_on_later_looks_too() {
+        let root = std::env::temp_dir().join(format!("shhh-agents-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let line = |id: &str| {
+            format!(
+                "{{\"timestamp\":\"2026-12-17T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-17T08:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"hi {id}\"}}}}\n"
+            )
+        };
+        let fresh = day.join("rollout-new.jsonl");
+        std::fs::write(&fresh, line("new")).unwrap();
+        let old = day.join("rollout-old.jsonl");
+        std::fs::write(&old, line("old")).unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(90 * 24 * 3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+        // A bad byte inside a transcript doesn't hide the rest of it.
+        let mut bytes = line("bad").into_bytes();
+        bytes.splice(40..40, [0xff]);
+        std::fs::write(day.join("rollout-bad.jsonl"), bytes).unwrap();
+
+        let (sink, _rx) = EventSink::channel(shhh_core::AccountId::new(Channel::Ai, "codex"), 64);
+        let c = AgentConnector { agent: Agent::Codex, root: root.clone(), sink, sessions: Mutex::default(), pending: Mutex::default() };
+        let threads = |ev: Vec<Event>| {
+            let mut t: Vec<String> = ev
+                .into_iter()
+                .filter_map(|e| if let Event::Thread(t) = e { Some(t.remote_id) } else { None })
+                .collect();
+            t.sort();
+            t
+        };
+        assert_eq!(threads(c.collect()), ["new", "rollout-bad"]);
+        assert!(threads(c.collect()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_huge_transcript_is_read_from_its_end() {
+        let root = std::env::temp_dir().join(format!("shhh-agents-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut body = String::from(r#"{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"big","cwd":"/Users/z/app"}}"#);
+        body.push('\n');
+        let pad = "x".repeat(1000);
+        let mut n = 0;
+        while body.len() < 12 << 20 {
+            n += 1;
+            body += &format!(
+                "{{\"timestamp\":\"2026-12-17T08:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"ask {n}\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-17T08:00:02Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"pad\":\"{pad}\"}}}}\n"
+            );
+        }
+        let path = root.join("rollout-big.jsonl");
+        std::fs::write(&path, &body).unwrap();
+        let (sink, _rx) = EventSink::channel(shhh_core::AccountId::new(Channel::Ai, "codex"), 64);
+        let c = AgentConnector { agent: Agent::Codex, root: root.clone(), sink, sessions: Mutex::default(), pending: Mutex::default() };
+        let started = std::time::Instant::now();
+        let ev = c.collect();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let texts: Vec<String> = ev
+            .iter()
+            .filter_map(|e| if let Event::Message(m) = e { Some(shhh_core::model::plain_text(&m.parts)) } else { None })
+            .collect();
+        assert_eq!(texts.len(), START_MESSAGES);
+        assert_eq!(texts.last().unwrap(), &format!("ask {n}"));
+        assert!(ev.iter().any(|e| matches!(e, Event::Thread(t) if t.remote_id == "big")));
+        // Appending later is read from where it left off, with ids by byte position.
+        let at = body.len();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(br#"{"timestamp":"2026-12-17T09:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\n").unwrap();
+        let ev = c.collect();
+        let ids: Vec<String> = ev.iter().filter_map(|e| if let Event::Message(m) = e { Some(m.remote_id.clone()) } else { None }).collect();
+        assert_eq!(ids, [format!("big:{at}")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -461,7 +461,7 @@ fn text_items<'a>(s: &'a State, c: &model::Convo, msgs: &'a [model::Msg], items:
         }
         if m.kind != model::MsgKind::Text {
             let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
-            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new() }));
+            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new(), quotes_open: false }));
             continue;
         }
         let joins = |a: &model::Msg, b: &model::Msg| {

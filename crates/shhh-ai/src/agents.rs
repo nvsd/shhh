@@ -95,7 +95,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => ("claude", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
             Agent::Codex => ("codex", vec!["exec".into(), "resume".into(), id.into(), text.into()]),
-            Agent::Antigravity => ("agy", vec!["chat".into(), "--conversation".into(), id.into(), text.into()]),
+            Agent::Antigravity => ("agy", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
         }
     }
 }
@@ -1241,7 +1241,15 @@ fn read_from(path: &Path, offset: u64) -> Vec<u8> {
 /// `SHHH_CLAUDE_BIN` / `SHHH_CODEX_BIN` name the program directly instead.
 fn agent_command(program: &str, args: &[String], cwd: Option<&str>) -> tokio::process::Command {
     let var = format!("SHHH_{}_BIN", program.to_uppercase());
-    if let Some(bin) = std::env::var_os(&var) {
+    let direct = std::env::var_os(&var).map(PathBuf::from).or_else(|| {
+        if program == "agy" {
+            let p = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/bin/agy"))?;
+            p.is_file().then_some(p)
+        } else {
+            None
+        }
+    });
+    if let Some(bin) = direct {
         let mut c = tokio::process::Command::new(bin);
         c.args(args);
         if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {

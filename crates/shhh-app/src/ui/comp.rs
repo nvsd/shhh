@@ -56,6 +56,12 @@ impl Lift for El {
     }
 }
 
+/// Seven Years' blur-32: blur(32px) saturate(1.3), for floating bars, the composer, menus and
+/// dialogs.
+pub fn glass_blur() -> rune::BackdropBlur {
+    rune::BackdropBlur::new(32.0).saturate(1.3)
+}
+
 // ── Small shared pieces ─────────────────────────────────────────────────────────────────────
 
 /// Shortcut, as keys: a 20 px box, hover fill, hairline strong border, meta text.
@@ -135,12 +141,12 @@ pub fn switch(key: impl Into<String>, label: &str, on: bool, t: &Theme) -> El {
 /// Dialog surface: palette, settings, sheets. bg-surface, a strong hairline, radius 16,
 /// shadow-3.
 pub fn card(t: &Theme) -> El {
-    col().fill(t.over).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
+    col().fill(t.glass).backdrop_blur(glass_blur()).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
 }
 
 /// Menu surface: the scope menu. Radius 12, shadow-2, 4 px inside.
 pub fn menu_card(t: &Theme) -> El {
-    col().fill(t.over).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
+    col().fill(t.glass).backdrop_blur(glass_blur()).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
 }
 
 /// Three signal dots: something is in progress.
@@ -483,8 +489,11 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
 
 /// The list's one line: the scope control (title, unread count, chevron) and search. While
 /// searching it becomes the search field.
+/// Height of the floating headers; content scrolls under them from here.
+pub const HEADER_H: f32 = 52.0;
+
 pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> El {
-    let r = row().key("list/header").w_full().h(52.0).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
+    let r = row().key("list/header").w_full().h(HEADER_H).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
     if s.searching {
         let field = text_input(&s.search, ty::SM)
             .key("search")
@@ -639,15 +648,8 @@ pub fn inbox_list(
     lead: f32,
     t: &Theme,
 ) -> El {
+    // The header floats over the rows on a blurred, see-through bar; the rows scroll under it.
     let mut c = col().key("list").role("navigation").label("Conversations").w_full().h_full().min_h(0.0);
-    c = c.child(list_header(s, title, count, lead, t));
-    if !notices.is_empty() {
-        let mut n = col().key("notices").w_full().px(8.0).pb(8.0).gap(4.0);
-        for it in notices {
-            n = n.child(notice(it, t));
-        }
-        c = c.child(n);
-    }
     let mut body = col()
         .key("rows")
         .role("listbox")
@@ -655,8 +657,16 @@ pub fn inbox_list(
         .focus_group()
         .w_full()
         .px(8.0)
+        .pt(HEADER_H)
         .pb(8.0)
         .gap(0.0);
+    if !notices.is_empty() {
+        let mut n = col().key("notices").w_full().pb(8.0).gap(4.0);
+        for it in notices {
+            n = n.child(notice(it, t));
+        }
+        body = body.child(n);
+    }
     if let Some(e) = &empty {
         let mut box_ = col().key("list/empty").w_full().pt(48.0).px(8.0).gap(4.0).items_start();
         box_ = box_.child(text(e.big.clone()).font(ty::EMPTY).color(t.ink).wrap());
@@ -697,14 +707,21 @@ pub fn inbox_list(
         }
     }
     c = c.child(
-        col()
-            .key("rows/scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(12.0)
-            .child(body),
+        el().key("list/stack").w_full().grow(1.0).min_h(0.0).child(
+            col()
+                .key("rows/scroll")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(body),
+        )
+        .child(
+            el().key("list/bar")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .fill(t.side_bar)
+                .backdrop_blur(glass_blur())
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+                .child(list_header(s, title, count, lead, t)),
+        ),
     );
     if let Some(h) = &s.hold {
         c = c.child(hold_bar(h, t));
@@ -1178,7 +1195,8 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .gap(8.0)
             .items_end()
             .radius(24.0)
-            .fill(t.over)
+            .fill(t.glass)
+            .backdrop_blur(glass_blur())
             .border(0.5, t.line2)
             .lift(2, t)
             .focus_within_ring(0.5, 0.0, t.ink3)

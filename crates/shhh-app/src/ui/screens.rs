@@ -386,20 +386,33 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         it.locked = Some((format!("{} is signed out. Your draft is kept.", capital(&name)), Some("Sign in again".into())));
     }
 
+    // The header and the composer float over the messages, on blurred see-through surfaces like
+    // Seven Years' panel header and composer dock; the messages scroll under both.
+    let dock = 24.0 + 48.0 + 24.0 + if email { 48.0 } else { 0.0 } + if it.note.is_some() || it.note_tag.is_some() { 26.0 } else { 0.0 };
     frame
         .label(format!("Conversation with {}", c.title))
-        .child(el().w_full().max_w(712.0).self_center().child(conv_header(&head, t)))
+        .padding(0.0)
         .child(
             col()
                 .key("conv/scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .scroll(rune::ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(16.0)
-                .child(body),
+                .child(col().w_full().px(24.0).pt(comp::HEADER_H).pb(dock).child(body)),
         )
-        .child(el().w_full().max_w(712.0).self_center().child(comp::composer(s, &it, t)))
+        .child(
+            el().key("conv/bar")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .px(24.0)
+                .fill(t.content_bar)
+                .backdrop_blur(comp::glass_blur())
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+                .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(conv_header(&head, t)))),
+        )
+        .child(
+            el().key("conv/dock")
+                .pin(Some(24.0), None, Some(24.0), Some(24.0))
+                .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(comp::composer(s, &it, t)))),
+        )
 }
 
 fn summary_block(sum: &Summary, t: &Theme) -> El {

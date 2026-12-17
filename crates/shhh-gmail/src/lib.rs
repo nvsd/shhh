@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod doc;
+pub mod html;
 pub mod mime;
 
 use std::sync::Arc;
@@ -42,6 +44,18 @@ const POLL: Duration = Duration::from_secs(60);
 /// Marks cursors saved since spam and trash stopped showing. A cursor without it gets one pass
 /// over recent spam and trash first, which takes away what older builds showed.
 const CURSOR_V2: &str = "v2:";
+/// A cursor saved part way through that pass: `v2r<next index>:<history id>`. The pass picks up
+/// from there on the next connect instead of starting over.
+const CURSOR_RECHECK: &str = "v2r";
+/// How long a paused recheck waits before it tries again in the same session.
+const RECHECK_RETRY: Duration = Duration::from_secs(10 * 60);
+/// How many recent spam and trash threads the one-time pass reads.
+const RECHECK_MAX_THREADS: usize = 200;
+/// Gmail allows 250 quota units per second per user; stay well under it so a first sync and a
+/// recheck running together never trip the per-minute limit.
+const UNITS_PER_SEC: f64 = 150.0;
+/// How many times one call waits out a rate limit before giving up on it.
+const RATE_LIMIT_TRIES: u32 = 6;
 
 /// What the keychain holds for one Gmail account.
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,6 +101,7 @@ impl ConnectorFactory for GmailFactory {
             http,
             sink: init.sink,
             wake: Notify::new(),
+            pacer: tokio::sync::Mutex::new(tokio::time::Instant::now()),
         }))
     }
 
@@ -109,8 +124,19 @@ impl Login for GmailLogin {
             return LoginStep::Failed { reason: "Cancelled".into() };
         }
         let Some(pending) = self.pending.take() else {
+            // No client yet: ask for the person's own, keep it, then carry on.
+            if let Some(LoginInput::Secret(text)) = &input {
+                match oauth::GoogleClient::parse(text) {
+                    Ok(c) => {
+                        if let Err(e) = oauth::set_google_client(c) {
+                            return LoginStep::Failed { reason: format!("Couldn't keep your Google client: {e}") };
+                        }
+                    }
+                    Err(e) => return LoginStep::Failed { reason: e },
+                }
+            }
             let Some(client) = oauth::google(&[GMAIL_SCOPE]) else {
-                return LoginStep::Failed { reason: oauth::GOOGLE_NOT_CONFIGURED.into() };
+                return oauth::ask_for_google_client();
             };
             return match PendingAuth::start(client).await {
                 Ok(p) => {
@@ -178,6 +204,85 @@ pub struct GmailConnector {
     http: reqwest::Client,
     sink: EventSink,
     wake: Notify,
+    /// When the next call may go out: every call books its quota cost here first.
+    pacer: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+/// The quota units Gmail charges for a call (developers.google.com/gmail/api/reference/quota).
+fn quota_units(method: &reqwest::Method, path: &str) -> f64 {
+    if path.ends_with("/send") {
+        100.0
+    } else if path.starts_with("/history") {
+        2.0
+    } else if path.starts_with("/profile") {
+        1.0
+    } else if path.contains("/attachments/") {
+        5.0
+    } else if *method == reqwest::Method::GET && path.starts_with("/messages/") {
+        5.0
+    } else {
+        10.0
+    }
+}
+
+/// Whether an error answer means "slow down" rather than "no": 429, or a 403 whose reason is a
+/// rate or quota limit.
+fn is_rate_limited(status: u16, body: &Value) -> bool {
+    if status == 429 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    let reasons = body["error"]["errors"].as_array().into_iter().flatten().filter_map(|e| e["reason"].as_str());
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    reasons.chain(std::iter::once(body["error"]["status"].as_str().unwrap_or_default())).any(|r| {
+        matches!(r, "rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded" | "RESOURCE_EXHAUSTED")
+    }) || msg.contains("Quota exceeded")
+}
+
+/// How long to wait before rate-limited try `n` (0-based): Retry-After when Gmail gives one,
+/// else 2, 4, 8, 16, 32 seconds, plus up to a second of jitter.
+fn rate_limit_wait(n: u32, retry_after: Option<u64>) -> Duration {
+    let base = retry_after.unwrap_or(2u64 << n.min(4)).min(120);
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_millis() as u64)
+        .unwrap_or(0);
+    Duration::from_secs(base) + Duration::from_millis(jitter)
+}
+
+/// Where a saved cursor leaves the one-time spam and trash pass.
+#[derive(Debug, PartialEq)]
+enum Resume<'a> {
+    /// No cursor: a full sync, after which nothing needs rechecking.
+    Fresh,
+    /// The pass is done (or never needed): carry on from this history id.
+    Done(&'a str),
+    /// The pass still has to run, from this index, then carry on from the history id.
+    Recheck(usize, &'a str),
+}
+
+/// The cursor to save: the history id, marked done or with where the recheck resumes.
+fn cursor_for(raw: &str, recheck: Option<usize>) -> String {
+    match recheck {
+        Some(n) => format!("{CURSOR_RECHECK}{n}:{raw}"),
+        None => format!("{CURSOR_V2}{raw}"),
+    }
+}
+
+fn parse_cursor(c: Option<&str>) -> Resume<'_> {
+    let Some(c) = c else { return Resume::Fresh };
+    if let Some(raw) = c.strip_prefix(CURSOR_V2) {
+        return Resume::Done(raw);
+    }
+    if let Some(rest) = c.strip_prefix(CURSOR_RECHECK)
+        && let Some((n, raw)) = rest.split_once(':')
+        && let Ok(n) = n.parse()
+    {
+        return Resume::Recheck(n, raw);
+    }
+    Resume::Recheck(0, c)
 }
 
 fn map_oauth(e: OAuthError) -> ConnectorError {
@@ -202,7 +307,26 @@ impl GmailConnector {
         Ok(token)
     }
 
-    /// One API call, retrying once with a fresh token after a 401.
+    /// Waits until this call's quota cost fits under [`UNITS_PER_SEC`].
+    async fn pace(&self, units: f64) {
+        let at = {
+            let mut next = self.pacer.lock().await;
+            let now = tokio::time::Instant::now();
+            let at = (*next).max(now);
+            *next = at + Duration::from_secs_f64(units / UNITS_PER_SEC);
+            at
+        };
+        tokio::time::sleep_until(at).await;
+    }
+
+    /// Pushes every later call back by `wait`, so concurrent callers back off together.
+    async fn hold_off(&self, wait: Duration) {
+        let mut next = self.pacer.lock().await;
+        *next = (*next).max(tokio::time::Instant::now() + wait);
+    }
+
+    /// One API call, paced to Gmail's quota. Retries once with a fresh token after a 401, and
+    /// waits out rate limits (429, or a 403 for quota) with backoff before giving up.
     async fn call(
         &self,
         method: reqwest::Method,
@@ -210,7 +334,11 @@ impl GmailConnector {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<Value, ConnectorError> {
-        for attempt in 0..2 {
+        let units = quota_units(&method, path);
+        let mut refreshed = false;
+        let mut limited = 0;
+        loop {
+            self.pace(units).await;
             let token = self.token().await?;
             let mut req = self
                 .http
@@ -222,17 +350,37 @@ impl GmailConnector {
             }
             let resp = req.send().await.map_err(ConnectorError::transient)?;
             let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
                 self.keeper.invalidate().await;
                 continue;
             }
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
             let text = resp.text().await.map_err(ConnectorError::transient)?;
             if status.is_success() {
                 return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
             }
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+            if is_rate_limited(status.as_u16(), &parsed) {
+                if limited + 1 >= RATE_LIMIT_TRIES {
+                    tracing::warn!(account = %self.email, path, "Gmail rate limit held; giving up on this call");
+                    return Err(ConnectorError::Transient(
+                        "Gmail asked Shhh to slow down. It will pick up again in a minute.".into(),
+                    ));
+                }
+                let wait = rate_limit_wait(limited, retry_after);
+                limited += 1;
+                tracing::info!(account = %self.email, path, wait = ?wait, "Gmail rate limit; waiting");
+                self.hold_off(wait).await;
+                continue;
+            }
+            let msg = parsed["error"]["message"]
+                .as_str()
+                .map(str::to_owned)
                 .unwrap_or_else(|| status.to_string());
             return Err(match status.as_u16() {
                 401 => ConnectorError::NeedsSignIn(format!("Gmail refused the sign-in: {msg}")),
@@ -244,7 +392,6 @@ impl GmailConnector {
                 _ => ConnectorError::Fatal(msg),
             });
         }
-        Err(ConnectorError::NeedsSignIn("Gmail refused the sign-in".into()))
     }
 
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ConnectorError> {
@@ -286,25 +433,56 @@ impl GmailConnector {
     }
 
     /// Reads recent threads holding spam or trash again, once, so ones an older build stored
-    /// lose those messages (or go, when nothing else is left in them).
-    async fn recheck_spam_and_trash(&self) -> Result<(), ConnectorError> {
+    /// lose those messages (or go, when nothing else is left in them). Labels only, paced by
+    /// [`Self::call`], starting at `from`. Saves its place in the cursor as it goes (see
+    /// [`cursor_for`]) and stops early, without failing the sync, when Gmail keeps refusing.
+    /// Returns where it stopped, or `None` once every thread is done.
+    async fn recheck_spam_and_trash(&self, from: usize, raw: &str) -> Result<Option<usize>, ConnectorError> {
         let q = vec![
             ("q", format!("(in:spam OR in:trash) {FIRST_SYNC_QUERY}")),
             ("includeSpamTrash", "true".to_owned()),
-            ("maxResults", "200".to_owned()),
+            ("maxResults", RECHECK_MAX_THREADS.to_string()),
         ];
-        let v = self.get("/threads", &q).await?;
+        let v = match self.get("/threads", &q).await {
+            Ok(v) => v,
+            Err(ConnectorError::Transient(e)) => {
+                tracing::info!(error = %e, "Gmail is busy; the spam and trash recheck will try later");
+                return Ok(Some(from));
+            }
+            Err(e) => return Err(e),
+        };
         let ids: Vec<String> = v["threads"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t["id"].as_str().map(str::to_owned))
             .collect();
-        tracing::info!(account = %self.email, threads = ids.len(), "rechecking spam and trash once");
-        for id in ids {
-            self.sync_thread(&id).await?;
+        tracing::info!(account = %self.email, threads = ids.len(), from, "rechecking spam and trash once");
+        for (i, id) in ids.iter().enumerate().skip(from) {
+            let t = match self.thread(id, "minimal").await {
+                Ok(t) => t,
+                Err(ConnectorError::Transient(e)) => {
+                    tracing::info!(error = %e, at = i, "Gmail is busy; pausing the spam and trash recheck");
+                    self.sink.emit(Event::Cursor { cursor: cursor_for(raw, Some(i)) }).await?;
+                    return Ok(Some(i));
+                }
+                Err(ConnectorError::Fatal(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let hidden: Vec<_> = t.messages.iter().filter(|m| m.is_spam_or_trash()).collect();
+            if !hidden.is_empty() && hidden.len() == t.messages.len() {
+                self.sink.emit(Event::ThreadGone { thread: t.id.clone() }).await?;
+            } else {
+                for m in hidden {
+                    self.sink.emit(Event::MessageGone { thread: t.id.clone(), message: m.id.clone() }).await?;
+                }
+            }
+            if (i + 1) % 20 == 0 {
+                self.sink.emit(Event::Cursor { cursor: cursor_for(raw, Some(i + 1)) }).await?;
+            }
         }
-        Ok(())
+        self.sink.emit(Event::Cursor { cursor: cursor_for(raw, None) }).await?;
+        Ok(None)
     }
 
     /// The first run (or a cursor Gmail no longer knows): recent threads, newest first.
@@ -491,41 +669,51 @@ impl Connector for GmailConnector {
         }
         let _idle = AbortOnDrop(idle);
 
-        let mut cursor = match cursor {
-            Some(c) => match c.strip_prefix(CURSOR_V2) {
-                Some(raw) => raw.to_owned(),
-                None => {
-                    self.recheck_spam_and_trash().await?;
-                    self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{c}") }).await?;
-                    c
-                }
-            },
-            None => {
+        // The one-time spam and trash pass: where it still has to start, and when it last tried.
+        let mut recheck: Option<usize> = None;
+        let mut cursor = match parse_cursor(cursor.as_deref()) {
+            Resume::Done(raw) => raw.to_owned(),
+            Resume::Recheck(from, raw) => {
+                recheck = self.recheck_spam_and_trash(from, raw).await?;
+                raw.to_owned()
+            }
+            Resume::Fresh => {
                 let c = self.full_sync().await?;
-                self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{c}") }).await?;
+                self.sink.emit(Event::Cursor { cursor: cursor_for(&c, None) }).await?;
                 c
             }
         };
+        let mut last_recheck = tokio::time::Instant::now();
         loop {
             match self.incremental(&cursor).await? {
                 Some(next) => {
                     if next != cursor {
                         cursor = next;
-                        self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{cursor}") }).await?;
+                        self.sink.emit(Event::Cursor { cursor: cursor_for(&cursor, recheck) }).await?;
                     }
                 }
                 None => {
                     tracing::info!(account = %self.email, "history expired; full resync");
                     cursor = self.full_sync().await?;
-                    self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{cursor}") }).await?;
+                    // A full sync reads only what should show, so nothing is left to recheck.
+                    recheck = None;
+                    self.sink.emit(Event::Cursor { cursor: cursor_for(&cursor, None) }).await?;
                 }
+            }
+            if let Some(from) = recheck
+                && last_recheck.elapsed() >= RECHECK_RETRY
+            {
+                last_recheck = tokio::time::Instant::now();
+                recheck = self.recheck_spam_and_trash(from, &cursor).await?;
             }
             let _ = tokio::time::timeout(POLL, self.wake.notified()).await;
         }
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
-        let thread = self.thread(&out.thread, "metadata").await.ok();
+        // A first email to someone: there is no Gmail thread yet, and the send makes one.
+        let new = shhh_core::is_new_thread(&out.thread);
+        let thread = if new { None } else { self.thread(&out.thread, "metadata").await.ok() };
         let last = thread.as_ref().and_then(|t| {
             t.messages.iter().rev().find(|m| !m.label_ids.iter().any(|l| l == "DRAFT"))
         });
@@ -538,7 +726,7 @@ impl Connector for GmailConnector {
             &self.name,
             last,
             &fallback,
-            &out.thread_title,
+            if new { "" } else { &out.thread_title },
             &out.body,
             &out.local_id,
         );
@@ -551,6 +739,7 @@ impl Connector for GmailConnector {
             .await?;
         self.wake.notify_one();
         Ok(SendReceipt {
+            thread: if new { v["threadId"].as_str().map(str::to_owned) } else { None },
             remote_id: v["id"].as_str().map(str::to_owned),
             sent_at: shhh_core::now_unix(),
         })
@@ -605,12 +794,37 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn login_explains_a_missing_client() {
+    async fn login_asks_for_a_client_when_there_is_none() {
         if oauth::google(&[]).is_some() {
             return;
         }
         let step = GmailLogin::default().next(None).await;
-        assert!(matches!(step, LoginStep::Failed { reason } if reason.contains("SHHH_GOOGLE_CLIENT_ID")));
+        assert!(matches!(step, LoginStep::AskSecret { .. }));
+    }
+
+    #[test]
+    fn cursors_remember_the_recheck() {
+        assert_eq!(parse_cursor(None), Resume::Fresh);
+        assert_eq!(parse_cursor(Some("123")), Resume::Recheck(0, "123"));
+        assert_eq!(parse_cursor(Some("v2:123")), Resume::Done("123"));
+        assert_eq!(parse_cursor(Some(&cursor_for("123", Some(40)))), Resume::Recheck(40, "123"));
+        assert_eq!(parse_cursor(Some(&cursor_for("123", None))), Resume::Done("123"));
+        // A malformed resume marker starts the pass over rather than skipping it.
+        assert_eq!(parse_cursor(Some("v2rx:123")), Resume::Recheck(0, "v2rx:123"));
+    }
+
+    #[test]
+    fn quota_errors_are_rate_limits() {
+        let quota = serde_json::json!({"error": {"code": 403, "message": "Quota exceeded for quota metric 'Queries' and limit 'Queries per minute per user'", "status": "PERMISSION_DENIED"}});
+        assert!(is_rate_limited(403, &quota));
+        let user = serde_json::json!({"error": {"errors": [{"reason": "userRateLimitExceeded"}]}});
+        assert!(is_rate_limited(403, &user));
+        assert!(is_rate_limited(429, &Value::Null));
+        let denied = serde_json::json!({"error": {"message": "Request had insufficient authentication scopes."}});
+        assert!(!is_rate_limited(403, &denied));
+        assert!(rate_limit_wait(0, None) >= Duration::from_secs(2));
+        assert!(rate_limit_wait(9, None) < Duration::from_secs(34));
+        assert!(rate_limit_wait(0, Some(7)) >= Duration::from_secs(7));
     }
 
     #[test]

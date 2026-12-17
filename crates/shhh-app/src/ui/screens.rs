@@ -14,6 +14,7 @@ use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
 use crate::model::{self, Scope};
+use crate::plain::{self, Context};
 use crate::{Connect, LIST_W, NARROW, Overlay, State, Summary, ThemePref};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -86,11 +87,12 @@ fn notices(s: &State) -> Vec<NoticeItem> {
         });
     } else {
         for a in troubled {
-            let name = if s.account_label(&a.id).is_empty() { a.label.clone() } else { format!("{} mail", a.label) };
+            let name = plain::account_name(a, !s.account_label(&a.id).is_empty());
+            let why = |w: &str| plain::plain(Some(plain::network(a)), w, Context::Account);
             let (text, action) = match &a.state {
-                AccountState::NeedsSignIn(_) => (format!("{} is signed out.", capital(&name)), "Sign in again"),
-                AccountState::Degraded(why) if a.channel == Channel::Discord => (why.clone(), "Open in Discord"),
-                AccountState::Degraded(why) => (why.clone(), "Try again"),
+                AccountState::NeedsSignIn(_) => (format!("{name} is signed out."), "Sign in again"),
+                AccountState::Degraded(w) if a.channel == Channel::Discord => (why(w), "Open in Discord"),
+                AccountState::Degraded(w) => (why(w), "Try again"),
                 _ => continue,
             };
             out.push(NoticeItem { key: a.id.as_str().to_owned(), alert: true, text, action: Some(action.into()), dismiss: false });
@@ -126,11 +128,6 @@ fn notices(s: &State) -> Vec<NoticeItem> {
         });
     }
     out
-}
-
-fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn list(s: &State, lead: f32, t: &Theme) -> El {
@@ -223,7 +220,8 @@ fn scope_menu(s: &State, t: &Theme) -> El {
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     for (i, ch) in model::CHANNELS.iter().enumerate() {
         let accounts: Vec<_> = s.accounts.iter().filter(|a| a.channel == *ch).collect();
-        if accounts.is_empty() {
+        // Fi has no account of its own: its texts come through the Google Messages pairing.
+        if accounts.is_empty() && !s.convos.iter().any(|c| c.channel == *ch) {
             continue;
         }
         let sc = Scope::Channel(*ch);
@@ -284,14 +282,19 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         meta,
         back: narrow,
         actions: true,
-        ai: s.has_ai() && c.channel != Channel::Ai,
+        ai: s.has_model() && c.channel != Channel::Ai,
         pinned: c.pinned,
         muted: c.muted,
         lead: (lead - 18.0).max(0.0),
     };
     let msgs = s.messages.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
     let mut items = Vec::new();
+    let texts = matches!(c.channel, Channel::GoogleMessages | Channel::GoogleFi);
+    if texts {
+        text_items(s, c, msgs, &mut items);
+    }
     let mut day = None;
+    let msgs = if texts { &[][..] } else { msgs };
     let group = c.is_group() || email;
     let mut run: Vec<&model::Msg> = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
@@ -322,7 +325,8 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         let _ = group;
         let name = email || (first && !m.from_me);
         let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
-        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra }));
+        let quotes_open = s.quotes_open.contains(&m.id);
+        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open }));
     }
 
     let mut body = col().w_full().max_w(712.0).self_center().pt(8.0).pb(16.0).gap(16.0);
@@ -359,8 +363,8 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 ("Bcc".into(), String::new()),
                 ("Subject".into(), format!("Re: {}", c.subject)),
             ];
-        } else {
-            let first = first.split(' ').next().unwrap_or("").to_owned();
+        } else if !c.no_reply() {
+            // The whole name: "To Olde Soul Barbershop", not "To Olde".
             it.summary = match others {
                 0 => format!("To {first}"),
                 1 => format!("To {first} and 1 other"),
@@ -377,29 +381,118 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         it.note = Some(("Edit it, or press Enter to send. Esc clears.".into(), t.ink3));
     }
     if let Some(e) = &s.error {
-        it.note = Some((e.clone(), t.bad));
+        it.note = Some((plain::plain(None, e, Context::App), t.bad));
     }
     if let Some(a) = account
         && let AccountState::NeedsSignIn(_) = a.state
     {
-        let name = if label.is_empty() { a.label.clone() } else { format!("{} mail", label) };
-        it.locked = Some((format!("{} is signed out. Your draft is kept.", capital(&name)), Some("Sign in again".into())));
+        let name = plain::account_name(a, !label.is_empty());
+        it.locked = Some((format!("{name} is signed out. Your draft is kept."), Some("Sign in again".into())));
+    } else if c.no_reply() {
+        it.note = None;
+        it.note_key = None;
+        it.locked = Some((format!("{} doesn't read replies.", c.title), None));
     }
 
+    // The header and the composer float over the messages, on blurred see-through surfaces like
+    // Seven Years' panel header and composer dock; the messages scroll under both.
+    // Room under the last message for the dock: its fade, the composer, and whatever sits with
+    // it (the email summary or open fields, a note).
+    let dock = 24.0
+        + 48.0
+        + 24.0
+        + 16.0
+        + if email { if it.fields.is_empty() { 28.0 } else { 8.0 + 32.0 * it.fields.len() as f32 } } else { 0.0 }
+        + if it.note.is_some() || it.note_tag.is_some() { 26.0 } else { 0.0 };
     frame
         .label(format!("Conversation with {}", c.title))
-        .child(el().w_full().max_w(712.0).self_center().child(conv_header(&head, t)))
+        .padding(0.0)
         .child(
             col()
                 .key("conv/scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(16.0)
-                .child(body),
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .scroll(rune::ScrollSpec { stick_bottom: !email })
+                .child(col().w_full().px(24.0).pt(comp::HEADER_H + 8.0).pb(dock).child(body)),
         )
-        .child(el().w_full().max_w(712.0).self_center().child(comp::composer(s, &it, t)))
+        .child(
+            el().key("conv/bar")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .px(24.0)
+                .fill(t.content_bar)
+                .backdrop_blur(comp::glass_blur())
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+                .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(conv_header(&head, t)))),
+        )
+        .child(
+            // The dock fades the messages behind it, then holds the composer on the pane colour,
+            // so nothing reads through the reply fields or the note even without the blur.
+            el().key("conv/dock")
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .px(24.0)
+                .pt(24.0)
+                .pb(24.0)
+                .linear_gradient(std::f32::consts::PI, [(0.0, t.content.alpha(0.0)), (0.3, t.content.alpha(0.96)), (1.0, t.content)])
+                .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(comp::composer(s, &it, t)))),
+        )
+}
+
+/// A text conversation as a messenger shows it: runs of bubbles from one sender stacked
+/// tight, a time after a pause, names only in groups, and the delivery state under my latest.
+fn text_items<'a>(s: &'a State, c: &model::Convo, msgs: &'a [model::Msg], items: &mut Vec<ThreadItem<'a>>) {
+    let group = c.is_group();
+    let last_mine = msgs.iter().rposition(|m| m.from_me && !m.failed());
+    let mut day = None;
+    for (i, m) in msgs.iter().enumerate() {
+        let d = time::day_key(m.sent_at);
+        let prev = i.checked_sub(1).and_then(|p| msgs.get(p));
+        let next = msgs.get(i + 1);
+        let mut gap = false;
+        if day != Some(d) {
+            day = Some(d);
+            items.push(ThreadItem::Day(time::day_label(m.sent_at, s.now)));
+            gap = true;
+        } else if prev.is_some_and(|p| m.sent_at.saturating_sub(p.sent_at) > 3600) {
+            items.push(ThreadItem::Time(time::clock(m.sent_at)));
+            gap = true;
+        }
+        let fresh = s.fresh_from.as_deref() == Some(m.id.as_str());
+        if fresh {
+            items.push(ThreadItem::Fresh);
+        }
+        if m.kind != model::MsgKind::Text {
+            let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
+            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new() }));
+            continue;
+        }
+        let joins = |a: &model::Msg, b: &model::Msg| {
+            a.kind == model::MsgKind::Text
+                && b.kind == model::MsgKind::Text
+                && a.from_me == b.from_me
+                && a.sender == b.sender
+                && b.sent_at.saturating_sub(a.sent_at) < 600
+                && time::day_key(a.sent_at) == time::day_key(b.sent_at)
+        };
+        let first = gap || fresh || prev.is_none_or(|p| !joins(p, m) || p.failed() || !p.reactions.is_empty());
+        let last = next.is_none_or(|n| {
+            !joins(m, n)
+                || n.sent_at.saturating_sub(m.sent_at) > 3600
+                || s.fresh_from.as_deref() == Some(n.id.as_str())
+                || m.failed()
+                || !m.reactions.is_empty()
+        });
+        let meta = if m.failed() {
+            Some(comp::delivery(m))
+        } else if Some(i) == last_mine {
+            Some(comp::delivery_short(m))
+        } else {
+            None
+        };
+        let above = if gap || fresh || i == 0 { 0.0 } else if first { 12.0 } else { 2.0 };
+        items.push(ThreadItem::Bubble(
+            comp::BubbleView { msg: m, first, last, name: group && first && !m.from_me, meta, images: &s.images },
+            above,
+        ));
+    }
 }
 
 fn summary_block(sum: &Summary, t: &Theme) -> El {
@@ -427,7 +520,7 @@ fn summary_block(sum: &Summary, t: &Theme) -> El {
                 icon_button("summary/x", "Close summary", Glyph::X, t.ink3, t).my(-6.0).on_press(|s: &mut State| s.summary = None),
             ))
             .child(text(text_.clone()).font(ty::READ).color(t.ink).wrap().selectable(true)),
-        Summary::Failed(why) => c.child(tag).child(text(format!("Couldn't summarize. {why}")).font(ty::SM).color(t.bad).wrap()),
+        Summary::Failed(why) => c.child(tag).child(text(format!("Couldn't summarize. {}", plain::plain(None, why, Context::App))).font(ty::SM).color(t.bad).wrap()),
     }
 }
 
@@ -450,11 +543,17 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
 #[derive(Clone)]
 enum Pal {
     Open(shhh_core::ThreadId),
+    /// A new email or text: from this account, to this address or number.
+    Start(shhh_core::AccountId, String),
+    /// A new AI chat, asking this when it isn't empty.
+    Chat(shhh_core::AccountId, String),
     New,
     CatchUp,
     Hold,
     Draft,
     Settings,
+    /// No account can reach what was typed: add one.
+    Connect,
 }
 
 fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
@@ -463,17 +562,69 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     let convo = |c: &model::Convo| OptionItem {
         label: c.title.clone(),
         channel: Some(c.brand()),
+        // What it's about, so four "Amazon.com" hits read apart: the subject, else the last line.
         sub: {
+            let about = if c.subject.is_empty() { &c.preview } else { &c.subject };
+            let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
             let l = s.account_label(&c.account);
-            if l.is_empty() { c.subtitle.clone() } else { l }
+            match (about.is_empty(), l.is_empty()) {
+                (true, true) => c.subtitle.clone(),
+                (true, false) => l,
+                (false, true) => about,
+                (false, false) => format!("{about} · {l}"),
+            }
         },
+        time: time::age(c.last_activity, s.now),
         tall: true,
         ..OptionItem::default()
     };
+    // A typed address or number starts a conversation, from each account that can reach it.
+    let raw = s.palette.text.trim();
+    let to = model::as_email(raw).map(|a| (a, true)).or_else(|| model::as_phone(raw).map(|n| (n, false)));
+    if let Some((addr, email)) = &to {
+        let from: Vec<&model::AccountView> = s
+            .accounts
+            .iter()
+            .filter(|a| if *email { a.channel == Channel::Email } else { matches!(a.channel, Channel::GoogleMessages | Channel::GoogleFi) })
+            .collect();
+        let shown = if *email { addr.clone() } else { raw.to_owned() };
+        for a in &from {
+            out.push((
+                "New".to_owned(),
+                OptionItem {
+                    label: format!("{} {shown}", if *email { "Email" } else { "Text" }),
+                    channel: Some(Brand::of(a.channel, a.id.as_str())),
+                    sub: if from.len() > 1 { format!("from {}", if a.handle.is_empty() { &a.label } else { &a.handle }) } else { String::new() },
+                    tall: true,
+                    ..OptionItem::default()
+                },
+                Pal::Start(a.id.clone(), addr.clone()),
+            ));
+        }
+        if from.is_empty() {
+            let what = if *email { "Connect Gmail to email" } else { "Connect Google Messages to text" };
+            out.push((
+                "New".to_owned(),
+                OptionItem { label: format!("{what} {shown}"), glyph: Some(Glyph::Plus), tall: true, ..OptionItem::default() },
+                Pal::Connect,
+            ));
+        }
+    }
     let mut convos: Vec<&model::Convo> = s
         .convos
         .iter()
-        .filter(|c| q.is_empty() || c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q))
+        .filter(|c| {
+            q.is_empty()
+                || c.title.to_lowercase().contains(&q)
+                || c.subtitle.to_lowercase().contains(&q)
+                || c.subject.to_lowercase().contains(&q)
+                // A typed number finds its conversation however the number is written there.
+                || matches!(&to, Some((n, false)) if {
+                    let d: String = c.subtitle.chars().filter(char::is_ascii_digit).collect();
+                    let n = n.trim_start_matches('+');
+                    d.len() >= 7 && (d.ends_with(n) || n.ends_with(&d))
+                })
+        })
         .filter(|c| !new || c.kind != ThreadKind::Channel)
         .collect();
     convos.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
@@ -481,11 +632,29 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     for c in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
         out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
     }
+    // New AI chats: plain, or asking what was typed.
+    if new && to.is_none() {
+        for a in s.accounts.iter().filter(|a| a.channel == Channel::Ai) {
+            let Some(name) = model::chat_name(&a.id) else { continue };
+            let names_it = !q.is_empty() && name.to_lowercase().starts_with(&q);
+            let (label, sub, ask) = if q.is_empty() || names_it {
+                (format!("New chat with {name}"), String::new(), String::new())
+            } else {
+                (format!("Ask {name}"), raw.to_owned(), raw.to_owned())
+            };
+            out.push((
+                "AI".to_owned(),
+                OptionItem { label, channel: Some(Brand::of(Channel::Ai, a.id.as_str())), sub, tall: true, ..OptionItem::default() },
+                Pal::Chat(a.id.clone(), ask),
+            ));
+        }
+    }
     if !new {
-        let ai = s.has_ai();
+        // Catch up always shows: without an AI it opens "Connect AI" instead.
+        let ai = s.has_model();
         let acts: [(&str, Glyph, &str, Pal, bool); 5] = [
             ("New message", Glyph::Plus, "⌘N", Pal::New, true),
-            ("Catch up", Glyph::Ai, "", Pal::CatchUp, ai),
+            ("Catch up", Glyph::Ai, "", Pal::CatchUp, true),
             (if s.hold.is_some() { "Stop holding notifications" } else { "Hold notifications" }, Glyph::Hold, "⌘⇧H", Pal::Hold, true),
             ("Draft a reply with AI", Glyph::Ai, "⌘J", Pal::Draft, ai && s.selected.is_some()),
             ("Settings", Glyph::More, "⌘,", Pal::Settings, true),
@@ -507,6 +676,9 @@ fn run_pal(s: &mut State, p: Pal, tx: &mut Tx) {
             tx.focus("composer", false);
         }
         Pal::New => s.open_palette(true, tx),
+        Pal::Start(account, to) => s.start_conversation(account, to, tx),
+        Pal::Chat(account, text) => s.new_chat(account, text, tx),
+        Pal::Connect => s.connect(tx),
         Pal::CatchUp => s.catch_up(tx),
         Pal::Hold => s.toggle_hold(),
         Pal::Draft => s.ai_draft(tx),
@@ -520,7 +692,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
     let field = text_input(&s.palette, ty::HEAD_400)
         .key("palette/input")
         .label(if new { "Who to message" } else { "Jump to a conversation, or run a command" })
-        .placeholder(if new { "Who to message" } else { "Jump to a conversation, or run a command" }, t.ink3)
+        .placeholder(if new { "A name, email or phone number" } else { "Jump to a conversation, or run a command" }, t.ink3)
         .color(t.ink)
         .caret_color(t.ink)
         .single_line()
@@ -620,13 +792,25 @@ fn tabs(key: &str, options: &[&str], at: usize, set: fn(&mut State, usize), t: &
 }
 
 fn settings(s: &State, t: &Theme) -> El {
-    let mut c = col().w_full().px(24.0).pb(24.0);
+    // Keyed by the rows it holds: when an account is added, removed or unfolded the content
+    // mounts fresh, so macOS accessibility drops the old row frames instead of keeping them
+    // where the rows used to be (Add account answered as the row that had moved up over it).
+    let layout = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for a in &s.accounts {
+            a.id.as_str().hash(&mut h);
+        }
+        s.expanded.as_ref().map(|e| e.as_str()).hash(&mut h);
+        h.finish()
+    };
+    let mut c = col().key(format!("settings/rows/{layout:x}")).w_full().px(24.0).pb(24.0);
     c = c.child(section("Accounts", t));
     for a in &s.accounts {
         let open = s.expanded.as_ref() == Some(&a.id);
         let (state, color, action) = match &a.state {
             AccountState::NeedsSignIn(_) => ("Signed out".to_owned(), t.bad, Some("Sign in again")),
-            AccountState::Degraded(w) => (w.clone(), t.bad, Some("Try again")),
+            AccountState::Degraded(_) => ("Not syncing".to_owned(), t.bad, Some("Try again")),
             AccountState::Offline => ("Offline".to_owned(), t.ink3, None),
             AccountState::Connecting => ("Connecting".to_owned(), t.ink3, None),
             AccountState::Live => (String::new(), t.ink3, None),
@@ -636,6 +820,8 @@ fn settings(s: &State, t: &Theme) -> El {
             .key(format!("acct/{}", a.id.as_str()))
             .role("button")
             .label(format!("{} {}", a.label, a.handle))
+            .description(if state.is_empty() { "Show options".to_owned() } else { format!("{state}. Show options") })
+            .expanded(open)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
@@ -645,7 +831,7 @@ fn settings(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| {
                 s.expanded = if s.expanded.as_ref() == Some(&id) { None } else { Some(id.clone()) };
             })
-            .child(channel(Brand::of(a.channel, a.id.as_str()), Tone::Color, 16.0, t))
+            .child(channel(Brand::of(a.channel, a.id.as_str()), Tone::Color, 16.0, t).a11y_hidden())
             .child(text(a.label.clone()).font(ty::UI_500).color(t.ink))
             .child(text(a.handle.clone()).font(ty::SM).color(t.ink3).shrink().truncate())
             .child(spacer());
@@ -653,11 +839,10 @@ fn settings(s: &State, t: &Theme) -> El {
             r = r.child(text(state).font(ty::SM).color(color).shrink().truncate());
         }
         if let Some(act) = action {
-            let ch = a.channel;
             let id = a.id.clone();
             r = r.child(link(format!("acct/{}/fix", a.id.as_str()), act, ty::SM_500, t.sig, t).on_press(move |s: &mut State, tx: &mut Tx| {
                 if matches!(s.account(&id).map(|a| &a.state), Some(AccountState::NeedsSignIn(_))) {
-                    s.sign_in(ch, tx)
+                    s.sign_in_account(&id, tx)
                 } else {
                     s.notice_action(id.as_str(), tx)
                 }
@@ -665,6 +850,19 @@ fn settings(s: &State, t: &Theme) -> El {
         }
         r = r.child(icon(Glyph::Chevron, 12.0, t.ink3));
         c = c.child(r);
+        // The whole reason, wrapped under the row: a status cut off mid-word explains nothing.
+        if let AccountState::Degraded(w) = &a.state {
+            c = c.child(
+                text(plain::plain(Some(plain::network(a)), w, Context::Account))
+                    .key(format!("acct/{}/why", a.id.as_str()))
+                    .font(ty::SM)
+                    .color(t.ink2)
+                    .wrap()
+                    .w_full()
+                    .pl(26.0)
+                    .pb(8.0),
+            );
+        }
         if open {
             let private = s.prefs.private.contains(&a.id);
             let (i1, i2) = (a.id.clone(), a.id.clone());
@@ -769,12 +967,13 @@ fn actions() -> El {
 
 fn channel_list(t: &Theme, key: &str) -> El {
     let mut c = col().w_full();
-    for ch in [Channel::Email, Channel::GoogleMessages, Channel::GoogleFi, Channel::Discord, Channel::Ai] {
+    // Google Fi texts arrive through Google Messages (same pairing), so Fi has no entry of its own.
+    for ch in [Channel::Email, Channel::GoogleMessages, Channel::Discord, Channel::Ai] {
         c = c.child(
             row()
                 .key(format!("{key}/{}", model::short(ch)))
                 .role("button")
-                .label(format!("{}, {}", ch.name(), model::connect_hint(ch)))
+                .label(format!("{} {}", ch.name(), model::connect_hint(ch)))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
@@ -798,8 +997,8 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
     let cancel = || button("connect/cancel", "Cancel", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx));
     match step {
         Connect::Pick => sheet("connect", "Add an account", t).child(channel_list(t, "connect").mt(4.0)),
-        Connect::Google { mail, messages, fi } => {
-            let toggle = |key: &'static str, label: &'static str, on: bool, f: fn(&mut bool, &mut bool, &mut bool)| {
+        Connect::Google { mail, messages } => {
+            let toggle = |key: &'static str, label: &'static str, on: bool, f: fn(&mut bool, &mut bool)| {
                 row()
                     .w_full()
                     .h(40.0)
@@ -807,34 +1006,28 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .center_y()
                     .child(text(label).font(ty::UI).color(t.ink).grow(1.0))
                     .child(switch(key, label, on, t).on_press(move |s: &mut State| {
-                        if let Some(Overlay::Connect(Connect::Google { mail, messages, fi })) = &mut s.overlay {
-                            f(mail, messages, fi);
+                        if let Some(Overlay::Connect(Connect::Google { mail, messages })) = &mut s.overlay {
+                            f(mail, messages);
                         }
                     }))
             };
-            let (m, g, f) = (*mail, *messages, *fi);
+            let (m, g) = (*mail, *messages);
             sheet("connect", "Connect from Google", t)
                 .child(words("One Google sign-in, then pick what Shhh reads.", t))
                 .child(
                     col()
                         .w_full()
-                        .child(toggle("google/mail", "Gmail", m, |a, _, _| *a = !*a))
-                        .child(toggle("google/messages", "Google Messages", g, |_, b, _| *b = !*b))
-                        .child(toggle("google/fi", "Google Fi", f, |_, _, c| *c = !*c)),
+                        .child(toggle("google/mail", "Gmail", m, |a, _| *a = !*a))
+                        .child(toggle("google/messages", "Texts (Google Messages and Fi)", g, |_, b| *b = !*b)),
                 )
                 .child(actions().child(cancel()).child(
-                    button("connect/go", "Continue with Google", Kind::Primary, t).on_press(move |s: &mut State, tx: &mut Tx| {
-                        if m {
-                            s.begin_login(Channel::Email, None, tx)
-                        } else if g || f {
-                            s.begin_login(if g { Channel::GoogleMessages } else { Channel::GoogleFi }, None, tx)
-                        }
-                    }),
+                    button("connect/go", "Continue with Google", Kind::Primary, t)
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.continue_google(m, g, false, tx)),
                 ))
         }
         Connect::Waiting { who } => sheet("connect", "Finish in your browser", t)
             .child(row().gap(10.0).center_y().child(waiting_dots(t)).child(text(format!("Waiting for {who}")).font(ty::SM_500).color(t.ink2)))
-            .child(words(&format!("Approve Shhh in the {who} window that just opened. This closes by itself."), t))
+            .child(words(&format!("If you're already signed in to {who} in your browser, this takes a moment. Otherwise finish signing in there; this closes by itself."), t))
             .child(actions().child(cancel())),
         Connect::DiscordRisk => sheet("connect", "Before you connect Discord", t)
             .child(words("Discord does not officially allow third-party apps on personal accounts, and your account could be restricted.", t))
@@ -856,9 +1049,13 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
             .child(el().w_full().py(12.0).justify_center().child(text(emoji.clone()).font(rune::tok::TextStyle::new(56.0, 400.0).lh(64.0))))
             .child(words("Google Messages is showing three emoji on your phone. Tap the matching one. Your phone has to stay online for texts to arrive.", t))
             .child(actions().child(cancel())),
-        Connect::Key { label, hint } => sheet("connect", "Connect AI", t)
-            .child(words("Bring in the chats you already have. You sign in on the site itself, and Shhh keeps no password.", t))
-            .child(
+        Connect::Key { label, hint } => (if s.key_answers_login {
+            // The Google sign-in asking for its own client: just the field.
+            sheet("connect", "Connect Google", t)
+        } else {
+            sheet("connect", "Connect AI", t)
+            .child(words("Bring in the chats you already have. Shhh uses the session in your own browser, or opens the site there so you can sign in. It never sees a password.", t))
+                .child(
                 col()
                     .w_full()
                     .gap(8.0)
@@ -882,9 +1079,11 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .child(
                         button("connect/chatgpt", "Sign in to ChatGPT", Kind::Secondary, t)
                             .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
-                    ),
-            )
-            .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
+                    )
+                    .child(agent_buttons(t)),
+                )
+                .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
+        })
             .child(
                 text_input(&s.key_field, ty::CODE)
                     .key("key")
@@ -903,12 +1102,58 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .on_edit(|s: &mut State| &mut s.key_field)
                     .on_submit(|s: &mut State, tx: &mut Tx| s.submit_key(tx)),
             )
-            .child(text(label.clone()).font(ty::META).color(t.ink3))
+            .child(key_note(s, label, t))
             .child(actions().child(cancel()).child(button("connect/go", "Connect", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.submit_key(tx)))),
         Connect::Failed { reason } => sheet("connect", "Sign-in didn't finish", t)
-            .child(words(reason, t))
+            .child(words(&plain::plain(None, reason, Context::SignIn), t))
             .child(actions().child(cancel()).child(button("connect/again", "Try again", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx)))),
+        Connect::Done { what, texts, mail } => {
+            let mut next = Vec::new();
+            if *texts {
+                next.push("Your texts are coming over from your phone now. The newest conversations show up within a minute. Keep Google Messages on your phone online.");
+            }
+            if *mail {
+                next.push("Your mail is loading.");
+            }
+            let mut sh = sheet("connect", "Connected", t).child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(Glyph::Check, 16.0, t.green))
+                    .child(text(join_names(what)).font(ty::UI_500).color(t.ink)),
+            );
+            for line in next {
+                sh = sh.child(words(line, t));
+            }
+            sh.child(actions().child(
+                button("connect/done", "Done", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx)),
+            ))
+        }
     }
+}
+
+/// "Gmail", "Gmail and Google Messages", "Gmail, Google Messages and Google Fi".
+fn join_names(what: &[String]) -> String {
+    match what {
+        [] => "Connected".into(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The line under the key field: which AI the pasted key belongs to, or why it can't be used.
+fn key_note(s: &State, label: &str, t: &Theme) -> El {
+    let typed = s.key_field.text.trim();
+    let (note, color) = if s.key_answers_login {
+        (label.to_owned(), t.ink3)
+    } else if typed.is_empty() {
+        ("Claude, OpenAI and Gemini keys all work".to_owned(), t.ink3)
+    } else if let Some((_, name)) = crate::key_provider(typed) {
+        (format!("{name} key"), t.ink2)
+    } else {
+        ("Not a Claude (sk-ant-), OpenAI (sk-) or Gemini (AIza) key".to_owned(), t.bad)
+    };
+    text(note).font(ty::META).color(color)
 }
 
 /// A QR code drawn with plain boxes, one run of dark modules per box.
@@ -940,8 +1185,7 @@ fn qr(data: &str, t: &Theme) -> El {
 fn remove(s: &State, id: &shhh_core::AccountId, t: &Theme) -> El {
     let a = s.account(id);
     let name = match a {
-        Some(a) if !s.account_label(id).is_empty() => format!("{} mail", a.label),
-        Some(a) => a.label.clone(),
+        Some(a) => plain::account_name(a, !s.account_label(id).is_empty()),
         None => "this account".into(),
     };
     let from = match a.map(|a| a.channel) {
@@ -986,4 +1230,18 @@ impl Margin for El {
     fn ml_frac_safe(self) -> Self {
         self.ml(200.0).shrink()
     }
+}
+
+/// Claude Code and Codex, when their sessions are on this computer: one press adds them, no
+/// sign-in. Also how a removed one comes back.
+fn agent_buttons(t: &Theme) -> El {
+    let mut r = row().w_full().gap(8.0);
+    for a in shhh_ai::agents::Agent::present() {
+        let key = a.key();
+        r = r.child(
+            button(format!("connect/{key}"), a.name(), Kind::Secondary, t)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some(key), tx)),
+        );
+    }
+    r
 }

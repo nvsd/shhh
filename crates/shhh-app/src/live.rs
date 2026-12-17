@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use rune::Waker;
-use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId};
+use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId, ThreadKind};
 use shhh_store::InboxQuery;
 use shhh_sync::{EngineHandle, LoginFlow};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -19,8 +19,10 @@ use crate::ops::Ops;
 /// What the window asks of the backend.
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    /// The conversation on screen: load its messages, mark it read, follow its changes.
-    Open(ThreadId),
+    /// The conversation on screen: load its messages and follow its changes. `true` marks it
+    /// read now (opened on purpose); `false` marks it read only if it stays on screen for
+    /// `DWELL` (passed over with J/K, or landed on after archiving).
+    Open(ThreadId, bool),
     Send(ThreadId, String),
     Retry(String),
     Discard(String),
@@ -31,6 +33,10 @@ pub enum Cmd {
     Archive(ThreadId, bool),
     /// The composer's text, kept with its conversation (`true`: AI wrote it).
     Draft(ThreadId, String, bool),
+    /// A new conversation with these addresses or numbers on this account.
+    Compose(AccountId, Vec<String>),
+    /// A new AI chat, sending `text` when there is some.
+    NewChat(AccountId, String),
     Search(String),
     Summarize(ThreadId),
     AiDraft(ThreadId),
@@ -38,14 +44,20 @@ pub enum Cmd {
     Login(Channel, Option<&'static str>),
     /// An API key for `provider`.
     LoginKey(&'static str, String),
+    /// The answer to the sign-in's text field (an `AskSecret` step).
+    LoginSecret(String),
     CancelLogin,
     Remove(AccountId),
     Restart(AccountId),
+    /// An attachment's bytes (a photo to show inline), by its remote id.
+    Fetch(ThreadId, String),
 }
 
 /// What the backend sends back.
 #[derive(Debug)]
 pub enum Update {
+    /// Another launch of Shhh asked this window to come forward.
+    Show,
     Data { accounts: Vec<AccountView>, convos: Vec<Convo> },
     Messages { thread: ThreadId, msgs: Vec<Msg> },
     Hits { query: String, hits: Vec<Hit> },
@@ -53,8 +65,19 @@ pub enum Update {
     Summary { thread: ThreadId, result: Result<String, String> },
     Draft { thread: ThreadId, result: Result<String, String> },
     CatchUp(Result<String, String>),
+    /// A conversation started from New message is ready: open it.
+    Started(ThreadId),
+    /// A conversation started here now lives under the network's id.
+    Moved { from: ThreadId, to: ThreadId },
+    /// The conversation on screen stayed long enough to count as read, and was marked read.
+    Read(ThreadId),
+    /// An attachment's bytes arrived (`None`: it couldn't be fetched).
+    Blob { remote: String, bytes: Option<Vec<u8>> },
     Error(String),
 }
+
+/// How long a conversation must stay on screen before Shhh marks it read on its network.
+pub const DWELL: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub struct Bridge {
     cmds: Option<UnboundedSender<Cmd>>,
@@ -139,6 +162,54 @@ async fn snapshot(engine: &EngineHandle, out: &Out, last: &mut Last) {
     out.send(Update::Data { accounts, convos });
 }
 
+/// A better text for a stored email whose text part reads badly, from its HTML part.
+fn reread_html(m: &shhh_store::StoredMessage) -> Option<String> {
+    use shhh_core::model::Part;
+    let text = m.parts.iter().find_map(|p| match p {
+        Part::Text { text } => Some(text.as_str()),
+        _ => None,
+    })?;
+    if !shhh_gmail::html::looks_generated(text) {
+        return None;
+    }
+    let html = m.parts.iter().find_map(|p| match p {
+        Part::Html { html } => Some(html.as_str()),
+        _ => None,
+    })?;
+    let fresh = shhh_gmail::html::html_to_text(html);
+    (!fresh.is_empty()).then_some(fresh)
+}
+
+/// An email's body as structure: from its HTML part when it has one, else from its text.
+fn mail_doc(m: &shhh_store::StoredMessage, text: &str) -> Option<shhh_gmail::doc::Doc> {
+    use shhh_core::model::Part;
+    use shhh_gmail::doc::{Block, from_html, from_plain};
+    let html = m.parts.iter().find_map(|p| match p {
+        Part::Html { html } => Some(html.as_str()),
+        _ => None,
+    });
+    if let Some(h) = html {
+        let mut d = from_html(h);
+        // Mail stored before styles were kept lost what hid its preheader. A short first
+        // paragraph that the text part (read with the styles) doesn't have is that preheader.
+        if !h.contains("style=")
+            && d.body.len() > 1
+            && let Some(Block::Para(p)) = d.body.first()
+            && p.text.len() < 200
+        {
+            let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !norm(text).contains(&norm(&p.text)) {
+                d.body.remove(0);
+            }
+        }
+        if !d.body.is_empty() {
+            return Some(d);
+        }
+    }
+    let d = from_plain(text);
+    (!d.is_empty()).then_some(d)
+}
+
 async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
     let id = thread.clone();
     let (stored, email) = engine
@@ -151,8 +222,16 @@ async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
         .iter()
         .cloned()
         .map(|m| {
+            // Mail synced before the HTML reader improved kept link soup or raw entities; read
+            // its stored HTML again.
+            let html = if email { reread_html(&m) } else { None };
+            let raw = m.clone();
             let mut m = Msg::from_stored(m, &stored);
             if email {
+                if let Some(text) = html {
+                    m.text = text;
+                }
+                m.doc = mail_doc(&raw, &m.text).map(std::sync::Arc::new);
                 m.text = crate::model::clean_mail(&m.text);
             }
             m
@@ -170,10 +249,19 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             return;
         }
     };
+    // Agents (shhh-cli mcp) drive this engine through a socket while the window is open.
+    crate::mcp::listen(crate::ops::Ops::new(engine.clone()));
+    // Tells shhh-cli the app is open, so it reports these accounts' states as live.
+    let _presence = crate::presence::announce(&crate::backend::data_dir());
+    // A second launch knocks here instead of running its own engine.
+    let knock = Out { tx: out.tx.clone(), waker: out.waker.clone() };
+    crate::single::listen(&crate::backend::data_dir(), move || knock.send(Update::Show));
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;
     let mut open: Option<ThreadId> = None;
+    // When the open conversation, shown but not opened on purpose, counts as read.
+    let mut dwell: Option<tokio::time::Instant> = None;
     let mut login: Option<tokio::task::JoinHandle<()>> = None;
     let login_input: Arc<tokio::sync::Mutex<Option<UnboundedSender<LoginInput>>>> = Arc::default();
     loop {
@@ -181,11 +269,18 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             c = changes.recv() => {
                 match c {
                     Ok(ch) => {
+                        for (from, to) in &ch.moved {
+                            if open.as_ref() == Some(from) {
+                                open = Some(to.clone());
+                            }
+                            out.send(Update::Moved { from: from.clone(), to: to.clone() });
+                        }
                         if let Some(t) = &open && (ch.threads.contains(t) || ch.gone.contains(t)) {
                             messages(&engine, t, &out).await;
-                            // The open conversation stays read while new messages arrive.
+                            // The open conversation stays read while new messages arrive, once
+                            // it counts as read.
                             let id = t.clone();
-                            let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                            let unread = dwell.is_none() && engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
                             if unread {
                                 let _ = engine.mark_read(t).await;
                             }
@@ -199,16 +294,48 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Err(_) => return,
                 }
             }
+            _ = async { tokio::time::sleep_until(dwell.unwrap()).await }, if dwell.is_some() => {
+                dwell = None;
+                if let Some(t) = open.clone() {
+                    let id = t.clone();
+                    let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                    let marked = if unread { engine.mark_read(&t).await } else { Ok(()) };
+                    match marked {
+                        Ok(()) => out.send(Update::Read(t)),
+                        Err(x) => out.send(Update::Error(err(x))),
+                    }
+                }
+            }
             c = cmds.recv() => {
                 let Some(c) = c else { engine.shutdown(); return };
                 let e = engine.clone();
                 let o = out.clone();
                 let r: Result<(), String> = match c {
-                    Cmd::Open(t) => {
-                        open = Some(t.clone());
+                    Cmd::Open(t, read) => {
+                        // Moving on cancels a wait for the last one; reopening the same
+                        // conversation keeps it.
+                        if open.as_ref() != Some(&t) {
+                            dwell = None;
+                        }
+                        let fresh = open.as_ref() != Some(&t) || read;
+                        if fresh && !read {
+                            dwell = Some(tokio::time::Instant::now() + DWELL);
+                        }
+                        // A conversation started here and left with nothing written goes away.
+                        if let Some(prev) = open.replace(t.clone())
+                            && prev != t
+                            && prev.split().is_some_and(|(_, r)| shhh_core::is_new_thread(r))
+                        {
+                            let _ = e.drop_if_unused(&prev).await;
+                        }
                         messages(&e, &t, &o).await;
                         let _ = e.backfill(&t, 50).await;
-                        e.mark_read(&t).await.map_err(err)
+                        if read {
+                            dwell = None;
+                            e.mark_read(&t).await.map_err(err)
+                        } else {
+                            Ok(())
+                        }
                     }
                     Cmd::Send(t, body) => e.send(&t, &body, None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")),
                     Cmd::Retry(l) => e.retry(&l).await.map_err(err),
@@ -219,6 +346,23 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Cmd::Mute(t, v) => e.set_muted(&t, v).await.map_err(err),
                     Cmd::Archive(t, v) => e.set_archived(&t, v).await.map_err(err),
                     Cmd::Draft(t, body, ai) => e.set_draft(&t, &body, ai).await.map_err(err),
+                    Cmd::Compose(account, to) => match e.start_conversation(&account, &to).await {
+                        Ok(t) => {
+                            snapshot(&e, &o, &mut last).await;
+                            o.send(Update::Started(t));
+                            Ok(())
+                        }
+                        Err(x) => Err(format!("Couldn't start the conversation: {x}")),
+                    },
+                    Cmd::NewChat(account, text) => match e.start_thread(&account, ThreadKind::AiChat, shhh_ai::NEW_CHAT_TITLE).await {
+                        Ok(t) => {
+                            let sent = if text.trim().is_empty() { Ok(()) } else { e.send(&t, text.trim(), None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")) };
+                            snapshot(&e, &o, &mut last).await;
+                            o.send(Update::Started(t));
+                            sent
+                        }
+                        Err(x) => Err(format!("Couldn't start a chat: {x}")),
+                    },
                     Cmd::Search(q) => {
                         tokio::spawn(async move {
                             let query = q.clone();
@@ -228,6 +372,19 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 .map(|h| Hit::from_snippet(h.thread, h.message.0, h.sender_name, h.from_me, h.sent_at, &h.snippet))
                                 .collect();
                             o.send(Update::Hits { query, hits });
+                        });
+                        Ok(())
+                    }
+                    Cmd::Fetch(t, remote) => {
+                        tokio::spawn(async move {
+                            let bytes = match e.attachment(&t, &remote).await {
+                                Ok(b) => Some(b),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "attachment fetch failed");
+                                    None
+                                }
+                            };
+                            o.send(Update::Blob { remote, bytes });
                         });
                         Ok(())
                     }
@@ -260,6 +417,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::Login(channel, variant) => {
                         if let Some(h) = login.take() { h.abort(); }
+                        crate::backend::note_added(channel, variant);
                         match e.login(channel, variant) {
                             Ok(flow) => {
                                 let (itx, irx) = unbounded_channel();
@@ -282,12 +440,20 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                             Err(x) => { o.send(Update::Login(LoginStep::Failed { reason: x.to_string() })); Ok(()) }
                         }
                     }
+                    Cmd::LoginSecret(text) => {
+                        if let Some(tx) = login_input.lock().await.as_ref() { let _ = tx.send(LoginInput::Secret(text)); }
+                        Ok(())
+                    }
                     Cmd::CancelLogin => {
                         if let Some(tx) = login_input.lock().await.take() { let _ = tx.send(LoginInput::Cancel); }
                         if let Some(h) = login.take() { h.abort(); }
                         Ok(())
                     }
-                    Cmd::Remove(a) => e.remove_account(&a, true).await.map_err(err),
+                    Cmd::Remove(a) => {
+                        let r = e.remove_account(&a, true).await.map_err(err);
+                        crate::backend::note_removed(&a);
+                        r
+                    }
                     Cmd::Restart(a) => { e.stop_account(&a); e.start_account(&a); Ok(()) }
                 };
                 if let Err(x) = r {
@@ -304,6 +470,8 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
     let mut answer: Option<LoginInput> = None;
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
     let mut web: Option<shhh_sync::web_window::WebWindow> = None;
+    // A session picked up from the person's browser, set in the window if a later step needs it.
+    let mut picked: Vec<(String, String, String)> = Vec::new();
     loop {
         let step = flow.next(answer.take()).await;
         match &step {
@@ -313,9 +481,35 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
             }
             LoginStep::WebSignIn { url, cookies, extract_js, visible } => {
                 out.send(Update::Login(step.clone()));
+                // Cookies alone come from the person's own browser, where they're likely
+                // signed in already; the built-in window is the fallback.
+                if extract_js.is_none() && !cookies.is_empty() {
+                    let cookies_wanted = cookies.clone();
+                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
+                        Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
+                            tracing::info!(%browser, "picked up a browser session");
+                            for (name, value) in &cookies {
+                                let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+                                if let Some(w) = cookies_wanted.iter().find(|w| w.name == *name || w.name.trim_end_matches('*') == base) {
+                                    picked.push((name.clone(), value.clone(), w.domain.clone()));
+                                }
+                            }
+                            answer = Some(LoginInput::Cookies(cookies));
+                            continue;
+                        }
+                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
+                        Err(reason) => {
+                            out.send(Update::Login(LoginStep::Failed { reason }));
+                            return;
+                        }
+                    }
+                }
                 if web.is_none() {
                     match shhh_sync::web_window::WebWindow::open() {
-                        Ok(w) => web = Some(w),
+                        Ok(mut w) => {
+                            w.set_session(std::mem::take(&mut picked));
+                            web = Some(w);
+                        }
                         Err(reason) => {
                             out.send(Update::Login(LoginStep::Failed { reason }));
                             return;

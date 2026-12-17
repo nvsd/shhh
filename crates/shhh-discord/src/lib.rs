@@ -453,7 +453,7 @@ impl Connector for DiscordConnector {
         }
         let m = self.rest().await.post(&format!("/channels/{}/messages", out.thread), &body).await?;
         let id = m["id"].as_str().map(str::to_owned);
-        Ok(SendReceipt {
+        Ok(SendReceipt { thread: None,
             sent_at: m["timestamp"].as_str().and_then(map::iso_time).unwrap_or_else(shhh_core::now_unix),
             remote_id: id,
         })

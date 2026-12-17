@@ -54,6 +54,10 @@ const MAX_PROJECT_PAGES: usize = 5;
 pub struct ClaudeProjectsSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
+    /// claude.ai's own session (`sessionKey` and friends), from the person's browser. When set,
+    /// Shhh reads Projects as claude.ai does, and Claude Code's sign-in isn't used at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_cookies: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base: Option<String>,
 }
@@ -68,12 +72,85 @@ pub struct ClaudeCodeCreds {
     pub client_id: String,
     pub organization_id: Option<String>,
     pub trusted_device_token: Option<String>,
+    /// A claude.ai session cookie header, used instead of the bearer token.
+    pub cookie: Option<String>,
 }
 
 impl ClaudeCodeCreds {
     fn is_expiring(&self, now_ms: u64) -> bool {
         self.expires_at_ms.is_some_and(|exp| exp <= now_ms.saturating_add(60_000))
     }
+}
+
+
+/// claude.ai, where the person's own browser session works.
+pub const WEB_BASE: &str = "https://claude.ai";
+const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+/// claude.ai's session, picked up from the person's browser.
+pub struct WebCreds {
+    pub cookies: std::collections::BTreeMap<String, String>,
+    pub organization_id: Option<String>,
+}
+
+impl WebCreds {
+    fn header(&self) -> String {
+        self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
+    /// The organization to read: claude.ai's `lastActiveOrg` cookie, else the first one
+    /// `/api/organizations` lists.
+    pub async fn find_org(&self, http: &reqwest::Client) -> Result<String, ConnectorError> {
+        if let Some(o) = self.organization_id.clone().or_else(|| self.cookies.get("lastActiveOrg").cloned()) {
+            return Ok(o);
+        }
+        let resp = http
+            .get(format!("{WEB_BASE}/api/organizations"))
+            .header("Cookie", self.header())
+            .header("User-Agent", WEB_UA)
+            .send()
+            .await
+            .map_err(ConnectorError::transient)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(ConnectorError::transient)?;
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ConnectorError::NeedsSignIn(format!(
+                "claude.ai didn't accept your browser's session (HTTP {}). Sign in at claude.ai in your browser, then try again.",
+                status.as_u16()
+            )));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| {
+            ConnectorError::fatal(format!("claude.ai answered HTTP {} with something other than JSON (likely its bot check)", status.as_u16()))
+        })?;
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|o| o["uuid"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| ConnectorError::fatal("claude.ai listed no organizations"))
+    }
+}
+
+#[async_trait]
+impl CredsProvider for WebCreds {
+    async fn load(&self) -> Result<ClaudeCodeCreds, ConnectorError> {
+        Ok(ClaudeCodeCreds {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at_ms: None,
+            client_id: String::new(),
+            organization_id: self.organization_id.clone().or_else(|| self.cookies.get("lastActiveOrg").cloned()),
+            trusted_device_token: None,
+            cookie: Some(self.header()),
+        })
+    }
+}
+
+/// The browser cookies a claude.ai sign-in needs.
+pub fn web_cookies_wanted() -> Vec<shhh_core::login::CookieWanted> {
+    [("sessionKey*", true), ("lastActiveOrg", false), ("cf_clearance", false), ("__cf_bm", false), ("anthropic-device-id", false)]
+        .into_iter()
+        .map(|(n, r)| shhh_core::login::CookieWanted { name: n.into(), domain: ".claude.ai".into(), required: r })
+        .collect()
 }
 
 /// How credentials are obtained (abstracted so tests can inject static credentials).
@@ -116,23 +193,70 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Claude Code's saved sign-in. It may exist more than once (one keychain item per config
+/// folder or account, plus `.credentials.json`), and old copies stay behind, so every copy is
+/// read and the one that lasts longest wins.
 async fn read_raw_credentials_json() -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = tokio::process::Command::new("security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-            .output()
-            .await
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.is_empty() {
-                return Some(s);
+        for (service, account) in claude_keychain_items().await {
+            let mut args = vec!["find-generic-password".to_owned(), "-s".into(), service];
+            if let Some(a) = account {
+                args.push("-a".into());
+                args.push(a);
+            }
+            args.push("-w".into());
+            let run = tokio::process::Command::new("/usr/bin/security").args(&args).output();
+            if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(60), run).await
+                && out.status.success()
+            {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    found.push(s);
+                }
             }
         }
     }
-    let path = claude_config_dir()?.join(".credentials.json");
-    std::fs::read_to_string(path).ok()
+    if let Some(s) = claude_config_dir().and_then(|d| std::fs::read_to_string(d.join(".credentials.json")).ok()) {
+        found.push(s);
+    }
+    let expiry = |s: &String| {
+        serde_json::from_str::<Value>(s).ok().and_then(|v| v["claudeAiOauth"]["expiresAt"].as_u64()).unwrap_or(0)
+    };
+    found.into_iter().max_by_key(expiry)
+}
+
+/// Every keychain item named `Claude Code-credentials…` (names only; no secrets are read here).
+#[cfg(target_os = "macos")]
+async fn claude_keychain_items() -> Vec<(String, Option<String>)> {
+    let mut items = vec![("Claude Code-credentials".to_owned(), None)];
+    let run = tokio::process::Command::new("/usr/bin/security").arg("dump-keychain").output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(20), run).await else { return items };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = |line: &str| line.split_once("=\"").map(|(_, v)| v.trim_end().trim_end_matches('"').to_owned());
+    let (mut svce, mut acct): (Option<String>, Option<String>) = (None, None);
+    let mut flush = |svce: &mut Option<String>, acct: &mut Option<String>| {
+        if let Some(s) = svce.take().filter(|s| s.starts_with("Claude Code-credentials")) {
+            let pair = (s, acct.clone());
+            if !items.contains(&pair) {
+                items.push(pair);
+            }
+        }
+        *acct = None;
+    };
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("keychain:") {
+            flush(&mut svce, &mut acct);
+        } else if t.starts_with("\"svce\"") {
+            svce = value(t);
+        } else if t.starts_with("\"acct\"") {
+            acct = value(t);
+        }
+    }
+    flush(&mut svce, &mut acct);
+    items
 }
 
 /// Parses Claude Code's `.credentials.json` + `.claude.json` blobs into [`ClaudeCodeCreds`].
@@ -194,6 +318,7 @@ pub fn parse_claude_code_credentials(
         client_id,
         organization_id,
         trusted_device_token,
+        cookie: None,
     })
 }
 
@@ -348,6 +473,9 @@ pub struct SendMessageResponse {
 
 // ── HTTP client ─────────────────────────────────────────────────────────────────────────────
 
+/// What to do when Claude Code's sign-in has run out.
+pub const CLAUDE_CODE_EXPIRED: &str = "Claude Code's sign-in on this computer has expired. Open Terminal and run `claude` once; then choose Sign in again here.";
+
 pub struct ClaudeProjectsClient {
     http: reqwest::Client,
     api_base: String,
@@ -387,71 +515,30 @@ impl ClaudeProjectsClient {
             return Ok(c.clone());
         }
 
-        // Re-read from local store first in case `claude` already refreshed it.
-        let mut creds = self.creds_provider.load().await?;
-        if creds.is_expiring(now_ms)
-            && let Some(rt) = creds.refresh_token.clone()
-        {
-            match self.refresh_token(&rt, &creds.client_id).await {
-                Ok((new_access, new_refresh, expires_in)) => {
-                    creds.access_token = new_access;
-                    if let Some(r) = new_refresh {
-                        creds.refresh_token = Some(r);
-                    }
-                    creds.expires_at_ms = expires_in.map(|s| now_ms.saturating_add(s * 1000));
-                }
-                Err(e) => {
-                    warn!("claude-projects token refresh failed: {e}");
-                }
-            }
+        // Always Claude Code's own current token. Shhh never refreshes it: refreshing rotates the
+        // refresh token, which signs Claude Code itself out on this computer.
+        let creds = self.creds_provider.load().await?;
+        if creds.is_expiring(now_ms) {
+            return Err(ConnectorError::NeedsSignIn(CLAUDE_CODE_EXPIRED.into()));
         }
         *guard = Some(creds.clone());
         Ok(creds)
-    }
-
-    async fn refresh_token(
-        &self,
-        refresh_token: &str,
-        client_id: &str,
-    ) -> Result<(String, Option<String>, Option<u64>), ConnectorError> {
-        let resp = self
-            .http
-            .post(&self.oauth_token_url)
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .json(&json!({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-            }))
-            .send()
-            .await
-            .map_err(ConnectorError::transient)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(ConnectorError::transient)?;
-        if !status.is_success() {
-            return Err(ConnectorError::NeedsSignIn(format!(
-                "Claude Code sign-in expired (HTTP {}). Run `claude` to refresh.",
-                status.as_u16()
-            )));
-        }
-        let v: Value = serde_json::from_str(&body).map_err(ConnectorError::fatal)?;
-        let access = v["access_token"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ConnectorError::fatal("OAuth refresh returned no access_token"))?
-            .to_owned();
-        let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let expires_in = v["expires_in"].as_u64();
-        Ok((access, refresh, expires_in))
     }
 
     fn apply_headers(
         req: reqwest::RequestBuilder,
         creds: &ClaudeCodeCreds,
     ) -> reqwest::RequestBuilder {
-        let mut r = req
-            .bearer_auth(&creds.access_token)
-            .header("anthropic-version", ANTHROPIC_VERSION);
+        let mut r = match &creds.cookie {
+            Some(c) => req
+                .header("Cookie", c)
+                .header("anthropic-client-platform", "web_claude_ai")
+                .header("Origin", WEB_BASE)
+                .header("Referer", format!("{WEB_BASE}/code"))
+                .header("User-Agent", WEB_UA),
+            None => req.bearer_auth(&creds.access_token),
+        }
+        .header("anthropic-version", ANTHROPIC_VERSION);
         if let Some(org) = creds.organization_id.as_deref().filter(|s| !s.is_empty()) {
             r = r.header("x-organization-uuid", org);
         }
@@ -488,7 +575,7 @@ impl ClaudeProjectsClient {
             });
         }
         Err(ConnectorError::NeedsSignIn(
-            "Claude Code sign-in expired. Run `claude` and `/login`, then try again.".into(),
+            CLAUDE_CODE_EXPIRED.into(),
         ))
     }
 
@@ -611,7 +698,7 @@ fn api_error(status: reqwest::StatusCode, body: &str) -> ConnectorError {
     let resource = v["error"]["resource"].as_str().unwrap_or("");
     match status.as_u16() {
         401 => ConnectorError::NeedsSignIn(format!(
-            "Claude Code sign-in expired ({msg}). Run `claude` to refresh."
+            "{CLAUDE_CODE_EXPIRED} ({msg})"
         )),
         403 if resource == "untrusted_device" => ConnectorError::NeedsSignIn(
             "Your organization requires Trusted Devices for Claude Projects. Open `claude` once to enroll this machine."
@@ -647,6 +734,11 @@ impl ClaudeProjectsConnector {
             .api_base
             .or_else(|| std::env::var("SHHH_CLAUDE_PROJECTS_API_BASE").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
+        if let Some(cookies) = secret.web_cookies {
+            let creds = Arc::new(WebCreds { cookies, organization_id: secret.organization_id });
+            let client = Arc::new(ClaudeProjectsClient::new(crate::providers::http(), WEB_BASE, creds));
+            return Self::new(client, init.sink);
+        }
         let creds = Arc::new(SystemCredsProvider {
             fallback_org_id: secret.organization_id,
         });
@@ -868,7 +960,7 @@ async fn send_via_claude_cli(session_id: &str, body: &str) -> Result<SendReceipt
             stderr
         }));
     }
-    Ok(SendReceipt {
+    Ok(SendReceipt { thread: None,
         remote_id: None,
         sent_at: shhh_core::now_unix(),
     })
@@ -881,7 +973,7 @@ impl Connector for ClaudeProjectsConnector {
     }
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
-        self.sink.emit(Event::Account { state: AccountState::Connecting }).await?;
+        // The engine reports Connecting before calling run.
         self.sync_once(true).await?;
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
 
@@ -916,7 +1008,7 @@ impl Connector for ClaudeProjectsConnector {
                         "Claude Projects blocked delivery: {reason}"
                     )));
                 }
-                SendReceipt {
+                SendReceipt { thread: None,
                     remote_id: Some(sent.message_id),
                     sent_at: sent
                         .created_at
@@ -983,6 +1075,7 @@ impl Connector for ClaudeProjectsConnector {
 pub struct ClaudeProjectsLogin {
     api_base: String,
     creds_provider: Arc<dyn CredsProvider>,
+    injected: bool,
 }
 
 impl Default for ClaudeProjectsLogin {
@@ -994,15 +1087,38 @@ impl Default for ClaudeProjectsLogin {
         Self {
             api_base,
             creds_provider: Arc::new(SystemCredsProvider::default()),
+            injected: false,
         }
     }
 }
 
 impl ClaudeProjectsLogin {
+    /// Signs in with these credentials instead of claude.ai's browser session (tests, or
+    /// Claude Code's own sign-in).
     pub fn with_provider(api_base: impl Into<String>, creds_provider: Arc<dyn CredsProvider>) -> Self {
         Self {
             api_base: api_base.into(),
             creds_provider,
+            injected: true,
+        }
+    }
+
+    async fn probe_provider(&self) -> LoginStep {
+        let client = ClaudeProjectsClient::new(crate::providers::http(), self.api_base.clone(), self.creds_provider.clone());
+        match client.probe().await {
+            Ok(org_id) => LoginStep::Done(NewAccount {
+                channel: Channel::Ai,
+                who: ACCOUNT_WHO.into(),
+                label: "Claude Projects".into(),
+                handle: "claude.ai/code".into(),
+                secret: serde_json::to_vec(&crate::AiSecret::claude_projects(ClaudeProjectsSecret {
+                    organization_id: org_id,
+                    api_base: (self.api_base != DEFAULT_API_BASE).then(|| self.api_base.clone()),
+                    web_cookies: None,
+                }))
+                .unwrap_or_default(),
+            }),
+            Err(e) => LoginStep::Failed { reason: e.to_string() },
         }
     }
 }
@@ -1010,33 +1126,54 @@ impl ClaudeProjectsLogin {
 #[async_trait]
 impl Login for ClaudeProjectsLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
-        if matches!(input, Some(LoginInput::Cancel)) {
-            return LoginStep::Failed { reason: "Cancelled".into() };
+        if self.injected {
+            return self.probe_provider().await;
         }
-        let client = ClaudeProjectsClient::new(
-            crate::providers::http(),
-            self.api_base.clone(),
-            self.creds_provider.clone(),
-        );
-        match client.probe().await {
-            Ok(org_id) => {
-                let secret = crate::AiSecret::claude_projects(ClaudeProjectsSecret {
-                    organization_id: org_id,
-                    api_base: if self.api_base == DEFAULT_API_BASE {
-                        None
-                    } else {
-                        Some(self.api_base.clone())
-                    },
-                });
-                LoginStep::Done(NewAccount {
-                    channel: Channel::Ai,
-                    who: ACCOUNT_WHO.into(),
-                    label: "Claude Projects".into(),
-                    handle: "claude.ai/code".into(),
-                    secret: serde_json::to_vec(&secret).unwrap_or_default(),
-                })
+        let cookies = match input {
+            Some(LoginInput::Cancel) => return LoginStep::Failed { reason: "Cancelled".into() },
+            Some(LoginInput::Cookies(c)) => c,
+            // claude.ai's own session from the person's browser (opens claude.ai there if needed).
+            _ => {
+                return LoginStep::WebSignIn {
+                    url: format!("{WEB_BASE}/code"),
+                    cookies: web_cookies_wanted(),
+                    extract_js: None,
+                    visible: true,
+                };
             }
-            Err(e) => LoginStep::Failed { reason: e.to_string() },
+        };
+        let http = crate::providers::http();
+        let mut web = WebCreds { cookies, organization_id: None };
+        let org = match web.find_org(&http).await {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("claude-projects sign-in: {e}");
+                return LoginStep::Failed { reason: e.to_string() };
+            }
+        };
+        web.organization_id = Some(org.clone());
+        let cookies = web.cookies.clone();
+        let client = ClaudeProjectsClient::new(http, WEB_BASE, Arc::new(web));
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(60), client.probe())
+            .await
+            .unwrap_or_else(|_| Err(ConnectorError::transient("claude.ai didn't answer in time")));
+        match probe {
+            Ok(_) => LoginStep::Done(NewAccount {
+                channel: Channel::Ai,
+                who: ACCOUNT_WHO.into(),
+                label: "Claude Projects".into(),
+                handle: "claude.ai".into(),
+                secret: serde_json::to_vec(&crate::AiSecret::claude_projects(ClaudeProjectsSecret {
+                    organization_id: Some(org),
+                    api_base: None,
+                    web_cookies: Some(cookies),
+                }))
+                .unwrap_or_default(),
+            }),
+            Err(e) => {
+                warn!("claude-projects sign-in probe failed: {e}");
+                LoginStep::Failed { reason: format!("claude.ai signed you in, but Projects didn't load: {e}") }
+            }
         }
     }
 }

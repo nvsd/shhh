@@ -262,10 +262,7 @@ impl Client {
 
 /// The Google Cloud project that Gemini OAuth calls bill to (the one owning the OAuth client).
 pub fn google_project() -> Option<String> {
-    std::env::var("SHHH_GOOGLE_PROJECT")
-        .ok()
-        .or_else(|| option_env!("SHHH_GOOGLE_PROJECT").map(str::to_owned))
-        .filter(|s| !s.is_empty())
+    shhh_sync::oauth::google_project()
 }
 
 #[async_trait]

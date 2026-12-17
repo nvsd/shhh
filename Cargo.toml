@@ -12,6 +12,7 @@ members = [
     "crates/shhh-ai",
     "crates/shhh-app",
     "crates/shhh-web",
+    "crates/shhh-auth",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ shhh-gmail = { path = "crates/shhh-gmail" }
 shhh-discord = { path = "crates/shhh-discord" }
 shhh-gm = { path = "crates/shhh-gm" }
 shhh-ai = { path = "crates/shhh-ai" }
+shhh-auth = { path = "crates/shhh-auth" }
 # Rune is pre-release: pin a `dev` revision (dev is never rewritten).
 rune = { git = "https://github.com/anomalyco/rune", rev = "f20a4e3ec6ab1729db23ede1e30fa680e4575c6d" }
 

@@ -25,6 +25,11 @@ pub struct Theme {
     pub bub: Color,
     /// bg-surface (surface-3 over the window): composer, menus, dialogs.
     pub over: Color,
+    /// Floating bars (headers) over a blurred backdrop: the pane colour, see-through.
+    pub side_bar: Color,
+    pub content_bar: Color,
+    /// surface-3 as the token defines it, see-through, for the floating composer.
+    pub glass: Color,
     /// The selected row inside a menu (overlay-2).
     pub osel: Color,
     /// border-default (line-1).
@@ -96,6 +101,9 @@ impl Theme {
             rise: lines(0.1),
             bub: lines(0.1),
             over: over(oklcha(0.284, 0.006, 258.36, 0.8), s0),
+            side_bar: over(oklcha(0.284, 0.006, 258.36, 0.68), s0).alpha(0.94),
+            content_bar: over(oklcha(0.185, 0.005, 248.11, 0.9), s0).alpha(0.94),
+            glass: oklcha(0.284, 0.006, 258.36, 0.8),
             osel: lines(0.1),
             line: lines(0.08),
             line2: lines(0.15),
@@ -136,6 +144,9 @@ impl Theme {
             rise: lines(0.08),
             bub: lines(0.08),
             over: over(oklcha(0.991, 0.002, 247.84, 0.8), s0),
+            side_bar: over(oklcha(0.954, 0.005, 258.32, 0.7), s0).alpha(0.94),
+            content_bar: over(oklcha(0.97, 0.003, 264.54, 0.9), s0).alpha(0.94),
+            glass: oklcha(0.991, 0.002, 247.84, 0.8),
             osel: lines(0.08),
             line: lines(0.07),
             line2: lines(0.15),

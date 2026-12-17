@@ -4,6 +4,11 @@
 //!
 //! Register it with Claude Code:
 //! `claude mcp add shhh -- /path/to/shhh-cli mcp`
+//!
+//! The running app also serves the same tools on a Unix socket in its data folder
+//! (`mcp.sock`). When that socket answers, `shhh-cli mcp` just pipes stdio to it, so the agent
+//! drives the app's own engine (no second set of connections, no double sends). When the app
+//! isn't running, `shhh-cli mcp` starts its own engine as before.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -20,6 +25,8 @@ const PROTOCOL: &str = "2025-06-18";
 
 struct Server {
     ops: Ops,
+    /// Who's serving: "app" (inside the running window) or "cli" (shhh-cli's own engine).
+    host: &'static str,
     flows: Mutex<HashMap<String, LoginFlow>>,
 }
 
@@ -56,7 +63,7 @@ fn tools() -> Vec<Value> {
         tool("pin_thread", "Pins or unpins a thread.", json!({"thread": thread, "pinned": {"type": "boolean"}}), &["thread", "pinned"]),
         tool("wait_for_events", "Waits and reports what changed: account states, updated threads, new messages with text, typing. Use after sending or to watch a sync.", json!({
             "seconds": {"type": "integer", "description": "How long to listen (default 10, max 120)"}, "max_batches": limit}), &[]),
-        tool("sign_in_start", "Starts adding an account. Returns the first step and a flow id for sign_in_next. Networks: gmail, discord, messages, claude, openai, gemini, sandbox (offline test network).", json!({"network": {"type": "string"}}), &["network"]),
+        tool("sign_in_start", "Starts adding an account. Returns the first step and a flow id for sign_in_next. Networks: gmail, discord, messages, claude, claude-projects, gemini-ultra, openai, gemini, claude-code, codex, chatgpt-history, sandbox (offline test network).", json!({"network": {"type": "string"}}), &["network"]),
         tool("sign_in_next", "Continues a sign-in. With no input it waits for the step in progress (browser, QR scan, emoji tap). Give `secret` for ask_secret, `cookies` for web_sign_in, or `cancel`.", json!({
             "flow": {"type": "string"}, "secret": {"type": "string"}, "cookies": {"type": "object", "additionalProperties": {"type": "string"}}, "cancel": {"type": "boolean"}}), &["flow"]),
         tool("remove_account", "Removes an account and its keychain entry; delete_data also drops its messages.", json!({"account": {"type": "string"}, "delete_data": {"type": "boolean"}}), &["account"]),
@@ -111,6 +118,7 @@ impl Server {
             "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
             "sign_in_start" => {
                 let (channel, variant) = ops::network(need(a, "network")?)?;
+                crate::backend::note_added(channel, variant);
                 let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
                 let step = flow.next(None).await;
                 let id = format!("flow{}", shhh_core::local_id());
@@ -157,8 +165,13 @@ impl Server {
                 "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "shhh", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Shhh's backend: every account (Gmail, Discord, Google Messages/Fi, AI) in one local store. \
-                                 Call status first. Use sign_in_start with network=sandbox to try everything offline.",
+                "instructions": format!(
+                    "Shhh's backend: every account (Gmail, Discord, Google Messages/Fi, AI) in one local store. \
+                     Call status first. Use sign_in_start with network=sandbox to try everything offline. \
+                     Served by {}, data folder {}.",
+                    if self.host == "app" { "the running Shhh app (changes show in its window)" } else { "shhh-cli's own engine (the app isn't running)" },
+                    crate::backend::data_dir().display()
+                ),
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tools()})),
@@ -190,10 +203,19 @@ fn is_final(step: &Value) -> bool {
 /// Serves until stdin closes. Requests run concurrently, so a long wait (sign-in, events)
 /// doesn't hold up other calls.
 pub async fn serve(ops: Ops) -> Result<(), String> {
-    let server = std::sync::Arc::new(Server { ops, flows: Mutex::default() });
+    serve_io(ops, "cli", tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+/// Serves one MCP connection over any byte stream until the reader closes.
+pub async fn serve_io<R, W>(ops: Ops, host: &'static str, reader: R, writer: W) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let server = std::sync::Arc::new(Server { ops, host, flows: Mutex::default() });
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
-        let mut out = tokio::io::stdout();
+        let mut out = writer;
         while let Some(v) = rx.recv().await {
             let mut line = serde_json::to_vec(&v).unwrap_or_default();
             line.push(b'\n');
@@ -203,7 +225,7 @@ pub async fn serve(ops: Ops) -> Result<(), String> {
             let _ = out.flush().await;
         }
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
@@ -225,4 +247,81 @@ pub async fn serve(ops: Ops) -> Result<(), String> {
     drop(tx);
     let _ = writer.await;
     Ok(())
+}
+
+/// Where the running app listens for agents: `mcp.sock` in the data folder.
+pub fn socket_path() -> std::path::PathBuf {
+    crate::backend::data_dir().join("mcp.sock")
+}
+
+/// Called by the app once its engine is up: serves MCP on [`socket_path`] for as long as the
+/// app runs, so `shhh-cli mcp` can drive this engine instead of starting a second one.
+#[cfg(unix)]
+pub fn listen(ops: Ops) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = socket_path();
+    tokio::spawn(async move {
+        if tokio::net::UnixStream::connect(&path).await.is_ok() {
+            tracing::warn!(path = %path.display(), "another Shhh already serves MCP here; not taking over");
+            return;
+        }
+        // Left over from a run that didn't exit cleanly.
+        let _ = std::fs::remove_file(&path);
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "couldn't serve MCP on a socket");
+                return;
+            }
+        };
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        tracing::info!(path = %path.display(), "serving MCP for agents");
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let ops = ops.clone();
+                    tokio::spawn(async move {
+                        let (r, w) = stream.into_split();
+                        let _ = serve_io(ops, "app", r, w).await;
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "MCP socket accept failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+pub fn listen(_ops: Ops) {}
+
+/// If the app is running, pipes stdio to its MCP socket and returns `Some` once the agent
+/// disconnects. `None` means nothing is listening, so the caller should serve on its own.
+#[cfg(unix)]
+pub async fn proxy_to_app() -> Option<Result<(), String>> {
+    let stream = tokio::net::UnixStream::connect(socket_path()).await.ok()?;
+    tracing::info!("mcp: relaying to the running app");
+    let (mut r, mut w) = stream.into_split();
+    let up = async move {
+        let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
+        let _ = w.shutdown().await;
+    };
+    let mut down = tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        let _ = tokio::io::copy(&mut r, &mut out).await;
+        let _ = out.flush().await;
+    });
+    // The agent closing stdin lets the app finish answering; the app going away ends it at once.
+    tokio::select! {
+        _ = &mut down => {}
+        _ = up => { let _ = down.await; }
+    }
+    Some(Ok(()))
+}
+
+#[cfg(not(unix))]
+pub async fn proxy_to_app() -> Option<Result<(), String>> {
+    None
 }

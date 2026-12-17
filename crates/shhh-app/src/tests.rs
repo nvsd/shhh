@@ -155,3 +155,107 @@ fn narrow_windows_show_one_region() {
     click(&mut rt, "back");
     assert!(rt.find("list").is_some());
 }
+
+#[test]
+fn slash_in_the_composer_runs_commands() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.draft.replace_text("/ho"));
+    settle(&mut rt);
+    assert!(rt.find("slash/hold").is_some());
+    assert!(rt.find("slash/new").is_none());
+    rt.update(|s, tx| s.send(tx));
+    settle(&mut rt);
+    assert!(rt.state.hold.is_some());
+    assert!(rt.state.draft.text.is_empty());
+    assert!(rt.find("slash/menu").is_none());
+}
+
+#[test]
+fn slash_followed_by_text_is_sent_as_text() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.draft.replace_text("/shrug ok"));
+    settle(&mut rt);
+    assert!(rt.find("slash/menu").is_none());
+}
+
+#[test]
+fn catch_up_opens_nothing_and_marks_nothing_read() {
+    let mut rt = runtime();
+    let before = rt.state.selected.clone();
+    let unread: Vec<u32> = rt.state.convos.iter().map(|c| c.unread).collect();
+    rt.update(|s, tx| s.catch_up(tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected, before);
+    assert_eq!(rt.state.convos.iter().map(|c| c.unread).collect::<Vec<_>>(), unread);
+    assert!(rt.state.catch_up.is_some());
+}
+
+#[test]
+fn api_keys_are_told_apart_by_prefix() {
+    use crate::key_provider;
+    assert_eq!(key_provider("sk-ant-api03-abc"), Some(("claude", "Claude")));
+    assert_eq!(key_provider("  sk-proj-abc "), Some(("openai", "OpenAI")));
+    assert_eq!(key_provider("AIzaSyAbc"), Some(("gemini", "Gemini")));
+    assert_eq!(key_provider("hello"), None);
+}
+
+#[test]
+fn passing_over_rows_with_j_and_k_leaves_them_unread() {
+    let mut rt = runtime();
+    let unread: Vec<ThreadId> = rt.state.convos.iter().filter(|c| c.unread > 0).map(|c| c.id.clone()).collect();
+    assert!(!unread.is_empty());
+    for _ in 0..8 {
+        key(&mut rt, Key::Text("j".into()), false, false);
+    }
+    for _ in 0..3 {
+        key(&mut rt, Key::Text("k".into()), false, false);
+    }
+    for id in &unread {
+        assert!(rt.state.convo(id).unwrap().unread > 0, "{} stays unread", id.as_str());
+    }
+    assert_eq!(rt.state.read_here, None);
+    // The backend says it stayed on screen long enough: now it counts as read.
+    let on = rt.state.selected.clone().unwrap();
+    rt.update(|s, tx| s.receive(live::Update::Read(on.clone()), tx));
+    assert_eq!(rt.state.convo(&on).unwrap().unread, 0);
+    assert_eq!(rt.state.read_here, Some(on));
+}
+
+#[test]
+fn archiving_moves_on_without_reading_the_next_one() {
+    let mut rt = runtime();
+    let help = id(&rt, "help");
+    rt.update(|s, _| s.select(help.clone()));
+    settle(&mut rt);
+    let next = {
+        let v = rt.state.visible();
+        let i = v.iter().position(|c| c.id == help).unwrap();
+        v[i + 1].id.clone()
+    };
+    let before = rt.state.convo(&next).unwrap().unread;
+    key(&mut rt, Key::Text("e".into()), false, false);
+    assert_eq!(rt.state.selected, Some(next.clone()));
+    assert_eq!(rt.state.convo(&next).unwrap().unread, before);
+}
+
+#[test]
+fn a_long_account_alert_wraps_clear_of_its_button() {
+    let mut rt = runtime();
+    let why = "Quota exceeded for quota metric 'Queries' and limit 'Queries per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123456789'.".to_owned();
+    rt.update(|s, _| {
+        s.accounts.push(model::AccountView {
+            id: AccountId("email/me@example.com".into()),
+            channel: Channel::Email,
+            label: "me@example.com".into(),
+            handle: "me@example.com".into(),
+            state: AccountState::Degraded(why.clone()),
+            loading: false,
+        });
+    });
+    settle(&mut rt);
+    let key = "notice/email/me@example.com";
+    let text = rt.presented(&format!("{key}/text")).expect("the alert text is on screen").0;
+    let button = rt.presented(&format!("{key}/act")).expect("Try again is on screen").0;
+    assert!(text[0] + text[2] <= button[0] + 0.5, "text {text:?} runs under the button {button:?}");
+    assert!(text[3] > 24.0, "the long text wraps onto more lines: {text:?}");
+}

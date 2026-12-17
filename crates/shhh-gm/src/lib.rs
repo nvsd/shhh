@@ -262,8 +262,7 @@ pub fn to_thread(d: &Value) -> ThreadUpsert {
     } else {
         others.first().and_then(|p| p.handle.clone()).unwrap_or_default()
     };
-    let carrier = d["carrier"].as_str().unwrap_or_default().to_lowercase();
-    let fi = carrier.contains("fi") && (carrier.contains("google") || carrier.trim() == "fi");
+    let fi = is_fi(d["carrier"].as_str().unwrap_or_default());
     ThreadUpsert {
         remote_id: d["id"].as_str().unwrap_or_default().into(),
         kind: if is_group { ThreadKind::Group } else { ThreadKind::Direct },
@@ -279,6 +278,12 @@ pub fn to_thread(d: &Value) -> ThreadUpsert {
     }
 }
 
+/// Whether a SIM's carrier name is Google Fi ("Google Fi", "Fi", "Project Fi", "Fi Network",
+/// "Google Fi Wireless"): "fi" as a word of its own.
+pub fn is_fi(carrier: &str) -> bool {
+    carrier.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "fi")
+}
+
 pub fn to_message(d: &Value) -> MessageUpsert {
     let status = d["status"].as_str().unwrap_or_default();
     let mut parts = Vec::new();
@@ -287,7 +292,11 @@ pub fn to_message(d: &Value) -> MessageUpsert {
     }
     for m in d["media"].as_array().into_iter().flatten() {
         parts.push(Part::Attachment {
-            remote: format!("gm:{}", m["id"].as_str().unwrap_or_default()),
+            // The key rides along so the bytes can be fetched later (see `fetch`).
+            remote: match m["key"].as_str().filter(|k| !k.is_empty()) {
+                Some(k) => format!("gm:{}#{k}", m["id"].as_str().unwrap_or_default()),
+                None => format!("gm:{}", m["id"].as_str().unwrap_or_default()),
+            },
             name: m["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("photo").into(),
             mime: m["mime"].as_str().unwrap_or("application/octet-stream").into(),
             size: m["size"].as_u64().unwrap_or(0),
@@ -381,11 +390,18 @@ impl Connector for GmConnector {
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
-        self.helper()?
+        // A first text to a number: the helper finds or starts the conversation with it.
+        let new = shhh_core::is_new_thread(&out.thread);
+        if new && out.recipients.is_empty() {
+            return Err(ConnectorError::Fatal("No one to send this to".into()));
+        }
+        let v = self
+            .helper()?
             .call(
                 "send",
                 json!({
-                    "conversation_id": out.thread,
+                    "conversation_id": if new { "" } else { out.thread.as_str() },
+                    "to": if new { out.recipients.clone() } else { Vec::new() },
                     "text": out.body,
                     "tmp_id": out.local_id,
                     "reply_to": out.reply_to.unwrap_or_default(),
@@ -394,7 +410,11 @@ impl Connector for GmConnector {
             .await
             .map_err(ConnectorError::Transient)?;
         // The real id arrives with the echo, which carries our tmp id.
-        Ok(SendReceipt { remote_id: None, sent_at: shhh_core::now_unix() })
+        Ok(SendReceipt {
+            thread: if new { v["conversation_id"].as_str().filter(|c| !c.is_empty()).map(str::to_owned) } else { None },
+            remote_id: None,
+            sent_at: shhh_core::now_unix(),
+        })
     }
 
     async fn mark_read(&self, thread: &str, up_to: &str) -> Result<(), ConnectorError> {
@@ -424,6 +444,22 @@ impl Connector for GmConnector {
         Ok(Backfill { messages: Vec::new(), more: v["more"].as_bool().unwrap_or(false) })
     }
 
+    async fn fetch(&self, remote: &str) -> Result<Vec<u8>, ConnectorError> {
+        use base64::Engine as _;
+        let (id, key) = remote
+            .strip_prefix("gm:")
+            .and_then(|r| r.split_once('#'))
+            .ok_or(ConnectorError::Unsupported)?;
+        let v = self
+            .helper()?
+            .call("media", json!({ "id": id, "key": key }))
+            .await
+            .map_err(ConnectorError::Transient)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(v["data"].as_str().unwrap_or_default())
+            .map_err(ConnectorError::fatal)
+    }
+
     async fn sign_out(&self) -> Result<(), ConnectorError> {
         if let Ok(h) = self.helper() {
             let _ = h.call("logout", json!({})).await;
@@ -451,6 +487,13 @@ mod tests {
         assert_eq!(t.unread, None);
         assert_eq!(t.last_activity, Some(1_700_000_000));
         assert_eq!(t.participants[0].name, "+1 555-0100");
+
+        for c in ["Google Fi", "Fi", "Project Fi", "Fi Network", "Google Fi Wireless"] {
+            assert!(is_fi(c), "{c}");
+        }
+        for c in ["T-Mobile", "Verizon Wireless", "Wifi Calling", "", "Fido"] {
+            assert!(!is_fi(c), "{c}");
+        }
 
         let t2 = to_thread(&json!({"id": "c2", "carrier": "T-Mobile", "unread": false, "participants": []}));
         assert_eq!(t2.channel_hint, Some(Channel::GoogleMessages));

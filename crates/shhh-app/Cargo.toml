@@ -15,7 +15,11 @@ path = "src/main.rs"
 [dependencies]
 shhh-core.workspace = true
 shhh-index.workspace = true
-rune = { workspace = true, default-features = true }
+# `tooling` keeps Rune's headless flags (`--snap`, `--list-scenes`, …) in release builds too:
+# without it only debug builds read them, and a release `shhh --list-scenes` opens a window.
+rune = { workspace = true, default-features = true, features = ["tooling"] }
+# Same revision as `rune`: brings the window forward when a second launch knocks.
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f20a4e3ec6ab1729db23ede1e30fa680e4575c6d" }
 shhh-sync = { workspace = true, features = ["sqlcipher"] }
 shhh-store.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -23,6 +27,7 @@ shhh-gmail.workspace = true
 shhh-discord.workspace = true
 shhh-gm.workspace = true
 shhh-ai.workspace = true
+shhh-auth.workspace = true
 tokio.workspace = true
 qrcode = { version = "0.14", default-features = false }
 async-trait.workspace = true

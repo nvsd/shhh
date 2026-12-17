@@ -18,11 +18,18 @@ fn main() {
         return;
     }
     if demo {
-        rune::run(shhh_app::app_spec());
+        shhh_app::menus::app().run();
     } else {
         shhh_app::logs::init(false);
+        // One Shhh per data folder: a second launch brings the open one forward and leaves.
+        let dir = shhh_app::backend::data_dir();
+        if !shhh_app::single::claim(&dir) {
+            tracing::info!("Shhh is already open; bringing it forward");
+            shhh_app::single::hand_off(&dir);
+            return;
+        }
         shhh_app::updater::spawn_background(true);
-        rune::App::new(shhh_app::app_spec())
+        shhh_app::menus::app()
             .init(|| shhh_app::State::live(shhh_app::live::Bridge::start()))
             .run();
     }

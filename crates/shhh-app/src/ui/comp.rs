@@ -29,7 +29,7 @@ pub enum Tone {
     Color,
     /// Muted rows: ink3.
     Muted,
-    Ink,
+    Tone,
 }
 
 /// A source's mark (channel, or the AI provider) in its colour (or muted), with its name for
@@ -39,7 +39,7 @@ pub fn channel(b: impl Into<Brand>, tone: Tone, size: f32, t: &Theme) -> El {
     let color = match tone {
         Tone::Color => t.brand(b),
         Tone::Muted => t.ink3,
-        Tone::Ink => t.ink,
+        Tone::Tone => t.ink,
     };
     rune_icon(b.mark(), size).color(color).role("img").label(b.name())
 }
@@ -54,6 +54,12 @@ impl Lift for El {
         let [a, b] = t.elevation(level);
         self.box_shadow(a).box_shadow(b)
     }
+}
+
+/// Seven Years' blur-32: blur(32px) saturate(1.3), for floating bars, the composer, menus and
+/// dialogs.
+pub fn glass_blur() -> rune::BackdropBlur {
+    rune::BackdropBlur::new(32.0).saturate(1.3)
 }
 
 // ── Small shared pieces ─────────────────────────────────────────────────────────────────────
@@ -135,6 +141,8 @@ pub fn switch(key: impl Into<String>, label: &str, on: bool, t: &Theme) -> El {
 /// Dialog surface: palette, settings, sheets. bg-surface, a strong hairline, radius 16,
 /// shadow-3.
 pub fn card(t: &Theme) -> El {
+    // Opaque surface and no backdrop blur: on the Mac a blurred element draws see-through
+    // whatever its fill, and text must never read through a dialog.
     col().fill(t.over).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
 }
 
@@ -197,6 +205,8 @@ pub struct OptionItem {
     pub glyph: Option<Glyph>,
     pub count: String,
     pub sub: String,
+    /// Age at the right edge ("2h"), for conversations.
+    pub time: String,
     pub key: String,
     pub selected: bool,
     pub tall: bool,
@@ -220,11 +230,22 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
         .radius(8.0)
         .fill(if it.selected { t.osel } else { Color::TRANSPARENT })
         .hover_fill(t.hov);
+    // Read as one name: the logo, count and shortcut chip are said by the description.
+    let mut said = Vec::new();
+    if !it.count.is_empty() {
+        said.push(format!("{} unread", it.count));
+    }
+    if !it.key.is_empty() {
+        said.push(it.key.clone());
+    }
+    if !said.is_empty() {
+        r = r.description(said.join(", "));
+    }
     if let Some(c) = it.channel {
-        r = r.child(channel(c, Tone::Color, 16.0, t));
+        r = r.child(channel(c, Tone::Color, 16.0, t).a11y_hidden());
     }
     if let Some(g) = it.glyph {
-        r = r.child(icon(g, 16.0, t.ink2));
+        r = r.child(icon(g, 16.0, t.ink2).a11y_hidden());
     }
     r = r.child(
         text(it.label.clone())
@@ -234,14 +255,17 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
             .truncate(),
     );
     if !it.count.is_empty() {
-        r = r.child(text(it.count.clone()).font(ty::META_NUM).color(t.ink3));
+        r = r.child(text(it.count.clone()).font(ty::META_NUM).color(t.ink3).a11y_hidden());
     }
     if !it.sub.is_empty() {
         r = r.child(text(it.sub.clone()).font(ty::META_NUM).color(t.ink3).shrink().truncate());
     }
     r = r.child(spacer());
+    if !it.time.is_empty() {
+        r = r.child(text(it.time.clone()).font(ty::META_NUM).color(t.ink3));
+    }
     if !it.key.is_empty() {
-        r = r.child(key_chip(&it.key, t));
+        r = r.child(key_chip(&it.key, t).a11y_hidden());
     }
     r
 }
@@ -275,6 +299,8 @@ pub struct RowItem {
     /// Unread without a count (email).
     pub dot: bool,
     pub selected: bool,
+    /// A coding session's state, shown as a chip after the name.
+    pub status: Option<crate::model::Activity>,
 }
 
 impl RowItem {
@@ -303,6 +329,7 @@ impl RowItem {
             unread: if c.is_email() { 0 } else { c.unread },
             dot: c.is_email() && c.unread > 0,
             selected,
+            status: c.agent,
         }
     }
 
@@ -330,9 +357,33 @@ impl RowItem {
         if self.failed {
             s.push_str(", not sent");
         }
+        if let Some(a) = self.status.filter(|a| *a != crate::model::Activity::Idle) {
+            s.push_str(&format!(", {}", a.label()));
+        }
         s.push_str(&format!(", {}{}, {}", if self.draft { "draft: " } else { "" }, self.preview, self.time));
         s
     }
+}
+
+/// A coding session's state after its name: "Waiting" in the AI colour when it is your move,
+/// "Working" in grey while it runs; nothing when idle.
+pub fn status_chip(a: crate::model::Activity, t: &Theme) -> Option<El> {
+    use crate::model::Activity;
+    let (label, fg, fill) = match a {
+        Activity::Waiting => ("Waiting", t.ai, t.ai.alpha(t.tint)),
+        Activity::Working => ("Working", t.ink3, t.rise),
+        Activity::Idle => return None,
+    };
+    Some(
+        el().h(16.0)
+            .px(6.0)
+            .radius(8.0)
+            .fill(fill)
+            .center()
+            .role("img")
+            .label(a.label())
+            .child(text(label).font(ty::COUNT).color(fg)),
+    )
 }
 
 /// A conversation in the list: mark, name, state marks and age on one line; the preview and the
@@ -349,6 +400,9 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     );
     if !it.account.is_empty() {
         line1 = line1.child(text(it.account.clone()).font(ty::META).color(t.ink3));
+    }
+    if let Some(st) = it.status {
+        line1 = line1.children(status_chip(st, t));
     }
     if it.pinned {
         line1 = line1.child(icon(Glyph::Pin, 12.0, t.ink3).role("img").label("Pinned"));
@@ -483,8 +537,11 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
 
 /// The list's one line: the scope control (title, unread count, chevron) and search. While
 /// searching it becomes the search field.
+/// Height of the floating headers; content scrolls under them from here.
+pub const HEADER_H: f32 = 52.0;
+
 pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> El {
-    let r = row().key("list/header").w_full().h(52.0).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
+    let r = row().key("list/header").w_full().h(HEADER_H).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
     if s.searching {
         let field = text_input(&s.search, ty::SM)
             .key("search")
@@ -518,7 +575,15 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
     let mut scope = row()
         .key("scope")
         .role("button")
-        .label(format!("Showing {title}. Change what the list shows"))
+        .label(title.to_owned())
+        .description(if count > 0 {
+            format!("{count} unread. Change what the list shows")
+        } else {
+            "Change what the list shows".to_owned()
+        })
+        .has_popup(rune::HasPopup::Listbox)
+        .expanded(s.scope_open)
+        .controls("scope/menu")
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(28.0)
@@ -527,11 +592,11 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
         .radius(6.0)
         .focus_ring(1.5, 1.0, t.focus)
         .on_press(|s: &mut State| s.scope_open = !s.scope_open)
-        .child(text(title.to_owned()).role("heading").level(1).font(ty::TITLE).color(t.ink));
+        .child(text(title.to_owned()).font(ty::TITLE).color(t.ink));
     if count > 0 {
-        scope = scope.child(count_pill(count, t));
+        scope = scope.child(count_pill(count, t).a11y_hidden());
     }
-    scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3));
+    scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3).a11y_hidden());
     r.child(scope).child(spacer()).child(
         icon_button("search/open", "Search", Glyph::Search, t.ink2, t)
             .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),
@@ -552,9 +617,13 @@ pub struct NoticeItem {
 }
 
 pub fn notice(it: &NoticeItem, t: &Theme) -> El {
-    let mut body = row().grow(1.0).shrink().min_w(0.0).gap(4.0).flex_wrap();
+    // A column, so the text is held to the space left beside the icon and the buttons and wraps
+    // there (in a row it kept its one-line width and ran under the action).
+    let mut body = col().grow(1.0).shrink().min_w(0.0);
     if !it.text.is_empty() {
-        body = body.child(text(it.text.clone()).font(ty::SM).color(t.ink).wrap());
+        body = body.child(
+            text(it.text.clone()).key(format!("notice/{}/text", it.key)).font(ty::SM).color(t.ink).wrap(),
+        );
     }
     // Banner: radius 12, the muted fill or a red tint, icon, text, a Primary action, Dismiss.
     let mut r = row()
@@ -639,15 +708,8 @@ pub fn inbox_list(
     lead: f32,
     t: &Theme,
 ) -> El {
+    // The header floats over the rows on a blurred, see-through bar; the rows scroll under it.
     let mut c = col().key("list").role("navigation").label("Conversations").w_full().h_full().min_h(0.0);
-    c = c.child(list_header(s, title, count, lead, t));
-    if !notices.is_empty() {
-        let mut n = col().key("notices").w_full().px(8.0).pb(8.0).gap(4.0);
-        for it in notices {
-            n = n.child(notice(it, t));
-        }
-        c = c.child(n);
-    }
     let mut body = col()
         .key("rows")
         .role("listbox")
@@ -655,8 +717,16 @@ pub fn inbox_list(
         .focus_group()
         .w_full()
         .px(8.0)
+        .pt(HEADER_H)
         .pb(8.0)
         .gap(0.0);
+    if !notices.is_empty() {
+        let mut n = col().key("notices").w_full().pb(8.0).gap(4.0);
+        for it in notices {
+            n = n.child(notice(it, t));
+        }
+        body = body.child(n);
+    }
     if let Some(e) = &empty {
         let mut box_ = col().key("list/empty").w_full().pt(48.0).px(8.0).gap(4.0).items_start();
         box_ = box_.child(text(e.big.clone()).font(ty::EMPTY).color(t.ink).wrap());
@@ -697,14 +767,21 @@ pub fn inbox_list(
         }
     }
     c = c.child(
-        col()
-            .key("rows/scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(rune::ScrollSpec { stick_bottom: false })
-            .scroll_edge_fade(12.0)
-            .child(body),
+        el().key("list/stack").w_full().grow(1.0).min_h(0.0).child(
+            col()
+                .key("rows/scroll")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(body),
+        )
+        .child(
+            el().key("list/bar")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .fill(t.side_bar)
+                .backdrop_blur(glass_blur())
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+                .child(list_header(s, title, count, lead, t)),
+        ),
     );
     if let Some(h) = &s.hold {
         c = c.child(hold_bar(h, t));
@@ -806,6 +883,8 @@ pub struct MsgView<'a> {
     pub channel: Channel,
     /// Earlier text messages of the same run, drawn as lines above this one's.
     pub extra: Vec<&'a Msg>,
+    /// An email's quoted history is unfolded.
+    pub quotes_open: bool,
 }
 
 /// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
@@ -816,7 +895,10 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     let mut c = col().key(key).w_full().gap(if mine { 4.0 } else { 8.0 });
     c = if mine { c.items_end() } else { c.items_start() };
 
-    if (v.name || m.ai) && !mine {
+    let doc = m.doc.as_deref().filter(|_| v.channel == Channel::Email);
+    if doc.is_some() {
+        c = c.items_start().gap(12.0).child(mail_head(m, t));
+    } else if (v.name || m.ai) && !mine {
         let mut head = row().gap(8.0).center_y();
         if v.name || m.ai {
             head = head.child(text(m.sender.clone()).font(ty::UI_600).color(t.ink));
@@ -887,6 +969,9 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                     .child(link("unsupported/open", &format!("Open in {}", v.channel.name()), ty::SM_500, t.sig, t)),
             );
         }
+        MsgKind::Text if doc.is_some() => {
+            c = c.child(mail_body(doc.unwrap(), &m.id, v.quotes_open, t));
+        }
         MsgKind::Text => {
             let lines: Vec<String> = v.extra.iter().chain(std::iter::once(&m)).flat_map(|x| split_lines(x)).collect();
             for (i, line) in lines.iter().enumerate() {
@@ -905,7 +990,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
             }
         }
     }
-    for (name, size, image) in &m.files {
+    for crate::model::File { name, size, image, .. } in &m.files {
         c = c.child(if *image {
             el().w(240.0)
                 .h(160.0)
@@ -971,6 +1056,211 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     c
 }
 
+// ── Mail ────────────────────────────────────────────────────────────────────────────────────
+
+/// An email's head: who sent it, from which address, and when. Mine reads "You".
+fn mail_head(m: &Msg, t: &Theme) -> El {
+    let who = if m.from_me { "You".to_owned() } else { m.sender.clone() };
+    let mut head = row().w_full().gap(8.0).center_y().child(text(who.clone()).font(ty::UI_600).color(t.ink).truncate().shrink());
+    if let Some(a) = &m.addr
+        && !m.from_me
+        && !a.eq_ignore_ascii_case(&who)
+    {
+        head = head.child(text(a.clone()).font(ty::SM).color(t.ink3).truncate().shrink().min_w(0.0));
+    }
+    head.child(spacer()).child(text(time::clock(m.sent_at)).font(ty::META_NUM).color(t.ink3))
+}
+
+/// How a run of mail text is set: its type and ink.
+#[derive(Clone, Copy)]
+struct MailInk {
+    font: rune::tok::TextStyle,
+    color: Color,
+    link: Color,
+}
+
+/// The body of an email set like a page: paragraphs, headings, lists, quotes, tables and
+/// buttons, the signature muted under it and quoted history folded behind one line.
+fn mail_body(doc: &shhh_gmail::doc::Doc, id: &str, open: bool, t: &Theme) -> El {
+    let body = MailInk { font: ty::READ, color: t.ink, link: t.sig };
+    let muted = MailInk { font: ty::SM, color: t.ink3, link: t.ink2 };
+    let mut c = col().key(format!("mail/{id}")).w_full().max_w(640.0).gap(12.0);
+    c = c.children(blocks(&doc.body, "b", body, t));
+    if !doc.signature.is_empty() {
+        c = c.child(col().w_full().gap(4.0).pt(4.0).children(blocks(&doc.signature, "s", muted, t)));
+    }
+    if !doc.quoted.is_empty() {
+        let key = id.to_owned();
+        c = c.child(row().w_full().child(
+            row()
+                .key(format!("quoted/{id}"))
+                .role("button")
+                .label(if open { "Hide quoted text" } else { "Show quoted text" })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(20.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(10.0)
+                .fill(t.hov)
+                .hover_fill(t.rise)
+                .focus_ring(1.5, 1.0, t.focus)
+                .on_press(move |s: &mut State| {
+                    if !s.quotes_open.remove(&key) {
+                        s.quotes_open.insert(key.clone());
+                    }
+                })
+                .child(icon(Glyph::More, 12.0, t.ink3))
+                .child(text(if open { "Hide quoted text" } else { "Show quoted text" }).font(ty::META_500).color(t.ink3)),
+        ));
+        if open {
+            let quoted = MailInk { font: ty::UI, color: t.ink2, link: t.ink2 };
+            c = c.child(col().w_full().gap(10.0).pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.line).children(blocks(&doc.quoted, "q", quoted, t)));
+        }
+    }
+    c
+}
+
+fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) -> Vec<El> {
+    use shhh_gmail::doc::Block;
+    let mut out = Vec::with_capacity(bs.len());
+    for (i, b) in bs.iter().enumerate() {
+        let k = format!("{key}{i}");
+        let prev_item = i > 0 && matches!(bs[i - 1], Block::Item { .. });
+        out.push(match b {
+            Block::Para(p) => prose(p, tone, t).key(k),
+            Block::Heading(level, p) => {
+                let font = match level {
+                    1 => rune::tok::TextStyle::new(22.0, 650.0).lh(28.0),
+                    2 => rune::tok::TextStyle::new(18.0, 600.0).lh(26.0),
+                    _ => ty::TITLE,
+                };
+                let font = if tone.font == ty::READ { font } else { ty::UI_600 };
+                col().key(k).w_full().pt(if i == 0 { 0.0 } else { 8.0 }).child(prose(p, MailInk { font, ..tone }, t))
+            }
+            Block::Item { depth, marker, body } => row()
+                .key(k)
+                .w_full()
+                .mt(if prev_item { -6.0 } else { 0.0 })
+                .pl(4.0 + 20.0 * f32::from(*depth))
+                .gap(8.0)
+                .child(
+                    el().w(if marker.chars().count() > 2 { 24.0 } else { 14.0 })
+                        .child(text(marker.clone()).font(tone.font.features("'tnum' 1")).color(t.ink3)),
+                )
+                .child(prose(body, tone, t).shrink().min_w(0.0)),
+            Block::Quote(inner) => col()
+                .key(k)
+                .w_full()
+                .gap(8.0)
+                .pl(12.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.line)
+                .children(blocks(inner, &format!("{key}{i}q"), MailInk { color: t.ink2, ..tone }, t)),
+            Block::Table { rows, header } => table(rows, *header, &k, tone, t),
+            Block::Fine(p) => prose(p, MailInk { font: ty::META, color: t.ink3, link: t.ink2 }, t).key(k),
+            Block::Button(label) => {
+                let url = label.link().unwrap_or("").to_owned();
+                let b = row()
+                    .role("link")
+                    .label(label.text.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(32.0)
+                    .px(14.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(16.0)
+                    .fill(t.rise)
+                    .border(0.5, t.line2)
+                    .hover_fill(t.hov)
+                    .press_fill(t.rise)
+                    .focus_ring(1.5, 1.0, t.focus)
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url(&url);
+                    })
+                    .child(text(label.text.clone()).font(ty::SM_600).color(t.ink))
+                    .child(icon(Glyph::Open, 12.0, t.ink3));
+                row().key(k).w_full().child(b)
+            }
+            Block::Image { alt } => row()
+                .key(k)
+                .gap(8.0)
+                .center_y()
+                .child(icon(Glyph::Image, 12.0, t.ink3))
+                .child(text(alt.clone()).font(ty::SM).color(t.ink3).wrap().shrink().min_w(0.0)),
+            Block::Rule => el().key(k).w_full().h(0.5).my(4.0).fill(t.line).a11y_hidden(),
+            Block::Pre(p) => el()
+                .key(k)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(t.hov)
+                .child(text(p.clone()).font(ty::CODE).color(tone.color).wrap().selectable(true)),
+        });
+    }
+    out
+}
+
+/// A run of mail text with its bold, italic, code and links.
+fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
+    use shhh_gmail::doc::MarkKind;
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    for m in &p.marks {
+        let s = Span::new(m.start, m.end);
+        spans.push(match &m.kind {
+            MarkKind::Bold => s.bold(),
+            MarkKind::Italic => s.italic(),
+            MarkKind::Code => s.mono().size(13.0).bg(t.hov, 2.0),
+            MarkKind::Link(url) => {
+                links.push((m.start..m.end, url.clone()));
+                s.color(tone.link)
+            }
+        });
+    }
+    let mut e = rich(p.text.clone(), spans).font(tone.font).color(tone.color).wrap().shrink().min_w(0.0).selectable(true);
+    if !links.is_empty() {
+        for (r, url) in links {
+            e = e.link(rune::Link::new(r, url).hover(rune::LinkPaint::default().underline(tone.link)));
+        }
+        e = e.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+            let _ = tx.open_url(url);
+        });
+    }
+    e
+}
+
+/// A data table from a mail (a receipt's lines): a quiet grid, figures to the right.
+fn table(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: MailInk, t: &Theme) -> El {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+    let font = if tone.font == ty::READ { ty::UI } else { tone.font };
+    let mut g = col().key(key.to_owned()).w_full().max_w(520.0);
+    for (r, cells) in rows.iter().enumerate() {
+        let head = header && r == 0;
+        let last = r + 1 == rows.len();
+        let mut line = row().key(format!("{key}r{r}")).w_full().py(6.0).gap(16.0);
+        if !last {
+            line = line.border_sides([0.0, 0.0, 0.5, 0.0], t.line);
+        }
+        for (i, cell) in cells.iter().enumerate() {
+            // The last column of several holds figures: right-aligned, tabular.
+            let figure = cols > 1 && i + 1 == cells.len() && i > 0;
+            let mut f = if head { ty::SM_600 } else { font };
+            if figure {
+                f = f.features("'tnum' 1");
+            }
+            let ink = if head { t.ink2 } else if i == 0 && cols > 1 { t.ink2 } else { tone.color };
+            let p = prose(cell, MailInk { font: f, color: ink, ..tone }, t);
+            let cellbox = if figure { el().shrink().items_end().child(p) } else { el().grow(1.0).shrink().min_w(0.0).child(p) };
+            line = line.child(cellbox.key(format!("c{i}")));
+        }
+        g = g.child(line);
+    }
+    g
+}
+
 /// Paragraphs of an email or AI answer stay one block; chat lines split at newlines.
 fn split_lines(m: &Msg) -> Vec<String> {
     if m.text.is_empty() {
@@ -988,7 +1278,218 @@ pub fn delivery(m: &Msg) -> String {
         MessageStatus::Delivered => format!("Delivered {at}"),
         MessageStatus::Read => format!("Read {at}"),
         MessageStatus::Failed(why) if why.is_empty() => "Not sent.".into(),
-        MessageStatus::Failed(why) => format!("Not sent. {why}"),
+        MessageStatus::Failed(why) => format!("Not sent. {}", crate::plain::plain(None, why, crate::plain::Context::Send)),
+    }
+}
+
+// ── Bubble (texts) ──────────────────────────────────────────────────────────────────────────
+
+/// How a text message (Google Messages, Fi) is drawn: a messenger bubble in a run.
+pub struct BubbleView<'a> {
+    pub msg: &'a Msg,
+    /// First and last of a run from the same sender: the run's outer corners stay round and
+    /// the joined ones tuck in, as a messenger stacks them.
+    pub first: bool,
+    pub last: bool,
+    /// The sender's name above the run (group chats only).
+    pub name: bool,
+    /// Under the run: delivery state on my latest message, or why one didn't send.
+    pub meta: Option<String>,
+    pub images: &'a std::collections::BTreeMap<String, Option<rune::image::Image>>,
+}
+
+const R: f32 = 18.0;
+const TUCK: f32 = 5.0;
+
+/// Corners for a bubble at its place in a run: [top-left, top-right, bottom-right, bottom-left].
+fn bubble_corners(mine: bool, first: bool, last: bool) -> [f32; 4] {
+    let top = if first { R } else { TUCK };
+    let bottom = if last { R } else { TUCK };
+    if mine { [R, top, bottom, R] } else { [top, R, R, bottom] }
+}
+
+/// One to three emoji and nothing else: drawn large, with no bubble, as messengers do.
+pub fn emoji_only(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut n = 0;
+    for c in t.chars() {
+        match c {
+            '\u{200d}' | '\u{fe0f}' | '\u{fe0e}' | ' ' => {}
+            '\u{1f3fb}'..='\u{1f3ff}' => {}
+            c if (c as u32) >= 0x2190 && !c.is_alphanumeric() => n += 1,
+            _ => return false,
+        }
+    }
+    n <= 3
+}
+
+/// Web addresses in `t`, as byte ranges and the URL to open.
+pub fn find_links(t: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    for word in t.split_inclusive(char::is_whitespace) {
+        let w = word.trim_end();
+        let lower = w.to_ascii_lowercase();
+        let lead = lower.find("https://").or_else(|| lower.find("http://")).or_else(|| lower.find("www."));
+        if let Some(lead) = lead {
+            let body = w[lead..].trim_end_matches(['.', ',', ')', '!', '?', ';', ':', '"', '\'']);
+            if body.len() > 4 && body.contains('.') {
+                let url = if body.to_ascii_lowercase().starts_with("www.") { format!("https://{body}") } else { body.to_owned() };
+                out.push((i + lead..i + lead + body.len(), url));
+            }
+        }
+        i += word.len();
+    }
+    out
+}
+
+/// A message's text with its links coloured and pressable.
+fn linked_text(body: &str, font: rune::tok::TextStyle, color: Color, link: Color) -> El {
+    let links = find_links(body);
+    let mut tx = text(body.to_owned()).font(font).color(color).wrap().shrink().min_w(0.0).selectable(true);
+    if !links.is_empty() {
+        tx = tx.spans(links.iter().map(|(r, _)| Span::new(r.start, r.end).color(link).underline(link.alpha(0.5))).collect::<Vec<_>>());
+        for (r, url) in &links {
+            tx = tx.link(rune::Link::new(r.clone(), url.clone()).href(url.clone()));
+        }
+        tx = tx.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+            let _ = tx.open_url(url);
+        });
+    }
+    tx
+}
+
+/// Seven Years' Message, made for texting: both sides in bubbles, runs stacked tight with
+/// tucked corners, mine in the accent on the right, theirs on overlay-2 on the left.
+pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
+    let m = v.msg;
+    let mine = m.from_me;
+    let mut c = col().key(key).w_full().gap(2.0);
+    c = if mine { c.items_end() } else { c.items_start() };
+    let (fill, ink, link_ink) = if mine { (t.sig, t.on_sig, t.on_sig) } else { (t.rise, t.ink, t.sig) };
+    let dim = mine && (m.failed() || m.status == MessageStatus::Pending);
+    let fill = if dim { fill.alpha(0.55) } else { fill };
+
+    if v.name && !mine {
+        c = c.child(el().pl(12.0).pb(2.0).child(text(m.sender.clone()).font(ty::META_500).color(t.ink3)));
+    }
+    if let Some(q) = &m.quote {
+        c = c.child(
+            el().max_w(360.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(12.0)
+                .border(1.0, t.line2)
+                .child(text(q.clone()).font(ty::SM).color(t.ink3).truncate()),
+        );
+    }
+    let files = m.files.len();
+    for (i, f) in m.files.iter().enumerate() {
+        let alone = m.text.is_empty();
+        let first = v.first && i == 0;
+        let last = v.last && alone && i + 1 == files;
+        let corners = bubble_corners(mine, first, last);
+        let img = (f.image).then(|| v.images.get(&f.remote).cloned().flatten()).flatten();
+        c = c.child(match img {
+            Some(img) => {
+                let [w, h] = img.intrinsic_size().unwrap_or([240.0, 180.0]);
+                let k = (280.0 / w).min(360.0 / h).min(1.0);
+                el().key(format!("img{i}"))
+                    .w((w * k).max(48.0))
+                    .h((h * k).max(48.0))
+                    .corners(corners)
+                    .fill(t.rise)
+                    .role("img")
+                    .label(f.name.clone())
+                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
+            }
+            None if f.image => el()
+                .key(format!("img{i}"))
+                .w(240.0)
+                .h(180.0)
+                .corners(corners)
+                .fill(t.rise)
+                .center()
+                .role("img")
+                .label("Photo")
+                .child(icon(Glyph::Image, 16.0, t.ink3)),
+            None => row()
+                .key(format!("file{i}"))
+                .max_w(320.0)
+                .pl(12.0)
+                .pr(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .corners(corners)
+                .fill(fill)
+                .child(icon(Glyph::File, 16.0, ink))
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text(f.name.clone()).font(ty::UI_500).color(ink).truncate())
+                        .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
+                ),
+        });
+    }
+    if !m.text.is_empty() {
+        let first = v.first && files == 0;
+        if emoji_only(&m.text) {
+            c = c.child(
+                el().px(4.0).child(text(m.text.trim().to_owned()).font(rune::tok::TextStyle::new(40.0, 400.0).lh(48.0)).selectable(true)),
+            );
+        } else {
+            c = c.child(
+                el().max_w_frac(0.75)
+                    .max_w(520.0)
+                    .px(14.0)
+                    .py(8.0)
+                    .corners(bubble_corners(mine, first, v.last))
+                    .fill(fill)
+                    .child(linked_text(&m.text, ty::MSG, ink, link_ink)),
+            );
+        }
+    }
+    if !m.reactions.is_empty() {
+        let mut rr = row().gap(2.0).mt(-6.0).px(8.0).h(24.0).center_y().radius(12.0).fill(t.over).border(1.0, t.content).lift(1, t);
+        for (e, n, _) in &m.reactions {
+            rr = rr.child(text(if *n > 1 { format!("{e} {n}") } else { e.clone() }).font(ty::SM_NUM).color(t.ink2));
+        }
+        c = c.child(if mine { rr.mr(8.0) } else { rr.ml(8.0) });
+    }
+    if let Some(meta) = &v.meta {
+        let mut line = row()
+            .h(16.0)
+            .px(4.0)
+            .gap(12.0)
+            .center_y()
+            .child(text(meta.clone()).font(ty::META_NUM).color(if m.failed() { t.bad } else { t.ink3 }));
+        if m.failed()
+            && let Some(local) = &m.local_id
+        {
+            let (a, b) = (local.clone(), local.clone());
+            line = line
+                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
+                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t).on_press(move |s: &mut State, tx: &mut Tx| s.discard(&b, tx)));
+        }
+        c = c.child(line);
+    }
+    c
+}
+
+/// The short "Read 3:41 PM" under my latest text.
+pub fn delivery_short(m: &Msg) -> String {
+    let at = time::clock(m.sent_at);
+    match &m.status {
+        MessageStatus::Pending => "Sending…".into(),
+        MessageStatus::Sent => format!("Sent {at}"),
+        MessageStatus::Delivered => format!("Delivered {at}"),
+        MessageStatus::Read => format!("Read {at}"),
+        MessageStatus::Failed(_) => delivery(m),
     }
 }
 
@@ -997,25 +1498,40 @@ pub fn delivery(m: &Msg) -> String {
 /// One item in a conversation: a day divider, the unread marker, the jump control or a message.
 pub enum ThreadItem<'a> {
     Day(String),
+    /// A time between runs after a pause (texts).
+    Time(String),
+    /// A text bubble, with the space above it.
+    Bubble(BubbleView<'a>, f32),
     Fresh,
     Jump(String),
     Msg(MsgView<'a>),
 }
 
 pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
-    let mut c = col().key("thread").w_full().gap(32.0);
+    // Texts space their own runs; everything else keeps Seven Years' 32 between messages.
+    let texts = items.iter().any(|i| matches!(i, ThreadItem::Bubble(..)));
+    let mut c = col().key("thread").w_full().gap(if texts { 0.0 } else { 32.0 });
     for (i, it) in items.into_iter().enumerate() {
         c = c.child(match it {
             ThreadItem::Day(d) => el()
                 .key(format!("day/{d}"))
                 .w_full()
-                .py(4.0)
+                .py(if texts { 16.0 } else { 4.0 })
                 .justify_center()
                 .child(text(d).font(ty::META_NUM_500).color(t.ink3)),
+            ThreadItem::Time(at) => el()
+                .key(format!("time/{i}"))
+                .w_full()
+                .pt(16.0)
+                .pb(4.0)
+                .justify_center()
+                .child(text(at).font(ty::META_NUM).color(t.ink3)),
+            ThreadItem::Bubble(v, above) => el().w_full().pt(above).child(bubble(&v, format!("msg/{}", v.msg.id), t)),
             ThreadItem::Fresh => row()
                 .key("fresh")
                 .w_full()
                 .h(16.0)
+                .my(if texts { 12.0 } else { 0.0 })
                 .gap(12.0)
                 .center_y()
                 .child(text("New").font(ty::META_500).color(t.unread))
@@ -1066,6 +1582,47 @@ pub struct ComposerItem {
     pub send_key_hint: &'static str,
 }
 
+/// The `/` list, as mini mode's bottom drawer: 40 px rows on a menu surface right above the
+/// composer. Arrows move, Enter or Tab runs, Escape clears.
+fn slash_menu(s: &State, t: &Theme) -> El {
+    let items = s.slash_items();
+    let sel = s.slash_sel.min(items.len().saturating_sub(1));
+    let mut list = col().key("slash").role("listbox").label("Commands").w_full().padding(4.0);
+    if items.is_empty() {
+        list = list.child(row().h(40.0).px(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::SM).color(t.ink3)));
+    }
+    for (i, it) in items.into_iter().enumerate() {
+        let cmd = it.cmd;
+        let mut r = row()
+            .key(format!("slash/{}", it.id))
+            .role("option")
+            .label(it.label)
+            .checked(i == sel)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(40.0)
+            .pl(12.0)
+            .pr(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(12.0)
+            .fill(if i == sel { t.rise } else { Color::TRANSPARENT })
+            .hover_fill(if i == sel { t.rise } else { t.hov })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.run_slash(cmd, tx);
+                tx.focus("composer", false);
+            })
+            .child(icon(it.glyph, 16.0, t.ink2))
+            .child(text(it.label).font(ty::UI_500).color(t.ink))
+            .child(text(it.sub).font(ty::META).color(t.ink3).truncate().grow(1.0).shrink());
+        if !it.key.is_empty() {
+            r = r.child(key_chip(it.key, t));
+        }
+        list = list.child(r);
+    }
+    col().key("slash/menu").w_full().fill(t.over).border(0.5, t.line2).radius(20.0).lift(2, t).clip_rounded(20.0).child(list)
+}
+
 pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
     let mut c = col().key("composer/box").w_full().gap(8.0);
     if !it.summary.is_empty() && it.fields.is_empty() {
@@ -1087,7 +1644,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         );
     }
     if !it.fields.is_empty() {
-        let mut f = col().w_full();
+        let mut f = col().key("composer/fields").w_full().py(4.0).fill(t.over).border(0.5, t.line2).radius(16.0).clip_rounded(16.0);
         for (label, value) in &it.fields {
             f = f.child(
                 row()
@@ -1136,7 +1693,11 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .max_h(200.0)
             .return_inserts_newline(s.current().is_some_and(|c| c.is_email()))
             .on_edit(|s: &mut State| &mut s.draft)
-            .on_input_change(|s: &mut State, _: &mut Tx| s.draft_ai = false)
+            .on_input_change(|s: &mut State, _: &mut Tx| {
+                s.draft_ai = false;
+                s.slash_sel = 0;
+            })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| s.slash_key(ev, tx))
             .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
         // Seven Years' Composer: a 48 px pill on surface-3 with a hairline and shadow-2; Add on
         // the left, the text, and a solid Send at half strength while there is nothing to send.
@@ -1179,12 +1740,16 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .items_end()
             .radius(24.0)
             .fill(t.over)
+            .backdrop_blur(glass_blur())
             .border(0.5, t.line2)
             .lift(2, t)
             .focus_within_ring(0.5, 0.0, t.ink3)
             .child(add)
             .child(field)
             .child(send);
+        if s.slash_query().is_some() {
+            c = c.child(slash_menu(s, t));
+        }
         c = c.child(boxr);
     }
     if it.note.is_some() || it.note_tag.is_some() {

@@ -22,14 +22,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use shhh_app::ops::{self, Ops};
 use shhh_app::{backend, logs, mcp};
 use shhh_core::{LoginInput, LoginStep, relative_label};
 
 const USAGE: &str = "usage: shhh-cli [--json] <command>
   status | doctor | logs [n] | update [--check] [--force]
-  add <gmail|discord|messages|claude|claude-projects|gemini-ultra|openai|gemini|sandbox> | remove <account> [--delete-data]
+  add <gmail|discord|messages|claude|claude-projects|gemini-ultra|openai|gemini|claude-code|codex|chatgpt-history|sandbox> | remove <account> [--delete-data]
   sync [seconds]
   inbox [--unread] [--channel email|discord|gmessages|fi|ai|other] [n]
   read <thread> [n] [--mark-read] | send <thread> <text> | retry <local-id>
@@ -37,12 +37,17 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  mcp";
+  mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
+                       --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let json = take_flag(&mut args, "--json");
     let serving = args.first().map(String::as_str) == Some("mcp");
+    if serving && take_flag(&mut args, "--sandbox") && std::env::var_os("SHHH_DATA_DIR").is_none() {
+        // Before logging and the runtime start, so nothing else reads the environment yet.
+        unsafe { std::env::set_var("SHHH_DATA_DIR", ".shhh-dev") };
+    }
     logs::init(!serving);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
     if let Err(e) = rt.block_on(run(args, json)) {
@@ -81,6 +86,9 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
         let check_only = take_flag(&mut args, "--check");
         let force = take_flag(&mut args, "--force");
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // A build from source would be replaced by the GitHub release: only check, unless forced.
+        let source_build = !force && !shhh_app::updater::updates_itself(&exe);
+        let check_only = check_only || source_build;
         let outcome = shhh_app::updater::check_and_install(
             &backend::data_dir(),
             &shhh_app::updater::update_url(),
@@ -97,6 +105,9 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
                 shhh_app::updater::UpdateOutcome::UpToDate { current } => println!("Shhh {current} is up to date."),
                 shhh_app::updater::UpdateOutcome::Available { current, latest, asset } => {
                     println!("Update available: {current} -> {latest} ({asset})");
+                    if source_build {
+                        println!("This is a build from source, so it was left alone. Pass --force to replace it.");
+                    }
                 }
                 shhh_app::updater::UpdateOutcome::Updated { from, to, target } => {
                     println!("Updated Shhh {from} -> {to} ({target})");
@@ -105,9 +116,27 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
         }
         return Ok(());
     }
+    if cmd == "mcp" {
+        // The app is open on this data folder: drive it instead of starting a second engine.
+        if let Some(done) = mcp::proxy_to_app().await {
+            // Exit outright: the stdin reader is a blocking thread the runtime would wait on.
+            if let Err(e) = done {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+    }
     shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.
     let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");
+    if live && cmd != "mcp" && !json && let Some(p) = shhh_app::presence::read(&backend::data_dir()) {
+        eprintln!(
+            "note: the Shhh app is open (pid {}), so this connects a second copy of your accounts; \
+             quit the app first if a network complains about two sessions",
+            p.pid
+        );
+    }
     let engine = backend::start(live).await.map_err(|e| e.to_string())?;
     if !json && cmd != "mcp" && !backend::KeychainSecrets::default().is_persistent() {
         eprintln!("note: no system keychain here, so sign-ins last only for this run");
@@ -169,6 +198,7 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
 
 async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
     let (channel, variant) = ops::network(network)?;
+    backend::note_added(channel, variant);
     let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
     let mut input = None;
     let mut web: Option<shhh_app::web_window::WebWindow> = None;
@@ -194,6 +224,21 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             LoginStep::WebSignIn { url, cookies, extract_js, visible }
                 if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
             {
+                if extract_js.is_none() && !cookies.is_empty() {
+                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, |b| {
+                        if !json {
+                            println!("Sign in at {url} in {}; Shhh picks it up from there…", b.as_deref().unwrap_or("your browser"));
+                        }
+                    })
+                    .await?;
+                    if let shhh_sync::browser_sign_in::Outcome::Found { browser, cookies } = found {
+                        if !json {
+                            println!("Using your {browser} session.");
+                        }
+                        input = Some(LoginInput::Cookies(cookies));
+                        continue;
+                    }
+                }
                 if web.is_none() {
                     web = Some(shhh_app::web_window::WebWindow::open()?);
                     if !json {
@@ -296,6 +341,7 @@ fn print_human(cmd: &str, out: &Value) {
     match cmd {
         "status" => {
             println!("data: {}", s(out, "data_dir"));
+            println!("{}", app_line(&out["app"]));
             let accounts = out["accounts"].as_array().cloned().unwrap_or_default();
             if accounts.is_empty() {
                 println!("No accounts yet. Try: shhh-cli add sandbox   (or gmail, discord, messages, claude)");
@@ -324,6 +370,9 @@ fn print_human(cmd: &str, out: &Value) {
             }
         }
         "accounts" => {
+            if shhh_app::presence::read(&backend::data_dir()).is_none() {
+                println!("{}", app_line(&json!({"running": false})));
+            }
             for a in out.as_array().into_iter().flatten() {
                 println!("{:<34} {:<10} {:<28} {}", s(a, "id"), s(a, "channel"), s(a, "handle"), s(a, "state"));
             }
@@ -380,6 +429,15 @@ fn print_human(cmd: &str, out: &Value) {
         "chat" => println!("{}: {}\n\n(thread {})", s(out, "from"), s(out, "reply"), s(out, "thread")),
         "older" => println!("{}", if out["more"].as_bool() == Some(true) { "Loaded; there's more." } else { "Loaded; that's everything." }),
         _ => println!("{}", serde_json::to_string_pretty(out).unwrap_or_default()),
+    }
+}
+
+/// Who the account states below come from.
+fn app_line(app: &Value) -> String {
+    match (app["running"].as_bool(), s(app, "by")) {
+        (Some(true), "app") => format!("app: open (pid {}, Shhh {}), states are live", app["pid"], s(app, "version")),
+        (Some(true), _) => "app: not open; this command is running the accounts itself".into(),
+        _ => "app: not open, so nothing is connected (open Shhh, or run `shhh-cli sync`)".into(),
     }
 }
 

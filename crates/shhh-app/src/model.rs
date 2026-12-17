@@ -600,6 +600,7 @@ impl Convo {
             draft: None,
             failed: false,
             private: false,
+            agent: None,
         }
     }
 }

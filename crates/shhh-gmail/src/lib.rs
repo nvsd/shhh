@@ -39,6 +39,9 @@ const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const FIRST_SYNC_QUERY: &str = "newer_than:90d";
 const FIRST_SYNC_MAX_THREADS: usize = 500;
 const POLL: Duration = Duration::from_secs(60);
+/// Marks cursors saved since spam and trash stopped showing. A cursor without it gets one pass
+/// over recent spam and trash first, which takes away what older builds showed.
+const CURSOR_V2: &str = "v2:";
 
 /// What the keychain holds for one Gmail account.
 #[derive(Clone, Serialize, Deserialize)]
@@ -282,6 +285,28 @@ impl GmailConnector {
         }
     }
 
+    /// Reads recent threads holding spam or trash again, once, so ones an older build stored
+    /// lose those messages (or go, when nothing else is left in them).
+    async fn recheck_spam_and_trash(&self) -> Result<(), ConnectorError> {
+        let q = vec![
+            ("q", format!("(in:spam OR in:trash) {FIRST_SYNC_QUERY}")),
+            ("includeSpamTrash", "true".to_owned()),
+            ("maxResults", "200".to_owned()),
+        ];
+        let v = self.get("/threads", &q).await?;
+        let ids: Vec<String> = v["threads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["id"].as_str().map(str::to_owned))
+            .collect();
+        tracing::info!(account = %self.email, threads = ids.len(), "rechecking spam and trash once");
+        for id in ids {
+            self.sync_thread(&id).await?;
+        }
+        Ok(())
+    }
+
     /// The first run (or a cursor Gmail no longer knows): recent threads, newest first.
     async fn full_sync(&self) -> Result<String, ConnectorError> {
         let profile = self.get("/profile", &[]).await?;
@@ -467,10 +492,17 @@ impl Connector for GmailConnector {
         let _idle = AbortOnDrop(idle);
 
         let mut cursor = match cursor {
-            Some(c) => c,
+            Some(c) => match c.strip_prefix(CURSOR_V2) {
+                Some(raw) => raw.to_owned(),
+                None => {
+                    self.recheck_spam_and_trash().await?;
+                    self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{c}") }).await?;
+                    c
+                }
+            },
             None => {
                 let c = self.full_sync().await?;
-                self.sink.emit(Event::Cursor { cursor: c.clone() }).await?;
+                self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{c}") }).await?;
                 c
             }
         };
@@ -479,13 +511,13 @@ impl Connector for GmailConnector {
                 Some(next) => {
                     if next != cursor {
                         cursor = next;
-                        self.sink.emit(Event::Cursor { cursor: cursor.clone() }).await?;
+                        self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{cursor}") }).await?;
                     }
                 }
                 None => {
                     tracing::info!(account = %self.email, "history expired; full resync");
                     cursor = self.full_sync().await?;
-                    self.sink.emit(Event::Cursor { cursor: cursor.clone() }).await?;
+                    self.sink.emit(Event::Cursor { cursor: format!("{CURSOR_V2}{cursor}") }).await?;
                 }
             }
             let _ = tokio::time::timeout(POLL, self.wake.notified()).await;

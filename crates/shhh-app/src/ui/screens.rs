@@ -297,6 +297,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     let msgs = if texts { &[][..] } else { msgs };
     let group = c.is_group() || email;
     let mut run: Vec<&model::Msg> = Vec::new();
+    let mut calls: Vec<&model::Msg> = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
         let d = time::day_key(m.sent_at);
         if day != Some(d) {
@@ -307,10 +308,21 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
             items.push(ThreadItem::Fresh);
         }
         let next = msgs.get(i + 1);
+        // A coding agent's tool calls in a row fold into one line.
+        if m.kind == model::MsgKind::Tool {
+            calls.push(m);
+            let ends = next.is_none_or(|n| {
+                n.kind != model::MsgKind::Tool || time::day_key(n.sent_at) != d || s.fresh_from.as_deref() == Some(n.id.as_str())
+            });
+            if ends {
+                items.push(ThreadItem::Tools(comp::ToolsView { calls: std::mem::take(&mut calls), unfolded: &s.unfolded }));
+            }
+            continue;
+        }
         let plain = |x: &model::Msg| x.kind == model::MsgKind::Text && x.files.is_empty() && x.reactions.is_empty() && !x.failed();
         let same = |a: &model::Msg, b: &model::Msg| a.from_me == b.from_me && a.sender == b.sender && b.sent_at.abs_diff(a.sent_at) < 600;
         let last = next.is_none_or(|n| {
-            !same(m, n) || time::day_key(n.sent_at) != d || email || s.fresh_from.as_deref() == Some(n.id.as_str()) || n.quote.is_some()
+            !same(m, n) || n.kind == model::MsgKind::Tool || time::day_key(n.sent_at) != d || email || s.fresh_from.as_deref() == Some(n.id.as_str()) || n.quote.is_some()
         });
         // Plain lines of a run join the run's last message, as one block.
         if !last && plain(m) && !email {

@@ -898,13 +898,12 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     c = if mine { c.items_end() } else { c.items_start() };
 
     let doc = m.doc.as_deref().filter(|_| v.channel == Channel::Email);
+    // A coding agent's answers between its tool runs continue one turn: one name, at its start.
     if doc.is_some() {
         c = c.items_start().gap(12.0).child(mail_head(m, t));
-    } else if (v.name || m.ai) && !mine {
+    } else if v.name && !mine {
         let mut head = row().gap(8.0).center_y();
-        if v.name || m.ai {
-            head = head.child(text(m.sender.clone()).font(ty::UI_600).color(t.ink));
-        }
+        head = head.child(text(m.sender.clone()).font(ty::UI_600).color(t.ink));
         if m.ai && !m.sender.eq_ignore_ascii_case("ai") {
             head = head.child(tag("AI", t));
         }
@@ -988,6 +987,21 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                 } else {
                     col().key(format!("line{i}")).w_full().max_w(560.0).child(b)
                 });
+            }
+        }
+        MsgKind::Tool => {}
+        // What AI writes is Markdown: headings, lists, tables, links and coloured code.
+        MsgKind::Text if m.ai && !mine => {
+            let lines: Vec<String> = v.extra.iter().chain(std::iter::once(&m)).flat_map(|x| split_lines(x)).collect();
+            for (i, line) in lines.iter().enumerate() {
+                c = c.child(
+                    col()
+                        .key(format!("line{i}"))
+                        .w_full()
+                        .max_w(680.0)
+                        .min_w(0.0)
+                        .child(super::md::markdown(line, format!("md/{}/{i}", m.id), t)),
+                );
             }
         }
         MsgKind::Text => {
@@ -1526,6 +1540,157 @@ pub enum ThreadItem<'a> {
     Fresh,
     Jump(String),
     Msg(MsgView<'a>),
+    /// A run of a coding agent's tool calls, folded into one line.
+    Tools(ToolsView<'a>),
+}
+
+/// A run of tool calls and which parts of it are unfolded.
+pub struct ToolsView<'a> {
+    pub calls: Vec<&'a Msg>,
+    pub unfolded: &'a std::collections::BTreeSet<String>,
+}
+
+/// Lines of output shown before "Show all".
+const OUTPUT_LINES: usize = 14;
+
+fn toggle(key: String) -> impl Fn(&mut State, &mut Tx) + 'static {
+    move |s: &mut State, _: &mut Tx| {
+        if !s.unfolded.remove(&key) {
+            s.unfolded.insert(key.clone());
+        }
+    }
+}
+
+/// "Ran 3 commands, read 2 files": what a run of tool calls did, in order of first use.
+fn tools_summary(calls: &[shhh_ai::agents::ToolCall]) -> String {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for c in calls {
+        match seen.iter_mut().find(|(v, _)| *v == c.verb) {
+            Some((_, n)) => *n += 1,
+            None => seen.push((c.verb, 1)),
+        }
+    }
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let parts: Vec<String> = seen
+        .iter()
+        .enumerate()
+        .map(|(i, (verb, n))| {
+            let verb = if i == 0 { verb.to_string() } else { verb.to_lowercase() };
+            let what = match verb.to_lowercase().as_str() {
+                "ran" => plural(*n, "command", "commands"),
+                "read" | "edited" | "wrote" => plural(*n, "file", "files"),
+                "searched" | "listed" | "fetched" => plural(*n, "time", "times").replace("1 time", "once"),
+                _ if *n == 1 => String::new(),
+                _ => format!("{n} times"),
+            };
+            if what.is_empty() { verb } else { format!("{verb} {what}") }
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// One tool call: what it did and on what, and its output when unfolded.
+fn tool_row(m: &Msg, call: shhh_ai::agents::ToolCall, unfolded: &std::collections::BTreeSet<String>, t: &Theme) -> El {
+    let open_key = format!("o/{}", m.id);
+    let open = unfolded.contains(&open_key);
+    let has_out = !call.output.trim().is_empty();
+    let mut line = row()
+        .key(format!("call/{}", m.id))
+        .h(28.0)
+        .gap(8.0)
+        .px(6.0)
+        .mx(-6.0)
+        .radius(6.0)
+        .center_y()
+        .min_w(0.0)
+        .child(text(call.verb.to_owned()).font(ty::SM_500).color(if call.failed { t.bad } else { t.ink2 }));
+    if !call.detail.is_empty() {
+        line = line.child(text(call.detail.to_owned()).font(ty::CODE).color(t.ink).truncate().shrink().min_w(0.0));
+    }
+    if call.failed {
+        line = line.child(text("failed").font(ty::META_500).color(t.bad));
+    }
+    if has_out {
+        line = line
+            .child(icon(if open { Glyph::Chevron } else { Glyph::Fold }, 12.0, t.ink3))
+            .role("button")
+            .label(if open { "Hide output" } else { "Show output" })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(t.hov)
+            .on_press(toggle(open_key));
+    }
+    let mut c = col().key(format!("tool/{}", m.id)).w_full().min_w(0.0).child(line);
+    if open && has_out {
+        let full_key = format!("f/{}", m.id);
+        let full = unfolded.contains(&full_key);
+        let lines: Vec<&str> = call.output.lines().collect();
+        let shown = if full || lines.len() <= OUTPUT_LINES { call.output.to_owned() } else { lines[..OUTPUT_LINES].join("\n") };
+        let mut out = col()
+            .key("out")
+            .w_full()
+            .mt(4.0)
+            .mb(6.0)
+            .px(14.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(t.hov)
+            .border(0.5, t.line)
+            .child(text(shown).font(ty::CODE).color(if call.failed { t.bad } else { t.ink2 }).wrap().min_w(0.0).selectable(true));
+        if lines.len() > OUTPUT_LINES {
+            let label = if full { "Show less".to_owned() } else { format!("Show all {} lines", lines.len()) };
+            out = out.child(link(format!("all/{}", m.id), &label, ty::META_500, t.sig, t).on_press(toggle(full_key)));
+        }
+        c = c.child(out);
+    }
+    c
+}
+
+/// A run of tool calls: one folded line ("Ran 3 commands, edited 2 files"), unfolding to a row
+/// per call. A single call is its own row.
+pub fn tools(v: &ToolsView, t: &Theme) -> El {
+    let calls: Vec<(&Msg, shhh_ai::agents::ToolCall)> =
+        v.calls.iter().filter_map(|m| shhh_ai::agents::tool_call(&m.text).map(|c| (*m, c))).collect();
+    let Some((first, _)) = calls.first() else { return el() };
+    // Tool runs sit closer to the words around them than messages do to each other.
+    let mut c = col().key(format!("tools/{}", first.id)).w_full().max_w(680.0).min_w(0.0).my(-14.0);
+    if calls.len() == 1 {
+        let (m, call) = calls[0];
+        return c.child(tool_row(m, call, v.unfolded, t));
+    }
+    let group_key = format!("g/{}", first.id);
+    let open = v.unfolded.contains(&group_key);
+    let failed = calls.iter().filter(|(_, c)| c.failed).count();
+    let list: Vec<shhh_ai::agents::ToolCall> = calls.iter().map(|(_, c)| *c).collect();
+    let mut head = row()
+        .key("head")
+        .h(28.0)
+        .gap(8.0)
+        .px(6.0)
+        .mx(-6.0)
+        .radius(6.0)
+        .center_y()
+        .role("button")
+        .label(if open { "Hide steps" } else { "Show steps" })
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover_fill(t.hov)
+        .on_press(toggle(group_key))
+        .child(text(tools_summary(&list)).font(ty::SM_500).color(t.ink2).truncate().shrink().min_w(0.0));
+    if failed > 0 {
+        head = head.child(text(format!("{failed} failed")).font(ty::META_500).color(t.bad));
+    }
+    head = head.child(icon(if open { Glyph::Chevron } else { Glyph::Fold }, 12.0, t.ink3));
+    c = c.child(head);
+    if open {
+        let mut list = col().key("calls").w_full().min_w(0.0).ml(6.0).pl(12.0).border_sides([0.0, 0.0, 0.0, 1.0], t.line);
+        for (m, call) in calls {
+            list = list.child(tool_row(m, call, v.unfolded, t));
+        }
+        c = c.child(list);
+    }
+    c
 }
 
 pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
@@ -1578,6 +1743,7 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
                     .child(text(label).font(ty::SM_500).color(t.ink)),
             ),
             ThreadItem::Msg(v) => message(&v, format!("msg/{}", v.msg.id), t),
+            ThreadItem::Tools(v) => tools(&v, t),
         });
         let _ = i;
     }

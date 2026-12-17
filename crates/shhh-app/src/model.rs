@@ -189,6 +189,8 @@ pub enum MsgKind {
     Voicemail(String),
     /// Content Shhh can't show ("Poll"): a one-line placeholder with "Open in Discord".
     Unsupported(String),
+    /// A coding agent's tool call (`shhh_ai::agents::tool_call` reads its text).
+    Tool,
 }
 
 /// An attachment on a message.
@@ -323,6 +325,7 @@ impl Msg {
             .join("\n");
         let text = if text.is_empty() && files.is_empty() { m.text.clone() } else { text };
         let addr = m.sender.clone().filter(|a| a.contains('@'));
+        let kind = if m.ai && shhh_ai::agents::tool_call(&text).is_some() { MsgKind::Tool } else { MsgKind::Text };
         Msg {
             id: m.id.0,
             local_id: m.local_id,
@@ -336,8 +339,8 @@ impl Msg {
             reactions: m.reactions.iter().map(|r| (r.emoji.clone(), r.by.len(), false)).collect(),
             files,
             cards,
+            kind,
             ai: m.ai,
-            kind: MsgKind::Text,
             doc: None,
             addr,
         }

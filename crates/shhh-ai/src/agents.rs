@@ -23,7 +23,7 @@ const RECENT: Duration = Duration::from_secs(30 * 24 * 3600);
 /// At most this many sessions are read, newest first.
 const MAX_SESSIONS: usize = 80;
 /// Messages per session loaded at start; older ones come with "load older".
-const START_MESSAGES: usize = 40;
+const START_MESSAGES: usize = 160;
 /// A first read of a longer transcript takes only its end (Codex sessions reach hundreds of MB).
 const TAIL_BYTES: u64 = 4 << 20;
 /// The most read for a transcript's first line.
@@ -178,6 +178,8 @@ pub struct Session {
     pub entries: Vec<Entry>,
     /// What was last told to the engine, to send thread changes only.
     shown: Option<(String, String)>,
+    /// Tool calls (and their results) read from the current line, in order.
+    tools: Vec<Entry>,
 }
 
 impl Session {
@@ -210,12 +212,20 @@ impl Session {
                 Agent::ClaudeCode => self.claude_line(&v),
                 Agent::Codex => self.codex_line(&v),
             };
-            if let Some(e) = entry {
+            let tools = std::mem::take(&mut self.tools);
+            for e in entry.into_iter().chain(tools) {
                 if e.from_me && self.first_prompt.is_none() {
                     self.first_prompt = Some(e.text.clone());
                 }
-                self.entries.push(e.clone());
-                out.push(e);
+                // A tool's result arrives after its call: it updates the call's message.
+                match self.entries.iter_mut().rev().take(400).find(|x| x.id == e.id) {
+                    Some(old) => *old = e.clone(),
+                    None => self.entries.push(e.clone()),
+                }
+                match out.iter_mut().rev().find(|x: &&mut Entry| x.id == e.id) {
+                    Some(old) => *old = e,
+                    None => out.push(e),
+                }
             }
         }
         self.line_at += start as u64;
@@ -278,6 +288,14 @@ impl Session {
             }
             "user" => {
                 self.mid_turn = true;
+                for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+                    let Some(tid) = b["tool_use_id"].as_str() else { continue };
+                    let output = match &b["content"] {
+                        Value::String(s) => s.clone(),
+                        c => content_text(c, &["text"]),
+                    };
+                    self.tool_result(tid, &output, b["is_error"].as_bool() == Some(true));
+                }
                 if v["isMeta"].as_bool() == Some(true)
                     || v["isCompactSummary"].as_bool() == Some(true)
                     || v["isVisibleInTranscriptOnly"].as_bool() == Some(true)
@@ -302,6 +320,16 @@ impl Session {
                     .is_some_and(|b| b.iter().any(|b| b["type"] == "tool_use"));
                 let stop = v["message"]["stop_reason"].as_str();
                 self.mid_turn = uses_tool || stop == Some("tool_use");
+                for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                    let Some(tid) = b["id"].as_str() else { continue };
+                    let (verb, detail) = claude_tool(b["name"].as_str().unwrap_or("Tool"), &b["input"], self.cwd.as_deref());
+                    self.tools.push(Entry {
+                        id: tid.to_owned(),
+                        from_me: false,
+                        text: tool_body(&verb, &detail, ""),
+                        at: at.unwrap_or(self.last_at),
+                    });
+                }
                 let text = content_text(content, &["text"]);
                 let text = text.trim();
                 if text.is_empty() {
@@ -451,10 +479,46 @@ impl Session {
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
                 self.mid_turn = true;
+                let call = p["call_id"].as_str().or(p["id"].as_str())?;
+                let input = match (&p["arguments"], &p["input"]) {
+                    (Value::String(a), _) => serde_json::from_str(a).unwrap_or_else(|_| Value::String(a.clone())),
+                    (Value::Null, i) => i.clone(),
+                    (a, _) => a.clone(),
+                };
+                let (verb, detail) = codex_tool(p["name"].as_str().unwrap_or("tool"), &input, self.cwd.as_deref());
+                self.tools.push(Entry { id: format!("{}:{call}", self.id), from_me: false, text: tool_body(&verb, &detail, ""), at: at.unwrap_or(self.last_at) });
+                None
+            }
+            ("response_item", "function_call_output") | ("response_item", "custom_tool_call_output") => {
+                let call = p["call_id"].as_str()?;
+                let raw = match &p["output"] {
+                    Value::String(s) => s.clone(),
+                    o => o["output"].as_str().or(o["content"].as_str()).map(str::to_owned).unwrap_or_default(),
+                };
+                // Some versions wrap the output in JSON with its exit code.
+                let (out, failed) = match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v["output"].is_string() => (
+                        v["output"].as_str().unwrap_or_default().to_owned(),
+                        v["metadata"]["exit_code"].as_i64().is_some_and(|c| c != 0),
+                    ),
+                    _ => (raw, false),
+                };
+                let id = format!("{}:{call}", self.id);
+                self.tool_result(&id, &out, failed);
                 None
             }
             _ => None,
         }
+    }
+
+    /// Puts a tool's output on its call's message.
+    fn tool_result(&mut self, id: &str, output: &str, failed: bool) {
+        let Some(call) = self.entries.iter().rev().take(400).chain(self.tools.iter()).find(|e| e.id == id) else { return };
+        let Some(t) = tool_call(&call.text) else { return };
+        let verb = if failed { format!("{}!", t.verb.trim_end_matches('!')) } else { t.verb.to_owned() };
+        let text = tool_body(&verb, t.detail, output);
+        let e = Entry { text, ..call.clone() };
+        self.tools.push(e);
     }
 
     pub fn activity(&self, modified: u64, now: u64) -> Activity {
@@ -485,6 +549,128 @@ impl Session {
         }
         parts.push(activity.label().to_owned());
         parts.join(" · ")
+    }
+}
+
+/// Marks a message body as one tool call of a coding agent, which the window draws as a compact
+/// row: `TOOL_MARK verb TAB detail`, then the tool's output on the lines after. A verb ending in
+/// `!` failed. The preview of such a message reads "Ran cargo build".
+pub const TOOL_MARK: char = '\u{2063}';
+
+/// One tool call, read back from a message body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolCall<'a> {
+    /// "Ran", "Read", "Edited", "Searched", or the tool's own name.
+    pub verb: &'a str,
+    /// The command, file or pattern.
+    pub detail: &'a str,
+    pub output: &'a str,
+    pub failed: bool,
+}
+
+/// The tool call a message body holds, if it is one.
+pub fn tool_call(body: &str) -> Option<ToolCall<'_>> {
+    let rest = body.strip_prefix(TOOL_MARK)?;
+    let (head, output) = rest.split_once('\n').unwrap_or((rest, ""));
+    let (verb, detail) = head.split_once('\t').unwrap_or((head, ""));
+    let failed = verb.ends_with('!');
+    Some(ToolCall { verb: verb.trim_end_matches('!'), detail, output, failed })
+}
+
+/// Longest tool output kept: its head and tail.
+const TOOL_HEAD: usize = 6000;
+const TOOL_TAIL: usize = 2000;
+
+fn tool_body(verb: &str, detail: &str, output: &str) -> String {
+    let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+    let output = output.trim_end();
+    let output = if output.len() > TOOL_HEAD + TOOL_TAIL {
+        let head = output.char_indices().take_while(|(i, _)| *i < TOOL_HEAD).last().map_or(0, |(i, c)| i + c.len_utf8());
+        let mut tail = output.len() - TOOL_TAIL;
+        while !output.is_char_boundary(tail) {
+            tail += 1;
+        }
+        let cut = output[head..tail].lines().count();
+        format!("{}\n… {cut} more lines …\n{}", &output[..head], &output[tail..])
+    } else {
+        output.to_owned()
+    };
+    if output.is_empty() { format!("{TOOL_MARK}{verb}\t{detail}") } else { format!("{TOOL_MARK}{verb}\t{detail}\n{output}") }
+}
+
+/// A path as the session sees it: relative to its folder when inside it.
+fn short_path(p: &str, cwd: Option<&str>) -> String {
+    if let Some(c) = cwd
+        && let Some(rest) = p.strip_prefix(c)
+        && let Some(rest) = rest.strip_prefix('/')
+    {
+        return rest.to_owned();
+    }
+    p.to_owned()
+}
+
+/// What a Claude Code tool call did, in a word, and on what.
+fn claude_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String) {
+    let s = |k: &str| input[k].as_str().unwrap_or_default().to_owned();
+    let path = |k: &str| short_path(input[k].as_str().unwrap_or_default(), cwd);
+    let name = name.rsplit("__").next().unwrap_or(name);
+    match name {
+        "Bash" | "BashOutput" => ("Ran".into(), s("command")),
+        "Read" => ("Read".into(), path("file_path")),
+        "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited".into(), if input["file_path"].is_string() { path("file_path") } else { path("notebook_path") }),
+        "Write" => ("Wrote".into(), path("file_path")),
+        "Grep" => ("Searched".into(), s("pattern")),
+        "Glob" => ("Listed".into(), s("pattern")),
+        "LS" => ("Listed".into(), path("path")),
+        "WebFetch" => ("Fetched".into(), s("url")),
+        "WebSearch" => ("Searched the web".into(), s("query")),
+        "Task" | "Agent" => ("Started an agent".into(), s("description")),
+        "TodoWrite" => ("Updated the plan".into(), String::new()),
+        "Skill" => ("Used skill".into(), s("skill")),
+        _ => {
+            let first = input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
+            (name.replace('_', " "), first.to_owned())
+        }
+    }
+}
+
+/// What a Codex tool call did, in a word, and on what.
+fn codex_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String) {
+    let command = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => {
+                let parts: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                // ["bash", "-lc", "the command"] is the command itself.
+                match parts.as_slice() {
+                    [sh, flag, cmd] if sh.ends_with("sh") && flag.starts_with('-') => (*cmd).to_owned(),
+                    _ => parts.join(" "),
+                }
+            }
+            _ => String::new(),
+        }
+    };
+    match name {
+        "shell" | "exec_command" | "shell_command" | "local_shell" | "container.exec" => {
+            let c = [&input["command"], &input["cmd"]].into_iter().find(|v| !v.is_null()).map(command).unwrap_or_default();
+            ("Ran".into(), c)
+        }
+        "apply_patch" => {
+            let patch = input.as_str().map(str::to_owned).unwrap_or_else(|| command(&input["input"]));
+            let files: Vec<String> = patch
+                .lines()
+                .filter_map(|l| ["*** Update File: ", "*** Add File: ", "*** Delete File: "].iter().find_map(|p| l.strip_prefix(p)))
+                .map(|f| short_path(f.trim(), cwd))
+                .collect();
+            ("Edited".into(), files.join(", "))
+        }
+        "read_file" | "view_image" => ("Read".into(), short_path(input["path"].as_str().unwrap_or_default(), cwd)),
+        "update_plan" => ("Updated the plan".into(), String::new()),
+        "web_search" => ("Searched the web".into(), input["query"].as_str().unwrap_or_default().to_owned()),
+        _ => {
+            let first = input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
+            (name.rsplit('.').next().unwrap_or(name).replace('_', " "), first.to_owned())
+        }
     }
 }
 

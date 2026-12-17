@@ -3,6 +3,7 @@
 pub mod comp;
 pub mod discord;
 pub mod icons;
+pub mod md;
 pub mod screens;
 pub mod theme;
 pub mod time;

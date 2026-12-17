@@ -231,12 +231,41 @@ fn raw_messages(remote: &str, now: u64) -> Vec<Msg> {
                     "AI",
                     false,
                     ago(4 * HOUR),
-                    "Here is a plan that shares ingredients across nights, so one shop covers the week.\n\nMonday: chickpea curry with spinach and rice, 30 min\nTuesday: lemon and white bean pasta, 20 min\nWednesday: sheet-pan halloumi with peppers, 35 min\nThursday: black bean tacos with quick-pickled onion, 25 min\nFriday is a use-it-up night: fried rice with whatever is left of the peppers and spinach.",
+                    "Here is a plan that **shares ingredients** across nights, so one shop covers the week.\n\n## The week\n\n| Night | Dinner | Time |\n|---|---|---|\n| Monday | Chickpea curry with spinach and rice | 30 min |\n| Tuesday | Lemon and white bean pasta | 20 min |\n| Wednesday | Sheet-pan halloumi with peppers | 35 min |\n| Thursday | Black bean tacos, quick-pickled onion | 25 min |\n\n### Shopping list\n\n- 2 cans chickpeas, 1 can black beans\n- 1 bag spinach, 3 peppers, 1 red onion\n- Halloumi, lemons, *fresh* coriander\n\n> Friday is a use-it-up night: fried rice with whatever is left. Recipes are on [BBC Good Food](https://www.bbcgoodfood.com).",
                 );
                 a.ai = true;
                 a
             },
         ],
+        "cc-build" => {
+            let tool = |id: &str, at: u64, verb: &str, detail: &str, out: &str| {
+                let body = if out.is_empty() {
+                    format!("{}{verb}\t{detail}", shhh_ai::agents::TOOL_MARK)
+                } else {
+                    format!("{}{verb}\t{detail}\n{out}", shhh_ai::agents::TOOL_MARK)
+                };
+                let mut t = m(id, "Claude Code", false, at, &body);
+                t.ai = true;
+                t.kind = MsgKind::Tool;
+                t
+            };
+            let ai = |id: &str, at: u64, text: &str| {
+                let mut a = m(id, "Claude Code", false, at, text);
+                a.ai = true;
+                a
+            };
+            vec![
+                m("b0", "You", true, ago(9 * MIN), "the release build fails on macOS, can you fix it?"),
+                ai("b1", ago(8 * MIN), "I'll reproduce it first."),
+                tool("b2", ago(8 * MIN), "Read", "crates/shhh-web/build.rs", ""),
+                tool("b3", ago(8 * MIN), "Ran", "cargo build --release -p shhh-web", "   Compiling shhh-web v0.1.0\nerror: linking with `cc` failed: exit status: 1\n  = note: ld: framework not found WebKit\n          clang: error: linker command failed with exit code 1\n\nerror: could not compile `shhh-web` (bin \"shhh-web\") due to 1 previous error"),
+                tool("b4", ago(7 * MIN), "Searched", "WebKit", "crates/shhh-web/build.rs:14\ncrates/shhh-web/src/mac.rs:3"),
+                ai("b5", ago(6 * MIN), "The linker can't find **WebKit** because `build.rs` only links it when `TARGET` is exactly `aarch64-apple-darwin`. I'll link it for every Apple target:\n\n```rust\nlet target = std::env::var(\"TARGET\").unwrap();\nif target.contains(\"apple\") {\n    // WebKit backs the sign-in window on macOS.\n    println!(\"cargo:rustc-link-lib=framework=WebKit\");\n}\n```"),
+                tool("b6", ago(5 * MIN), "Edited", "crates/shhh-web/build.rs", ""),
+                tool("b7", ago(2 * MIN), "Ran", "cargo build --release", &(1..=40).map(|i| format!("   Compiling crate-{i} v0.{i}.0")).collect::<Vec<_>>().join("\n")),
+                ai("b8", ago(MIN), "Fixed. The release build passes on macOS now:\n\n1. `build.rs` links WebKit for every Apple target\n2. The sign-in window builds on Intel Macs too\n\nPushed to `main`."),
+            ]
+        }
         "summary" => vec![{
             let mut a = m(
                 "s0",

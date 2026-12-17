@@ -180,6 +180,9 @@ pub struct State {
     pub fresh_from: Option<String>,
     /// Discord messages whose spoilers were pressed open.
     pub spoilers: std::collections::HashSet<String>,
+    /// Folded things unfolded by a press: tool runs ("g/id"), a tool's output ("o/id") and all
+    /// of it ("f/id").
+    pub unfolded: BTreeSet<String>,
     pub scope: Scope,
     pub scope_open: bool,
     pub searching: bool,
@@ -240,6 +243,7 @@ impl State {
             read_here: None,
             fresh_from: None,
             spoilers: Default::default(),
+            unfolded: BTreeSet::new(),
             scope: Scope::Inbox,
             scope_open: false,
             searching: false,
@@ -1334,6 +1338,15 @@ pub fn app_spec() -> AppSpec<State> {
                 s.email_open = true;
             }),
             ("ai", |s| select_remote(s, "meal")),
+            ("agent", |s| select_remote(s, "cc-build")),
+            ("agent-open", |s| {
+                select_remote(s, "cc-build");
+                let ids: Vec<String> = s.messages.values().flatten().filter(|m| ["b2", "b3", "b6", "b7"].iter().any(|x| m.id.ends_with(x))).map(|m| m.id.clone()).collect();
+                for id in ids {
+                    s.unfolded.insert(format!("g/{id}"));
+                    s.unfolded.insert(format!("o/{id}"));
+                }
+            }),
             ("slash", |s| {
                 select_remote(s, "jordan");
                 s.draft.replace_text("/");

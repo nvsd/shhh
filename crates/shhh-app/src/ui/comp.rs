@@ -228,11 +228,22 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
         .radius(8.0)
         .fill(if it.selected { t.osel } else { Color::TRANSPARENT })
         .hover_fill(t.hov);
+    // Read as one name: the logo, count and shortcut chip are said by the description.
+    let mut said = Vec::new();
+    if !it.count.is_empty() {
+        said.push(format!("{} unread", it.count));
+    }
+    if !it.key.is_empty() {
+        said.push(it.key.clone());
+    }
+    if !said.is_empty() {
+        r = r.description(said.join(", "));
+    }
     if let Some(c) = it.channel {
-        r = r.child(channel(c, Tone::Color, 16.0, t));
+        r = r.child(channel(c, Tone::Color, 16.0, t).a11y_hidden());
     }
     if let Some(g) = it.glyph {
-        r = r.child(icon(g, 16.0, t.ink2));
+        r = r.child(icon(g, 16.0, t.ink2).a11y_hidden());
     }
     r = r.child(
         text(it.label.clone())
@@ -242,7 +253,7 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
             .truncate(),
     );
     if !it.count.is_empty() {
-        r = r.child(text(it.count.clone()).font(ty::META_NUM).color(t.ink3));
+        r = r.child(text(it.count.clone()).font(ty::META_NUM).color(t.ink3).a11y_hidden());
     }
     if !it.sub.is_empty() {
         r = r.child(text(it.sub.clone()).font(ty::META_NUM).color(t.ink3).shrink().truncate());
@@ -252,7 +263,7 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
         r = r.child(text(it.time.clone()).font(ty::META_NUM).color(t.ink3));
     }
     if !it.key.is_empty() {
-        r = r.child(key_chip(&it.key, t));
+        r = r.child(key_chip(&it.key, t).a11y_hidden());
     }
     r
 }
@@ -562,7 +573,15 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
     let mut scope = row()
         .key("scope")
         .role("button")
-        .label(format!("Showing {title}. Change what the list shows"))
+        .label(title.to_owned())
+        .description(if count > 0 {
+            format!("{count} unread. Change what the list shows")
+        } else {
+            "Change what the list shows".to_owned()
+        })
+        .has_popup(rune::HasPopup::Listbox)
+        .expanded(s.scope_open)
+        .controls("scope/menu")
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(28.0)
@@ -571,11 +590,11 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
         .radius(6.0)
         .focus_ring(1.5, 1.0, t.focus)
         .on_press(|s: &mut State| s.scope_open = !s.scope_open)
-        .child(text(title.to_owned()).role("heading").level(1).font(ty::TITLE).color(t.ink));
+        .child(text(title.to_owned()).font(ty::TITLE).color(t.ink));
     if count > 0 {
-        scope = scope.child(count_pill(count, t));
+        scope = scope.child(count_pill(count, t).a11y_hidden());
     }
-    scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3));
+    scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3).a11y_hidden());
     r.child(scope).child(spacer()).child(
         icon_button("search/open", "Search", Glyph::Search, t.ink2, t)
             .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),

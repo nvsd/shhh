@@ -18,11 +18,11 @@ fn main() {
         return;
     }
     if demo {
-        rune::run(shhh_app::app_spec());
+        shhh_app::menus::app().run();
     } else {
         shhh_app::logs::init(false);
         shhh_app::updater::spawn_background(true);
-        rune::App::new(shhh_app::app_spec())
+        shhh_app::menus::app()
             .init(|| shhh_app::State::live(shhh_app::live::Bridge::start()))
             .run();
     }

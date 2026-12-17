@@ -18,6 +18,7 @@ pub mod backend;
 pub mod live;
 pub mod logs;
 pub mod mcp;
+pub mod menus;
 pub mod mini;
 pub mod model;
 pub mod ops;
@@ -968,19 +969,8 @@ impl State {
             return true;
         }
         if let Key::Command(c) = ev.key
-            && let Some(d) = c.to_digit(10)
-            && (1..=8).contains(&d)
+            && let Some(scope) = c.to_digit(10).and_then(menus::scope_for)
         {
-            let scope = match d {
-                1 => Scope::Inbox,
-                2 => Scope::Unread,
-                3 => Scope::Channel(Channel::GoogleMessages),
-                4 => Scope::Channel(Channel::GoogleFi),
-                5 => Scope::Channel(Channel::Discord),
-                6 => Scope::Channel(Channel::Email),
-                7 => Scope::Channel(Channel::Ai),
-                _ => Scope::Archived,
-            };
             self.set_scope(scope, tx);
             return true;
         }
@@ -1456,3 +1446,5 @@ fn raw_errors_more(s: &mut State) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod menu_tests;

@@ -743,6 +743,8 @@ fn settings(s: &State, t: &Theme) -> El {
             .key(format!("acct/{}", a.id.as_str()))
             .role("button")
             .label(format!("{} {}", a.label, a.handle))
+            .description(if state.is_empty() { "Show options".to_owned() } else { format!("{state}. Show options") })
+            .expanded(open)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
@@ -752,7 +754,7 @@ fn settings(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| {
                 s.expanded = if s.expanded.as_ref() == Some(&id) { None } else { Some(id.clone()) };
             })
-            .child(channel(Brand::of(a.channel, a.id.as_str()), Tone::Color, 16.0, t))
+            .child(channel(Brand::of(a.channel, a.id.as_str()), Tone::Color, 16.0, t).a11y_hidden())
             .child(text(a.label.clone()).font(ty::UI_500).color(t.ink))
             .child(text(a.handle.clone()).font(ty::SM).color(t.ink3).shrink().truncate())
             .child(spacer());
@@ -894,7 +896,7 @@ fn channel_list(t: &Theme, key: &str) -> El {
             row()
                 .key(format!("{key}/{}", model::short(ch)))
                 .role("button")
-                .label(format!("{}, {}", ch.name(), model::connect_hint(ch)))
+                .label(format!("{} {}", ch.name(), model::connect_hint(ch)))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()

@@ -357,13 +357,46 @@ fn map_status(s: &str) -> MessageStatus {
     }
 }
 
-#[async_trait]
-impl Connector for GmConnector {
-    fn channel(&self) -> Channel {
-        Channel::GoogleMessages
+impl GmConnector {
+    /// Silently grabs fresh Google cookies from `shhh-web` (which already holds the active Google
+    /// session) and patches `self.session["cookies"]` so rotated `__Secure-1PSIDTS` / `OSID`
+    /// cookies never bounce Google Messages out on reconnect.
+    async fn refresh_cookies(&self) -> bool {
+        let mut w = match shhh_sync::web_window::WebWindow::open() {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(error = %e, "google messages silent cookie refresh: couldn't open shhh-web");
+                return false;
+            }
+        };
+        let cookies = wanted_cookies();
+        let fut = w.ask("Google Messages", SIGN_IN_URL, &cookies, None, false);
+        let Ok(Ok(found)) = tokio::time::timeout(std::time::Duration::from_secs(12), fut).await else {
+            tracing::warn!("google messages silent cookie refresh timed out or failed");
+            return false;
+        };
+        if !found.contains_key("OSID") || !found.contains_key("SID") {
+            return false;
+        }
+        let secret = {
+            let mut sess = self.session.lock().unwrap();
+            let map = sess
+                .as_object_mut()
+                .and_then(|o| o.entry("cookies").or_insert_with(|| json!({})).as_object_mut());
+            let Some(map) = map else { return false };
+            for (k, v) in found {
+                map.insert(k, Value::String(v));
+            }
+            serde_json::to_vec(&*sess).unwrap_or_default()
+        };
+        if !secret.is_empty() {
+            let _ = self.sink.emit(Event::Secret { secret }).await;
+        }
+        tracing::info!("google messages cookies refreshed silently via shhh-web");
+        true
     }
 
-    async fn run(self: Arc<Self>, cursor: Option<String>) -> Result<(), ConnectorError> {
+    async fn run_once(&self, cursor: Option<&str>) -> Result<(), ConnectorError> {
         let (helper, mut events) = Helper::spawn().await.map_err(|e| ConnectorError::Fatal(e.to_string()))?;
         *self.helper.lock().unwrap() = Some(helper.clone());
         let session = self.session.lock().unwrap().clone();
@@ -393,6 +426,27 @@ impl Connector for GmConnector {
                     }
                 },
             }
+        }
+    }
+}
+
+#[async_trait]
+impl Connector for GmConnector {
+    fn channel(&self) -> Channel {
+        Channel::GoogleMessages
+    }
+
+    async fn run(self: Arc<Self>, cursor: Option<String>) -> Result<(), ConnectorError> {
+        match self.run_once(cursor.as_deref()).await {
+            Err(ConnectorError::NeedsSignIn(_)) => {
+                tracing::info!("google messages reported signed out; attempting silent cookie refresh");
+                if self.refresh_cookies().await {
+                    self.run_once(cursor.as_deref()).await
+                } else {
+                    Err(ConnectorError::NeedsSignIn("Google signed this device out".into()))
+                }
+            }
+            other => other,
         }
     }
 

@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod claude_projects;
+pub mod gemini_web;
 pub mod layer;
 pub mod providers;
 pub mod web_chats;
@@ -30,6 +32,8 @@ use shhh_core::Channel;
 use shhh_sync::ConnectorFactory;
 use shhh_sync::oauth::{self, PendingAuth, TokenKeeper, TokenSet};
 
+pub use claude_projects::{ClaudeProjectsConnector, ClaudeProjectsLogin, ClaudeProjectsSecret};
+pub use gemini_web::{GeminiWebConnector, GeminiWebLogin, GeminiWebSecret};
 pub use providers::{Auth, Client, Model, Provider, Turn};
 
 /// Google scopes for the Gemini API with OAuth.
@@ -49,9 +53,33 @@ pub struct AiSecret {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google: Option<TokenSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_projects: Option<ClaudeProjectsSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_web: Option<GeminiWebSecret>,
 }
 
 impl AiSecret {
+    pub fn claude_projects(cp: ClaudeProjectsSecret) -> Self {
+        Self {
+            provider: Provider::Claude,
+            api_key: None,
+            google: None,
+            claude_projects: Some(cp),
+            gemini_web: None,
+        }
+    }
+
+    pub fn gemini_web(gw: GeminiWebSecret) -> Self {
+        Self {
+            provider: Provider::Gemini,
+            api_key: None,
+            google: None,
+            claude_projects: None,
+            gemini_web: Some(gw),
+        }
+    }
+
     /// A client for this secret. `None` when it holds nothing usable.
     pub fn client(&self) -> Option<Client> {
         let http = providers::http();
@@ -84,6 +112,12 @@ impl ConnectorFactory for AiFactory {
         }
         let secret: AiSecret = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Add the key again".into()))?;
+        if let Some(cp) = secret.claude_projects {
+            return Ok(Arc::new(ClaudeProjectsConnector::from_init(init, cp)));
+        }
+        if let Some(gw) = secret.gemini_web {
+            return Ok(Arc::new(GeminiWebConnector::from_init(init, gw)));
+        }
         let client = secret
             .client()
             .ok_or_else(|| ConnectorError::NeedsSignIn("Add the key again".into()))?;
@@ -94,14 +128,26 @@ impl ConnectorFactory for AiFactory {
         }))
     }
 
-    /// `variant` is the provider key: `claude`, `openai` or `gemini`; or a coding agent on this
-    /// computer: `claude-code` or `codex`.
+    /// `variant` is the provider key: `claude`, `claude-projects`, `gemini-ultra`, `openai` or
+    /// `gemini`; a coding agent on this computer (`claude-code`, `codex`); or `chatgpt-web`.
     fn login(&self, variant: Option<&str>) -> Box<dyn Login> {
         if let Some(a) = variant.and_then(agents::Agent::from_key) {
             return Box::new(agents::AgentLogin(a));
         }
         if variant == Some(web_chats::CHATGPT_KEY) {
             return Box::new(web_chats::ChatGptLogin::new());
+        }
+        if matches!(
+            variant,
+            Some("claude-projects" | "claude_projects" | "projects")
+        ) {
+            return Box::new(ClaudeProjectsLogin::default());
+        }
+        if matches!(
+            variant,
+            Some("gemini-ultra" | "gemini_ultra" | "gemini-web" | "ultra")
+        ) {
+            return Box::new(GeminiWebLogin::default());
         }
         Box::new(AiLogin {
             provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
@@ -150,7 +196,13 @@ impl Login for AiLogin {
                 if key.len() < 10 || key.contains(char::is_whitespace) {
                     return LoginStep::Failed { reason: "That doesn't look like an API key.".into() };
                 }
-                let secret = AiSecret { provider: self.provider, api_key: Some(key), google: None };
+                let secret = AiSecret {
+                    provider: self.provider,
+                    api_key: Some(key),
+                    google: None,
+                    claude_projects: None,
+                    gemini_web: None,
+                };
                 // One tiny call proves the key before it's saved.
                 let client = secret.client().expect("key auth");
                 let probe = client
@@ -174,6 +226,8 @@ impl Login for AiLogin {
                         provider: Provider::Gemini,
                         api_key: None,
                         google: Some(tokens),
+                        claude_projects: None,
+                        gemini_web: None,
                     }),
                     Ok(_) => LoginStep::Failed { reason: "Google didn't return a refresh token.".into() },
                     Err(e) => LoginStep::Failed { reason: e.to_string() },

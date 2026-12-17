@@ -861,10 +861,32 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
             .child(actions().child(cancel())),
         Connect::Key { label, hint } => sheet("connect", "Connect AI", t)
             .child(words("Bring in the chats you already have. You sign in on the site itself, and Shhh keeps no password.", t))
-            .child(actions().child(
-                button("connect/chatgpt", "Sign in to ChatGPT", Kind::Secondary, t)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
-            ))
+            .child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                button("connect/claude-projects", "Claude Projects", Kind::Secondary, t)
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
+                                        s.begin_login(Channel::Ai, Some("claude-projects"), tx)
+                                    }),
+                            )
+                            .child(
+                                button("connect/gemini-ultra", "Gemini Ultra", Kind::Secondary, t)
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
+                                        s.begin_login(Channel::Ai, Some("gemini-ultra"), tx)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        button("connect/chatgpt", "Sign in to ChatGPT", Kind::Secondary, t)
+                            .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
+                    ),
+            )
             .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
             .child(
                 text_input(&s.key_field, ty::CODE)

@@ -3561,6 +3561,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3572,7 +3573,9 @@ dependencies = [
  "qrcode",
  "reqwest",
  "rune",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "shhh-ai",
  "shhh-core",
  "shhh-discord",
@@ -3581,6 +3584,7 @@ dependencies = [
  "shhh-index",
  "shhh-store",
  "shhh-sync",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

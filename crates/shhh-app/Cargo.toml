@@ -25,10 +25,15 @@ tokio.workspace = true
 qrcode = { version = "0.14", default-features = false }
 async-trait.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 
 [[bin]]
 name = "shhh-cli"
 path = "src/bin/shhh-cli.rs"
+
+[dev-dependencies]
+tempfile = "3"

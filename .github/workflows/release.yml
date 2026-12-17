@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and bundle Shhh.app
+        env:
+          SHHH_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+        run: |
+          ./scripts/bundle-mac.sh
+          mkdir -p dist
+          tar -czf dist/Shhh-macos-arm64.tar.gz -C target/release Shhh.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/Shhh-macos-arm64.tar.gz
+
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux UI libraries
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+      - name: Build release binaries
+        env:
+          SHHH_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+        run: |
+          cargo build --release --workspace
+          mkdir -p dist/bin
+          for b in shhh shhh-cli shhh-web shhh-gm; do
+            [ -x "target/release/$b" ] && cp "target/release/$b" dist/bin/
+          done
+          tar -czf dist/shhh-linux-x86_64.tar.gz -C dist/bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/shhh-linux-x86_64.tar.gz
+
+  publish:
+    needs: [build-macos-arm64, build-linux-x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+        run: |
+          if [ "$TAG" = "latest" ]; then
+            gh release delete latest --yes --cleanup-tag || true
+            gh release create latest artifacts/* \
+              --title "Shhh Latest (${GITHUB_SHA::7})" \
+              --notes "Automated build from main (${GITHUB_SHA::7})." \
+              --latest
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "Shhh $TAG" \
+              --generate-notes \
+              --latest
+          fi

@@ -24,6 +24,7 @@ pub mod ops;
 pub mod sample;
 pub mod sandbox;
 pub mod ui;
+pub mod updater;
 pub use shhh_sync::web_window;
 
 use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
@@ -656,10 +657,14 @@ impl State {
 
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
-        let step = match c {
-            Channel::Email => Connect::Waiting { who: "Google".into() },
-            Channel::Discord => Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c },
-            Channel::GoogleMessages | Channel::GoogleFi => Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c },
+        let step = match (c, variant) {
+            (Channel::Email, _) => Connect::Waiting { who: "Google".into() },
+            (Channel::Discord, _) => Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c },
+            (Channel::GoogleMessages | Channel::GoogleFi, _) => {
+                Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c }
+            }
+            (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
+            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini Ultra".into() },
             _ => Connect::Waiting { who: "the network".into() },
         };
         self.overlay = Some(Overlay::Connect(step));

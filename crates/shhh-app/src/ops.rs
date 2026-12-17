@@ -62,9 +62,18 @@ pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
         "claude-code" | "claudecode" | "cc" => (Channel::Ai, Some("claude-code")),
         "codex" => (Channel::Ai, Some("codex")),
         "chatgpt-web" | "chatgpt-history" => (Channel::Ai, Some("chatgpt-web")),
+        "claude-projects" | "claude_projects" | "projects" => {
+            (Channel::Ai, Some("claude-projects"))
+        }
+        "gemini-ultra" | "gemini_ultra" | "gemini-web" | "ultra" => {
+            (Channel::Ai, Some("gemini-ultra"))
+        }
         p => match Provider::from_key(p) {
             Some(p) => (Channel::Ai, Some(p.key())),
-            None => return Err("unknown network: use gmail, discord, messages, claude, openai, gemini, claude-code, codex, chatgpt-history or sandbox".into()),
+            None => return Err(
+                "unknown network: use gmail, discord, messages, claude, claude-projects, gemini-ultra, openai, gemini, claude-code, codex, chatgpt-history or sandbox"
+                    .into(),
+            ),
         },
     })
 }

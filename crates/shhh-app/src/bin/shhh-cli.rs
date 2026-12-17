@@ -28,8 +28,8 @@ use shhh_app::{backend, logs, mcp};
 use shhh_core::{LoginInput, LoginStep, relative_label};
 
 const USAGE: &str = "usage: shhh-cli [--json] <command>
-  status | doctor | logs [n]
-  add <gmail|discord|messages|claude|openai|gemini|sandbox> | remove <account> [--delete-data]
+  status | doctor | logs [n] | update [--check] [--force]
+  add <gmail|discord|messages|claude|claude-projects|gemini-ultra|openai|gemini|sandbox> | remove <account> [--delete-data]
   sync [seconds]
   inbox [--unread] [--channel email|discord|gmessages|fi|ai|other] [n]
   read <thread> [n] [--mark-read] | send <thread> <text> | retry <local-id>
@@ -77,6 +77,35 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
         println!("{}", logs::tail(args.first().and_then(|n| n.parse().ok()).unwrap_or(60)));
         return Ok(());
     }
+    if cmd == "update" {
+        let check_only = take_flag(&mut args, "--check");
+        let force = take_flag(&mut args, "--force");
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let outcome = shhh_app::updater::check_and_install(
+            &backend::data_dir(),
+            &shhh_app::updater::update_url(),
+            &exe,
+            check_only,
+            force,
+        )
+        .await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&outcome).unwrap_or_default());
+        } else {
+            match outcome {
+                shhh_app::updater::UpdateOutcome::Disabled => println!("Auto-updates disabled (SHHH_NO_AUTO_UPDATE=1)."),
+                shhh_app::updater::UpdateOutcome::UpToDate { current } => println!("Shhh {current} is up to date."),
+                shhh_app::updater::UpdateOutcome::Available { current, latest, asset } => {
+                    println!("Update available: {current} -> {latest} ({asset})");
+                }
+                shhh_app::updater::UpdateOutcome::Updated { from, to, target } => {
+                    println!("Updated Shhh {from} -> {to} ({target})");
+                }
+            }
+        }
+        return Ok(());
+    }
+    shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.
     let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");
     let engine = backend::start(live).await.map_err(|e| e.to_string())?;

@@ -9,15 +9,19 @@ const HEADLESS: [&str; 12] = [
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo" || HEADLESS.contains(&a.as_str()));
     if args.iter().any(|a| a == "--mini") {
+        if !demo {
+            shhh_app::updater::spawn_background(true);
+        }
         shhh_app::mini::run();
         return;
     }
-    let demo = args.iter().any(|a| a == "--demo" || HEADLESS.contains(&a.as_str()));
     if demo {
         rune::run(shhh_app::app_spec());
     } else {
         shhh_app::logs::init(false);
+        shhh_app::updater::spawn_background(true);
         rune::App::new(shhh_app::app_spec())
             .init(|| shhh_app::State::live(shhh_app::live::Bridge::start()))
             .run();

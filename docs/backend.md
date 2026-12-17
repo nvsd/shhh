@@ -52,7 +52,10 @@ cargo test --workspace
   still works and Google Messages says the helper is missing. `SHHH_SKIP_GO=1` skips it on purpose;
   `SHHH_GM_BIN` points at a helper built elsewhere.
 - `scripts/bundle-mac.sh` always rebuilds, then copies `shhh`, `shhh-cli`, `shhh-gm` and
-  `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle.
+  `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle. On a Mac without
+  Go it downloads `shhh-gm` from the latest GitHub release instead (`shhh-gm-macos-arm64`, checked
+  against `SHA256SUMS.txt`, or taken out of `Shhh-macos-arm64.tar.gz` on older releases);
+  `SHHH_NO_FETCH=1` turns that off.
 - **Google sign-in** uses each person's own Desktop OAuth client. Release builds carry none.
   The first time someone adds Gmail (or Gemini with Google sign-in), Shhh opens Google Cloud's
   "create client" page and asks for one field: paste the downloaded `client_secret_….json`

@@ -794,7 +794,8 @@ fn actions() -> El {
 
 fn channel_list(t: &Theme, key: &str) -> El {
     let mut c = col().w_full();
-    for ch in [Channel::Email, Channel::GoogleMessages, Channel::GoogleFi, Channel::Discord, Channel::Ai] {
+    // Google Fi texts arrive through Google Messages (same pairing), so Fi has no entry of its own.
+    for ch in [Channel::Email, Channel::GoogleMessages, Channel::Discord, Channel::Ai] {
         c = c.child(
             row()
                 .key(format!("{key}/{}", model::short(ch)))
@@ -823,8 +824,8 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
     let cancel = || button("connect/cancel", "Cancel", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx));
     match step {
         Connect::Pick => sheet("connect", "Add an account", t).child(channel_list(t, "connect").mt(4.0)),
-        Connect::Google { mail, messages, fi } => {
-            let toggle = |key: &'static str, label: &'static str, on: bool, f: fn(&mut bool, &mut bool, &mut bool)| {
+        Connect::Google { mail, messages } => {
+            let toggle = |key: &'static str, label: &'static str, on: bool, f: fn(&mut bool, &mut bool)| {
                 row()
                     .w_full()
                     .h(40.0)
@@ -832,27 +833,26 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .center_y()
                     .child(text(label).font(ty::UI).color(t.ink).grow(1.0))
                     .child(switch(key, label, on, t).on_press(move |s: &mut State| {
-                        if let Some(Overlay::Connect(Connect::Google { mail, messages, fi })) = &mut s.overlay {
-                            f(mail, messages, fi);
+                        if let Some(Overlay::Connect(Connect::Google { mail, messages })) = &mut s.overlay {
+                            f(mail, messages);
                         }
                     }))
             };
-            let (m, g, f) = (*mail, *messages, *fi);
+            let (m, g) = (*mail, *messages);
             sheet("connect", "Connect from Google", t)
                 .child(words("One Google sign-in, then pick what Shhh reads.", t))
                 .child(
                     col()
                         .w_full()
-                        .child(toggle("google/mail", "Gmail", m, |a, _, _| *a = !*a))
-                        .child(toggle("google/messages", "Google Messages", g, |_, b, _| *b = !*b))
-                        .child(toggle("google/fi", "Google Fi", f, |_, _, c| *c = !*c)),
+                        .child(toggle("google/mail", "Gmail", m, |a, _| *a = !*a))
+                        .child(toggle("google/messages", "Texts (Google Messages and Fi)", g, |_, b| *b = !*b)),
                 )
                 .child(actions().child(cancel()).child(
                     button("connect/go", "Continue with Google", Kind::Primary, t).on_press(move |s: &mut State, tx: &mut Tx| {
                         if m {
                             s.begin_login(Channel::Email, None, tx)
-                        } else if g || f {
-                            s.begin_login(if g { Channel::GoogleMessages } else { Channel::GoogleFi }, None, tx)
+                        } else if g {
+                            s.begin_login(Channel::GoogleMessages, None, tx)
                         }
                     }),
                 ))
@@ -881,9 +881,13 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
             .child(el().w_full().py(12.0).justify_center().child(text(emoji.clone()).font(rune::tok::TextStyle::new(56.0, 400.0).lh(64.0))))
             .child(words("Google Messages is showing three emoji on your phone. Tap the matching one. Your phone has to stay online for texts to arrive.", t))
             .child(actions().child(cancel())),
-        Connect::Key { label, hint } => sheet("connect", "Connect AI", t)
+        Connect::Key { label, hint } => (if s.key_answers_login {
+            // The Google sign-in asking for its own client: just the field.
+            sheet("connect", "Connect Google", t)
+        } else {
+            sheet("connect", "Connect AI", t)
             .child(words("Bring in the chats you already have. You sign in on the site itself, and Shhh keeps no password.", t))
-            .child(
+                .child(
                 col()
                     .w_full()
                     .gap(8.0)
@@ -909,8 +913,9 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                             .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
                     )
                     .child(agent_buttons(t)),
-            )
-            .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
+                )
+                .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
+        })
             .child(
                 text_input(&s.key_field, ty::CODE)
                     .key("key")
@@ -929,12 +934,27 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .on_edit(|s: &mut State| &mut s.key_field)
                     .on_submit(|s: &mut State, tx: &mut Tx| s.submit_key(tx)),
             )
-            .child(text(label.clone()).font(ty::META).color(t.ink3))
+            .child(key_note(s, label, t))
             .child(actions().child(cancel()).child(button("connect/go", "Connect", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.submit_key(tx)))),
         Connect::Failed { reason } => sheet("connect", "Sign-in didn't finish", t)
             .child(words(reason, t))
             .child(actions().child(cancel()).child(button("connect/again", "Try again", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx)))),
     }
+}
+
+/// The line under the key field: which AI the pasted key belongs to, or why it can't be used.
+fn key_note(s: &State, label: &str, t: &Theme) -> El {
+    let typed = s.key_field.text.trim();
+    let (note, color) = if s.key_answers_login {
+        (label.to_owned(), t.ink3)
+    } else if typed.is_empty() {
+        ("Claude, OpenAI and Gemini keys all work".to_owned(), t.ink3)
+    } else if let Some((_, name)) = crate::key_provider(typed) {
+        (format!("{name} key"), t.ink2)
+    } else {
+        ("Not a Claude (sk-ant-), OpenAI (sk-) or Gemini (AIza) key".to_owned(), t.bad)
+    };
+    text(note).font(ty::META).color(color)
 }
 
 /// A QR code drawn with plain boxes, one run of dark modules per box.

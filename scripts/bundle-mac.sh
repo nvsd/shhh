@@ -14,8 +14,39 @@ WEB="$ROOT/target/release/shhh-web"
 echo "Building release binaries..."
 (cd "$ROOT" && cargo build --release --workspace)
 
+# Without Go, cargo can't build the Google Messages helper (shhh-gm), so take the one CI built
+# for the latest GitHub release. Set SHHH_NO_FETCH=1 to skip that.
+REPO="${SHHH_RELEASE_REPO:-nvsd/shhh}"
+fetch_gm() {
+  [[ "$(uname -m)" == "arm64" ]] || { echo "Releases only carry an Apple silicon helper." >&2; return 1; }
+  local base="https://github.com/$REPO/releases/latest/download"
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  echo "Go isn't installed, so fetching the Google Messages helper from the latest release..."
+  if curl -fsSL "$base/shhh-gm-macos-arm64" -o "$tmp/shhh-gm"; then
+    # Check it against the release's checksums when they list it.
+    if curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/sums" && grep -q " shhh-gm-macos-arm64\$" "$tmp/sums"; then
+      local want got
+      want="$(awk '$2 == "shhh-gm-macos-arm64" { print $1 }' "$tmp/sums")"
+      got="$(shasum -a 256 "$tmp/shhh-gm" | awk '{ print $1 }')"
+      [[ "$want" == "$got" ]] || { echo "The downloaded helper doesn't match the release checksum." >&2; return 1; }
+    fi
+  else
+    # Older releases only have the app itself: take the helper out of it.
+    curl -fsSL "$base/Shhh-macos-arm64.tar.gz" -o "$tmp/app.tar.gz" || return 1
+    tar -xzf "$tmp/app.tar.gz" -C "$tmp" Shhh.app/Contents/MacOS/shhh-gm || return 1
+    mv "$tmp/Shhh.app/Contents/MacOS/shhh-gm" "$tmp/shhh-gm"
+  fi
+  chmod +x "$tmp/shhh-gm"
+  mv "$tmp/shhh-gm" "$GM"
+}
+
+if ! command -v go >/dev/null 2>&1 && [[ "${SHHH_NO_FETCH:-0}" == "0" ]]; then
+  fetch_gm || echo "warning: couldn't fetch the Google Messages helper; keeping whatever is in target/release." >&2
+fi
+
 if [[ ! -x "$GM" ]]; then
-  echo "warning: the Google Messages helper (shhh-gm) wasn't built. Install Go (brew install go) and run this again." >&2
+  echo "warning: there's no Google Messages helper (shhh-gm), so Google Messages won't connect. Install Go (brew install go) or check your network, and run this again." >&2
 fi
 
 rm -rf "$APP"

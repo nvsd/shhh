@@ -80,8 +80,8 @@ pub enum Overlay {
 pub enum Connect {
     /// "Add an account": the channel list.
     Pick,
-    /// "Connect from Google": Gmail, Google Messages and Google Fi under one sign-in.
-    Google { mail: bool, messages: bool, fi: bool },
+    /// "Connect from Google": Gmail and Google Messages (which carries Google Fi texts) under one sign-in.
+    Google { mail: bool, messages: bool },
     /// "Waiting for Google": finish in the browser.
     Waiting { who: String },
     /// "Before you connect Discord".
@@ -94,6 +94,25 @@ pub enum Connect {
     Key { label: String, hint: String },
     /// "Sign-in didn't finish".
     Failed { reason: String },
+}
+
+/// The "Connect AI" card's key field: any provider's key, told apart by its prefix.
+pub fn ai_key() -> Connect {
+    Connect::Key { label: "API key".into(), hint: "Claude, OpenAI or Gemini key".into() }
+}
+
+/// Which AI a pasted API key belongs to, by its prefix: (account key, name to show).
+pub fn key_provider(key: &str) -> Option<(&'static str, &'static str)> {
+    let key = key.trim();
+    if key.starts_with("sk-ant-") {
+        Some(("claude", "Claude"))
+    } else if key.starts_with("sk-") {
+        Some(("openai", "OpenAI"))
+    } else if key.starts_with("AIza") {
+        Some(("gemini", "Gemini"))
+    } else {
+        None
+    }
 }
 
 /// The AI summary block at the top of a conversation.
@@ -672,13 +691,12 @@ impl State {
         self.overlay = Some(Overlay::Connect(match c {
             Channel::Email | Channel::GoogleMessages | Channel::GoogleFi => Connect::Google {
                 mail: c == Channel::Email,
-                messages: c == Channel::GoogleMessages,
-                fi: c == Channel::GoogleFi,
+                messages: c != Channel::Email,
             },
             Channel::Discord => Connect::DiscordRisk,
             Channel::Ai => {
                 self.key_answers_login = false;
-                Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() }
+                ai_key()
             }
             Channel::Other => {
                 self.begin_login(Channel::Other, None, tx);
@@ -732,20 +750,16 @@ impl State {
         if key.is_empty() {
             return;
         }
-        let provider = if key.starts_with("sk-ant-") {
-            "claude"
-        } else if key.starts_with("sk-") {
-            "openai"
-        } else {
-            "gemini"
-        };
-        self.key_field.clear();
         if std::mem::take(&mut self.key_answers_login) {
+            self.key_field.clear();
             self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }));
             self.cmd(live::Cmd::LoginSecret(key));
             return;
         }
-        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "your AI provider".into() }));
+        // Not a key we can place: leave it in the field, where the line under it says why.
+        let Some((provider, name)) = key_provider(&key) else { return };
+        self.key_field.clear();
+        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: name.into() }));
         if self.live.is_some() {
             self.cmd(live::Cmd::LoginKey(provider, key));
         } else {
@@ -1125,14 +1139,14 @@ pub fn app_spec() -> AppSpec<State> {
                 s.expanded = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone());
             }),
             ("connect", |s| s.overlay = Some(Overlay::Connect(Connect::Pick))),
-            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true, fi: false }))),
+            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true }))),
             ("waiting", |s| s.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }))),
             ("discord-risk", |s| s.overlay = Some(Overlay::Connect(Connect::DiscordRisk))),
             ("qr", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Qr { data: "https://discord.com/ra/abcdefghijklmnop".into(), channel: Channel::Discord }))
             }),
             ("emoji", |s| s.overlay = Some(Overlay::Connect(Connect::Emoji { emoji: "🦊".into() }))),
-            ("key", |s| s.overlay = Some(Overlay::Connect(Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() }))),
+            ("key", |s| s.overlay = Some(Overlay::Connect(ai_key()))),
             ("failed", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Failed {
                     reason: "Google closed the window before you approved. Nothing was connected.".into(),

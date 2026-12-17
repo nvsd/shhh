@@ -177,3 +177,12 @@ fn slash_followed_by_text_is_sent_as_text() {
     settle(&mut rt);
     assert!(rt.find("slash/menu").is_none());
 }
+
+#[test]
+fn api_keys_are_told_apart_by_prefix() {
+    use crate::key_provider;
+    assert_eq!(key_provider("sk-ant-api03-abc"), Some(("claude", "Claude")));
+    assert_eq!(key_provider("  sk-proj-abc "), Some(("openai", "OpenAI")));
+    assert_eq!(key_provider("AIzaSyAbc"), Some(("gemini", "Gemini")));
+    assert_eq!(key_provider("hello"), None);
+}

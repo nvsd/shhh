@@ -338,7 +338,7 @@ pub const CHANNELS: [Channel; 5] =
 pub fn connect_hint(c: Channel) -> &'static str {
     match c {
         Channel::Email => "Gmail, with Google",
-        Channel::GoogleMessages => "Google, then phone",
+        Channel::GoogleMessages => "Texts, Google Fi too",
         Channel::GoogleFi => "Google sign-in",
         Channel::Discord => "QR code",
         Channel::Ai => "Sign in, or an API key",

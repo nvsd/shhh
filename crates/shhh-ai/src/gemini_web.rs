@@ -735,6 +735,10 @@ pub fn parse_stream_generate(text: &str) -> Result<GeneratedReply, ConnectorErro
             });
         }
     }
+    if best.is_none() {
+        let preview: String = body.chars().take(600).collect();
+        tracing::warn!(len = body.len(), %preview, "Gemini StreamGenerate returned no reply text");
+    }
     best.ok_or_else(|| ConnectorError::fatal("Gemini returned no reply text"))
 }
 
@@ -910,10 +914,15 @@ impl Connector for GeminiWebConnector {
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
+        // Local "New chat" threads use a decimal snowflake id (which would otherwise look like
+        // hex to `canonical_id`). Only pass a conversation id for an existing Gemini thread.
+        let is_new_chat = out.thread_title.is_empty() || out.thread_title == crate::NEW_CHAT_TITLE;
         let (cid, rid, rcid) = {
             let map = self.convos.lock().await;
             if let Some(c) = map.get(&out.thread) {
                 (c.last_cid.clone(), c.last_rid.clone(), c.last_rcid.clone())
+            } else if is_new_chat || out.thread.bytes().all(|b| b.is_ascii_digit()) {
+                (None, None, None)
             } else {
                 (canonical_id(&out.thread), None, None)
             }
@@ -925,9 +934,12 @@ impl Connector for GeminiWebConnector {
             .await?;
 
         let now = shhh_core::now_unix();
+        let adopted = (!reply.conversation_id.is_empty() && reply.conversation_id != out.thread)
+            .then_some(reply.conversation_id.clone());
+        let target_thread = adopted.clone().unwrap_or_else(|| out.thread.clone());
         {
             let mut map = self.convos.lock().await;
-            let entry = map.entry(out.thread.clone()).or_default();
+            let entry = map.entry(target_thread.clone()).or_default();
             if !reply.conversation_id.is_empty() {
                 entry.last_cid = Some(reply.conversation_id.clone());
             }
@@ -941,13 +953,20 @@ impl Connector for GeminiWebConnector {
             entry.updated_at = Some(now);
         }
 
-        if out.thread_title.is_empty() || out.thread_title == crate::NEW_CHAT_TITLE {
+        if is_new_chat {
             self.sink
                 .emit(Event::Thread(ThreadUpsert {
-                    remote_id: out.thread.clone(),
+                    remote_id: target_thread.clone(),
                     kind: ThreadKind::AiChat,
                     title: Some(crate::title_from(&out.body)),
                     subtitle: Some("Gemini Ultra · gemini.google.com".into()),
+                    participants: vec![Participant {
+                        remote_id: "gemini".into(),
+                        name: "Gemini".into(),
+                        handle: Some("gemini.google.com".into()),
+                        is_me: false,
+                    }],
+                    last_activity: Some(now.max(1)),
                     ..Default::default()
                 }))
                 .await?;
@@ -960,7 +979,7 @@ impl Connector for GeminiWebConnector {
         self.sink
             .emit(Event::Message(MessageUpsert {
                 remote_id: reply_remote_id,
-                thread: out.thread.clone(),
+                thread: target_thread,
                 sender: Some("gemini".into()),
                 sender_name: "Gemini".into(),
                 from_me: false,
@@ -972,7 +991,8 @@ impl Connector for GeminiWebConnector {
             }))
             .await?;
 
-        Ok(SendReceipt { thread: None,
+        Ok(SendReceipt {
+            thread: adopted,
             remote_id: reply.response_id.or(Some(out.local_id)),
             sent_at: now,
         })

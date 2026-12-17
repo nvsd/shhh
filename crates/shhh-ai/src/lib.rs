@@ -149,10 +149,15 @@ impl ConnectorFactory for AiFactory {
         ) {
             return Box::new(GeminiWebLogin::default());
         }
+        let (provider, skip_oauth) = match variant {
+            Some("gemini-key") => (Provider::Gemini, true),
+            _ => (variant.and_then(Provider::from_key).unwrap_or(Provider::Claude), false),
+        };
         Box::new(AiLogin {
-            provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
+            provider,
             pending: None,
             asked: false,
+            skip_oauth,
         })
     }
 }
@@ -161,6 +166,7 @@ pub struct AiLogin {
     provider: Provider,
     pending: Option<PendingAuth>,
     asked: bool,
+    skip_oauth: bool,
 }
 
 impl AiLogin {
@@ -219,7 +225,7 @@ impl Login for AiLogin {
             }
             _ => {}
         }
-        if self.provider == Provider::Gemini && !self.asked {
+        if self.provider == Provider::Gemini && !self.asked && !self.skip_oauth {
             if let Some(pending) = self.pending.take() {
                 return match pending.finish(&providers::http()).await {
                     Ok(tokens) if tokens.refresh_token.is_some() => self.done(AiSecret {

@@ -35,12 +35,15 @@ pub enum Cmd {
     Summarize(ThreadId),
     AiDraft(ThreadId),
     CatchUp,
+    AskAi(String),
     Login(Channel, Option<&'static str>),
     /// An API key for `provider`.
     LoginKey(&'static str, String),
     CancelLogin,
     Remove(AccountId),
     Restart(AccountId),
+    CheckUpdate,
+    InstallUpdate,
 }
 
 /// What the backend sends back.
@@ -53,6 +56,9 @@ pub enum Update {
     Summary { thread: ThreadId, result: Result<String, String> },
     Draft { thread: ThreadId, result: Result<String, String> },
     CatchUp(Result<String, String>),
+    AiAnswer { question: String, result: Result<String, String> },
+    LatestVersion(Result<String, String>),
+    UpdateFinished(Result<String, String>),
     Error(String),
 }
 
@@ -173,6 +179,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;
+    spawn_version_check(out.clone());
     let mut open: Option<ThreadId> = None;
     let mut login: Option<tokio::task::JoinHandle<()>> = None;
     let login_input: Arc<tokio::sync::Mutex<Option<UnboundedSender<LoginInput>>>> = Arc::default();
@@ -258,6 +265,15 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         });
                         Ok(())
                     }
+                    Cmd::AskAi(question) => {
+                        tokio::spawn(async move {
+                            let ops = Ops::new(e);
+                            let result = ops.ask(&question, None).await
+                                .map(|v| v["answer"].as_str().unwrap_or("").to_owned());
+                            o.send(Update::AiAnswer { question, result });
+                        });
+                        Ok(())
+                    }
                     Cmd::Login(channel, variant) => {
                         if let Some(h) = login.take() { h.abort(); }
                         match e.login(channel, variant) {
@@ -272,7 +288,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::LoginKey(provider, key) => {
                         if let Some(h) = login.take() { h.abort(); }
-                        match e.login(Channel::Ai, Some(provider)) {
+                        let variant = if provider == "gemini" { "gemini-key" } else { provider };
+                        match e.login(Channel::Ai, Some(variant)) {
                             Ok(flow) => {
                                 let (itx, irx) = unbounded_channel();
                                 *login_input.lock().await = Some(itx);
@@ -289,6 +306,14 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::Remove(a) => e.remove_account(&a, true).await.map_err(err),
                     Cmd::Restart(a) => { e.stop_account(&a); e.start_account(&a); Ok(()) }
+                    Cmd::CheckUpdate => {
+                        spawn_version_check(o);
+                        Ok(())
+                    }
+                    Cmd::InstallUpdate => {
+                        spawn_install_update(o);
+                        Ok(())
+                    }
                 };
                 if let Err(x) = r {
                     out.send(Update::Error(x));
@@ -296,6 +321,48 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             }
         }
     }
+}
+
+fn spawn_version_check(out: Out) {
+    tokio::spawn(async move {
+        let dir = crate::backend::data_dir();
+        let url = crate::updater::update_url();
+        let res = crate::updater::check_latest_version(&dir, &url).await;
+        out.send(Update::LatestVersion(res));
+    });
+}
+
+fn spawn_install_update(out: Out) {
+    tokio::spawn(async move {
+        let dir = crate::backend::data_dir();
+        let url = crate::updater::update_url();
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                out.send(Update::UpdateFinished(Err(format!("couldn't locate executable: {e}"))));
+                return;
+            }
+        };
+        match crate::updater::check_and_install(&dir, &url, &exe, false, true).await {
+            Ok(crate::updater::UpdateOutcome::Updated { to, .. }) => {
+                out.send(Update::UpdateFinished(Ok(to)));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                crate::updater::relaunch_and_exit(&exe);
+            }
+            Ok(crate::updater::UpdateOutcome::UpToDate { current }) => {
+                out.send(Update::UpdateFinished(Ok(current)));
+            }
+            Ok(crate::updater::UpdateOutcome::Available { latest, .. }) => {
+                out.send(Update::UpdateFinished(Ok(latest)));
+            }
+            Ok(crate::updater::UpdateOutcome::Disabled) => {
+                out.send(Update::UpdateFinished(Err("Auto-updates are disabled.".into())));
+            }
+            Err(e) => {
+                out.send(Update::UpdateFinished(Err(e)));
+            }
+        }
+    });
 }
 
 /// Walks one sign-in to its end, sending each step to the window. A key given up front
@@ -352,7 +419,9 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
 /// The sign-in window's title, from the site it opens.
 fn sign_in_title(url: &str) -> String {
     let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default();
-    let name = if host.ends_with("google.com") {
+    let name = if host.ends_with("gemini.google.com") {
+        "Gemini"
+    } else if host.ends_with("google.com") {
         "Google"
     } else if host.ends_with("chatgpt.com") || host.ends_with("openai.com") {
         "ChatGPT"

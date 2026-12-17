@@ -12,7 +12,7 @@
 //! - `POST /_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate` — sends a prompt
 //!   and receives Gemini's reply under the signed-in account's subscription (Ultra/Pro/Free).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,31 @@ const INITIAL_DETAIL_CONVOS: usize = 15;
 const LIST_PAGE_SIZE: u32 = 30;
 const DETAIL_TURNS_LIMIT: u32 = 25;
 
+/// Desktop Safari User-Agent matching `shhh-web`, so `gemini.google.com/app` serves the full
+/// authenticated Wiz app shell instead of an unsupported-browser/logged-out page.
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+    AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+
+/// Optional Google session cookies captured alongside `__Secure-1PSID*` when present.
+const EXTRA_COOKIE_NAMES: &[&str] = &[
+    "__Secure-1PAPISID",
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "NID",
+];
+
+/// HTTP client configured with a browser User-Agent for `gemini.google.com` web requests.
+pub fn browser_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(BROWSER_USER_AGENT)
+        .timeout(Duration::from_secs(300))
+        .build()
+        .expect("gemini web http client")
+}
+
 /// Persisted in Shhh's keychain for a `gemini-ultra` account.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiWebSecret {
@@ -48,6 +73,8 @@ pub struct GeminiWebSecret {
     pub psidts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psidcc: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_cookies: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 }
@@ -60,6 +87,11 @@ impl GeminiWebSecret {
         }
         if let Some(cc) = self.psidcc.as_deref().filter(|s| !s.is_empty()) {
             parts.push(format!("__Secure-1PSIDCC={cc}"));
+        }
+        for (k, v) in &self.extra_cookies {
+            if !v.is_empty() {
+                parts.push(format!("{k}={v}"));
+            }
         }
         parts.join("; ")
     }
@@ -152,6 +184,8 @@ impl GeminiWebClient {
             .http
             .get(&url)
             .header("Cookie", self.secret.cookie_header())
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
             .map_err(ConnectorError::transient)?;
@@ -368,14 +402,21 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
-/// Extracts `"KEY":"VALUE"` from `gemini.google.com/app`'s `WIZ_global_data` script block.
+/// Extracts `"KEY":"VALUE"` (or escaped `\"KEY\":\"VALUE\"`) from `gemini.google.com/app`'s
+/// `WIZ_global_data` script block.
 pub fn extract_wiz_value(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = html.find(&needle)? + needle.len();
-    let rest = &html[start..];
-    let end = rest.find('"')?;
-    let val = &rest[..end];
-    if val.is_empty() { None } else { Some(val.to_owned()) }
+    for (needle, end_marker) in [(format!("\"{key}\":\""), "\""), (format!("\\\"{key}\\\":\\\""), "\\\"")] {
+        if let Some(pos) = html.find(&needle) {
+            let rest = &html[pos + needle.len()..];
+            if let Some(end) = rest.find(end_marker) {
+                let val = &rest[..end];
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Normalizes a Gemini conversation id (`c_<hex>` or `<hex>`) into canonical lowercase `<hex>`.
@@ -596,7 +637,7 @@ pub struct GeminiWebConnector {
 
 impl GeminiWebConnector {
     pub fn from_init(init: ConnectorInit, secret: GeminiWebSecret) -> Self {
-        let client = Arc::new(GeminiWebClient::new(crate::providers::http(), secret));
+        let client = Arc::new(GeminiWebClient::new(browser_http(), secret));
         Self::new(client, init.sink)
     }
 
@@ -835,6 +876,27 @@ impl Connector for GeminiWebConnector {
 
 // ── Login ───────────────────────────────────────────────────────────────────────────────────
 
+/// Waits on `gemini.google.com` until the person has finished Google sign-in and Gemini's
+/// `WIZ_global_data.SNlM0e` token is present on the page (meaning all session cookies including
+/// `__Secure-1PSIDTS` and `__Secure-1PSIDCC` have been minted), then resolves so `shhh-web`
+/// captures the cookies cleanly.
+const SIGN_IN_JS: &str = r#"(async () => {
+  if (!location.hostname.endsWith("gemini.google.com")) return new Promise(() => {});
+  for (;;) {
+    try {
+      const wiz = window.WIZ_global_data;
+      if (wiz && typeof wiz.SNlM0e === "string" && wiz.SNlM0e.length > 0) {
+        return {
+          SNlM0e: wiz.SNlM0e,
+          cfb2h: typeof wiz.cfb2h === "string" ? wiz.cfb2h : "",
+          FdrFJe: typeof wiz.FdrFJe === "string" ? wiz.FdrFJe : ""
+        };
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 500));
+  }
+})()"#;
+
 pub struct GeminiWebLogin {
     asked: bool,
     base_url: Option<String>,
@@ -873,13 +935,20 @@ impl Login for GeminiWebLogin {
                         reason: "Google sign-in didn't return a Gemini session cookie (__Secure-1PSID).".into(),
                     };
                 };
+                let mut extra_cookies = BTreeMap::new();
+                for name in EXTRA_COOKIE_NAMES {
+                    if let Some(val) = map.get(*name).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        extra_cookies.insert((*name).to_owned(), val.to_owned());
+                    }
+                }
                 let secret = GeminiWebSecret {
                     psid,
-                    psidts: map.get("__Secure-1PSIDTS").cloned().filter(|s| !s.is_empty()),
-                    psidcc: map.get("__Secure-1PSIDCC").cloned().filter(|s| !s.is_empty()),
+                    psidts: map.get("__Secure-1PSIDTS").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                    psidcc: map.get("__Secure-1PSIDCC").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                    extra_cookies,
                     base_url: self.base_url.clone(),
                 };
-                let client = GeminiWebClient::new(crate::providers::http(), secret.clone());
+                let client = GeminiWebClient::new(browser_http(), secret.clone());
                 match client.probe().await {
                     Ok(()) => LoginStep::Done(NewAccount {
                         channel: Channel::Ai,
@@ -894,29 +963,37 @@ impl Login for GeminiWebLogin {
             }
             _ => {
                 self.asked = true;
+                let mut cookies = vec![
+                    CookieWanted {
+                        name: "__Secure-1PSID".into(),
+                        domain: ".google.com".into(),
+                        required: true,
+                    },
+                    CookieWanted {
+                        name: "__Secure-1PSIDTS".into(),
+                        domain: ".google.com".into(),
+                        required: false,
+                    },
+                    CookieWanted {
+                        name: "__Secure-1PSIDCC".into(),
+                        domain: ".google.com".into(),
+                        required: false,
+                    },
+                ];
+                for name in EXTRA_COOKIE_NAMES {
+                    cookies.push(CookieWanted {
+                        name: (*name).to_owned(),
+                        domain: ".google.com".into(),
+                        required: false,
+                    });
+                }
                 LoginStep::WebSignIn {
                     url: format!(
                         "{}/app",
                         self.base_url.as_deref().unwrap_or(DEFAULT_GEMINI_BASE)
                     ),
-                    cookies: vec![
-                        CookieWanted {
-                            name: "__Secure-1PSID".into(),
-                            domain: ".google.com".into(),
-                            required: true,
-                        },
-                        CookieWanted {
-                            name: "__Secure-1PSIDTS".into(),
-                            domain: ".google.com".into(),
-                            required: false,
-                        },
-                        CookieWanted {
-                            name: "__Secure-1PSIDCC".into(),
-                            domain: ".google.com".into(),
-                            required: false,
-                        },
-                    ],
-                    extract_js: None,
+                    cookies,
+                    extract_js: Some(SIGN_IN_JS.into()),
                     visible: true,
                 }
             }

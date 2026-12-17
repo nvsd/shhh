@@ -79,7 +79,7 @@ mod real {
 
     enum Job {
         Cookies(Vec<Wanted>),
-        Script { js: String, started: Instant, limit: Duration },
+        Script { js: String, cookies: Vec<Wanted>, started: Instant, limit: Duration },
     }
 
     fn reply(v: Value) {
@@ -88,9 +88,31 @@ mod real {
         let _ = out.flush();
     }
 
-    /// The same domain, with or without the leading dot that marks a domain-wide cookie.
+    /// Matches a cookie domain against a requested domain. Leading-dot domains (`.google.com`)
+    /// match both the apex (`google.com`) and subdomains (`gemini.google.com`).
     fn domain_matches(have: &str, want: &str) -> bool {
-        have.trim_start_matches('.').eq_ignore_ascii_case(want.trim_start_matches('.'))
+        let have_clean = have.trim_start_matches('.');
+        let want_clean = want.trim_start_matches('.');
+        if have_clean.eq_ignore_ascii_case(want_clean) {
+            return true;
+        }
+        want.starts_with('.')
+            && have_clean.len() > want_clean.len()
+            && have_clean[have_clean.len() - want_clean.len()..].eq_ignore_ascii_case(want_clean)
+            && have_clean.as_bytes()[have_clean.len() - want_clean.len() - 1] == b'.'
+    }
+
+    fn collect_cookies(webview: &wry::WebView, wanted: &[Wanted]) -> Option<Map<String, Value>> {
+        let all = webview.cookies().ok()?;
+        let mut found = Map::new();
+        for w in wanted {
+            if let Some(c) = all.iter().find(|c| {
+                c.name() == w.name && domain_matches(c.domain().unwrap_or_default(), &w.domain)
+            }) {
+                found.insert(w.name.clone(), Value::String(c.value().to_owned()));
+            }
+        }
+        Some(found)
     }
 
     /// Runs `js` (an expression, maybe a promise) and posts its result back over IPC.
@@ -156,29 +178,29 @@ mod real {
                 Event::UserEvent(Ev::Job(v)) => {
                     let url = v["url"].as_str().unwrap_or_default().to_owned();
                     let visible = v["visible"].as_bool().unwrap_or(false);
+                    let wanted: Vec<Wanted> = v["cookies"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| Wanted {
+                            name: c["name"].as_str().unwrap_or_default().to_owned(),
+                            domain: c["domain"].as_str().unwrap_or_default().to_owned(),
+                            required: c["required"].as_bool().unwrap_or(true),
+                        })
+                        .collect();
                     if let Some(js) = v["extract_js"].as_str().filter(|s| !s.trim().is_empty()) {
                         let js = js.trim().trim_end_matches(';').to_owned();
                         let limit = if visible { SIGN_IN_TIMEOUT } else { SCRIPT_TIMEOUT };
                         if url.is_empty() {
                             let _ = webview.evaluate_script(&wrap(&js));
                         }
-                        job = Some(Job::Script { js, started: Instant::now(), limit });
+                        job = Some(Job::Script { js, cookies: wanted, started: Instant::now(), limit });
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
                         window.set_visible(visible);
                         if visible {
                             window.set_focus();
                         }
                     } else {
-                        let wanted = v["cookies"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|c| Wanted {
-                                name: c["name"].as_str().unwrap_or_default().to_owned(),
-                                domain: c["domain"].as_str().unwrap_or_default().to_owned(),
-                                required: c["required"].as_bool().unwrap_or(true),
-                            })
-                            .collect();
                         job = Some(Job::Cookies(wanted));
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
                         window.set_visible(true);
@@ -197,30 +219,30 @@ mod real {
                     }
                 }
                 Event::UserEvent(Ev::Ipc(body)) => {
-                    if let Some(Job::Script { .. }) = &job {
-                        job = None;
+                    if let Some(Job::Script { cookies, .. }) = job.take() {
                         window.set_visible(false);
                         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                         match v {
                             Value::Object(m) if m.contains_key("__error") => {
                                 reply(json!({"error": m["__error"]}));
                             }
-                            Value::Object(m) => reply(json!({"values": m})),
+                            Value::Object(mut m) => {
+                                if !cookies.is_empty()
+                                    && let Some(found) = collect_cookies(&webview, &cookies)
+                                {
+                                    for (k, val) in found {
+                                        m.insert(k, val);
+                                    }
+                                }
+                                reply(json!({"values": m}));
+                            }
                             _ => reply(json!({"error": "the page check gave no answer"})),
                         }
                     }
                 }
                 Event::NewEvents(StartCause::ResumeTimeReached { .. }) => match &job {
                     Some(Job::Cookies(wanted)) => {
-                        let Ok(all) = webview.cookies() else { return };
-                        let mut found = Map::new();
-                        for w in wanted {
-                            if let Some(c) = all.iter().find(|c| {
-                                c.name() == w.name && domain_matches(c.domain().unwrap_or_default(), &w.domain)
-                            }) {
-                                found.insert(w.name.clone(), Value::String(c.value().to_owned()));
-                            }
-                        }
+                        let Some(found) = collect_cookies(&webview, wanted) else { return };
                         if wanted.iter().all(|w| !w.required || found.contains_key(&w.name)) {
                             job = None;
                             window.set_visible(false);
@@ -254,9 +276,10 @@ mod real {
         fn domains() {
             assert!(domain_matches(".google.com", ".google.com"));
             assert!(domain_matches("google.com", ".google.com"));
+            assert!(domain_matches("gemini.google.com", ".google.com"));
             assert!(domain_matches("messages.google.com", "messages.google.com"));
             assert!(!domain_matches(".google.com", "messages.google.com"));
-            assert!(!domain_matches("accounts.google.com", ".google.com"));
+            assert!(!domain_matches("evilgoogle.com", ".google.com"));
         }
     }
 }

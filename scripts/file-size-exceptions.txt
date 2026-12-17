@@ -1,0 +1,3 @@
+# <path> <ceiling>: line ceilings for files above 1500. Ceilings only go down.
+# Refresh with scripts/file-size.sh --update-exceptions.
+crates/shhh-store/src/lib.rs 1540

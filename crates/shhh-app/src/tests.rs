@@ -95,10 +95,13 @@ fn scope_shortcuts_filter_the_list() {
 fn palette_opens_with_cmd_k_and_escape_closes_it() {
     let mut rt = runtime();
     key(&mut rt, Key::Command('k'), true, false);
-    assert!(matches!(rt.state.overlay, Some(Overlay::Palette { new: false })));
+    assert!(rt.state.cmd_open && !rt.state.cmd_new);
+    assert!(rt.state.overlay.is_none(), "⌘K opens the slide-up drawer, not a modal overlay");
     assert!(rt.find("palette").is_some());
+    assert!(rt.find("composer").is_some(), "composer stays visible when ⌘K is open");
     key(&mut rt, Key::Escape, false, false);
-    assert!(rt.state.overlay.is_none());
+    assert!(!rt.state.cmd_open);
+    assert!(rt.find("composer").is_some());
 }
 
 #[test]
@@ -155,3 +158,188 @@ fn narrow_windows_show_one_region() {
     click(&mut rt, "back");
     assert!(rt.find("list").is_some());
 }
+
+#[test]
+fn settings_shows_background_toggle_and_versions() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.open_settings());
+    settle(&mut rt);
+
+    assert!(rt.find("settings").is_some());
+    assert!(rt.find("background").is_some(), "Run in background switch is rendered");
+    assert!(rt.find("settings/current-version").is_some(), "Current version row is rendered");
+    assert!(rt.find("settings/latest-version").is_some(), "Latest version row is rendered");
+
+    // Toggle run in background via state helper (may be below the scroll fold in 600px viewport).
+    assert!(rt.state.prefs.run_in_background);
+    rt.update(|s, _| s.toggle_run_in_background());
+    settle(&mut rt);
+    assert!(!rt.state.prefs.run_in_background);
+
+    // Check update-available state renders cleanly.
+    rt.update(|s, _| s.latest_version = LatestVersion::Known("v9.9.9".into()));
+    settle(&mut rt);
+    assert!(rt.find("settings/latest-version").is_some());
+    assert!(updater::is_version_newer(updater::current_version(), "v9.9.9"));
+
+    // Check unavailable state exposes Retry link.
+    rt.update(|s, _| s.latest_version = LatestVersion::Unavailable);
+    settle(&mut rt);
+    assert!(rt.find("version/retry").is_some());
+}
+
+#[test]
+fn prefs_round_trip_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = Prefs {
+        run_in_background: false,
+        open_at_login: false,
+        notify: 2,
+        ..Prefs::default()
+    };
+    prefs.save(dir.path());
+
+    let loaded = Prefs::load(dir.path());
+    assert_eq!(loaded, prefs);
+}
+
+#[test]
+fn floating_update_button_appears_at_bottom_left_and_triggers_update() {
+    let mut rt = runtime();
+    // Hidden when already on the latest version.
+    assert!(rt.find("update/pill").is_none());
+
+    // Appears at bottom-left when a newer version is available.
+    rt.update(|s, _| s.latest_version = LatestVersion::Known("v0.2.0".into()));
+    settle(&mut rt);
+    let (px, py) = rt.find("update/pill").expect("update pill is rendered");
+    assert!(px < 240.0, "update pill sits on the left: x={px}");
+    assert!(py > 700.0, "update pill floats near the bottom: y={py}");
+
+    // Clicking "Update now" switches into updating state.
+    click(&mut rt, "update/now");
+    assert!(rt.state.updating);
+    assert!(rt.find("update/now").is_none(), "button replaced by updating status");
+    assert!(rt.find("update/pill").is_some(), "pill stays visible while updating");
+}
+
+#[test]
+fn commands_cover_gemini_signin_settings_and_contextual_actions_without_submenus() {
+    let mut rt = runtime();
+
+    // Typing "gemini" directly surfaces "Sign in to Gemini Ultra" with /connect gemini syntax,
+    // without false-matching unrelated providers.
+    let gemini = commands::query_commands(&rt.state, "gemini", false);
+    assert!(
+        gemini.iter().any(|c| c.item.label.contains("Gemini") && c.item.sub == "/connect gemini"),
+        "gemini query should surface direct Gemini Ultra sign-in"
+    );
+    assert!(
+        !gemini.iter().any(|c| c.item.sub == "/connect discord"),
+        "gemini query should not match unrelated Discord sign-in"
+    );
+
+    // Typing "dark" directly changes theme without opening Settings dialog.
+    let dark = commands::query_commands(&rt.state, "dark", false);
+    let dark_cmd = dark.into_iter().find(|c| c.item.sub == "/theme dark").expect("theme dark command");
+    rt.update(|s, tx| commands::execute(s, dark_cmd.exec, tx));
+    assert_eq!(rt.state.theme, ThemePref::Dark);
+    assert!(rt.state.overlay.is_none(), "direct setting command should not open a modal dialog");
+
+    // Typing "topbar" toggles run in background directly without opening Settings.
+    assert!(rt.state.prefs.run_in_background);
+    let bg = commands::query_commands(&rt.state, "topbar", false);
+    let bg_cmd = bg.into_iter().find(|c| c.item.sub == "/background").expect("background command");
+    rt.update(|s, tx| commands::execute(s, bg_cmd.exec, tx));
+    assert!(!rt.state.prefs.run_in_background);
+    assert!(rt.state.overlay.is_none());
+
+    // Typing "archive" archives the currently open conversation directly.
+    let current = rt.state.selected.clone().unwrap();
+    let arch = commands::query_commands(&rt.state, "archive", false);
+    let arch_cmd = arch.into_iter().find(|c| c.item.sub == "/archive").expect("contextual archive command");
+    rt.update(|s, tx| commands::execute(s, arch_cmd.exec, tx));
+    assert!(rt.state.convo(&current).unwrap().archived);
+}
+
+#[test]
+fn composer_is_always_visible_across_empty_narrow_and_first_run() {
+    // 1. Wide window with no conversation selected.
+    let mut rt = runtime();
+    rt.update(|s, _| s.selected = None);
+    settle(&mut rt);
+    assert!(rt.find("composer").is_some(), "composer visible with no conversation selected");
+
+    // 2. First run (no accounts connected).
+    rt.update(|s, _| {
+        s.accounts.clear();
+        s.convos.clear();
+        s.selected = None;
+        s.live = Some(live::Bridge::detached());
+        s.loading = false;
+    });
+    settle(&mut rt);
+    assert!(rt.find("first").is_some());
+    assert!(rt.find("composer").is_some(), "composer visible on first run");
+
+    // 3. Narrow window on list screen.
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut narrow = Runtime::new(State::sample(NOW), ui::screens::view, (600.0, 800.0), env);
+    narrow.frame(0.0);
+    assert!(narrow.find("list").is_some());
+    assert!(narrow.find("composer").is_some(), "composer visible on narrow list screen");
+}
+
+#[test]
+fn thin_mode_composer_drawers_and_cmd_e_promotion() {
+    let mut rt = runtime();
+
+    // Collapse to thin composer + drawers mode with ⌘E.
+    key(&mut rt, Key::Command('e'), true, false);
+    assert!(!rt.state.expanded_view);
+    assert!(rt.find("thin").is_some());
+    assert!(rt.find("composer").is_some());
+    assert!(rt.find("thin/unread").is_some(), "ambient unread pill is visible");
+    assert!(rt.find("thin/expand").is_some(), "expand affordance is visible");
+
+    // Typing a question and pressing Send with no open thread drawer asks AI in the top drawer.
+    rt.update(|s, _| s.draft.replace_text("What's unread?"));
+    settle(&mut rt);
+    click(&mut rt, "send");
+    assert!(matches!(rt.state.ai_answer, Some(AiAnswer::Ready { .. })));
+    assert!(rt.find("thin/drawer").is_some(), "AI answer appears in slide-up top drawer");
+
+    // Escape closes the AI drawer while keeping the composer visible.
+    key(&mut rt, Key::Escape, false, false);
+    assert!(rt.state.ai_answer.is_none());
+    assert!(!rt.state.drawer_open);
+    assert!(rt.find("composer").is_some());
+
+    // Clicking the ambient unread pill opens the newest unread thread right in the top drawer.
+    click(&mut rt, "thin/unread");
+    assert!(rt.state.drawer_open);
+    assert!(rt.find("thin/drawer").is_some());
+    assert!(rt.find("drawer/archive").is_some(), "inline triage actions sit in drawer header");
+
+    // Keep a draft and promote to expanded view with ⌘E: 100% state continuity.
+    let active = rt.state.selected.clone();
+    rt.update(|s, _| s.draft.replace_text("checking now"));
+    settle(&mut rt);
+    key(&mut rt, Key::Command('e'), true, false);
+    assert!(rt.state.expanded_view);
+    assert_eq!(rt.state.selected, active);
+    assert_eq!(rt.state.draft.text, "checking now");
+    assert!(rt.find("list").is_some());
+    assert!(rt.find("composer").is_some());
+
+    // Collapse back with ⌘E and archive inline from the drawer -> shows Undo status strip.
+    key(&mut rt, Key::Command('e'), true, false);
+    assert!(!rt.state.expanded_view);
+    click(&mut rt, "drawer/archive");
+    assert!(rt.state.status_note.is_some());
+    assert!(rt.find("thin/undo").is_some());
+}
+
+
+
+

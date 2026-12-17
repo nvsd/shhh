@@ -185,6 +185,27 @@ pub enum Part {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
+    /// A link preview or bot card (Discord embeds).
+    Embed {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+        /// The site or author line above the title.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        site: String,
+        /// The card's accent, 0xRRGGBB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<u32>,
+        /// (name, value) pairs of a bot card.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<(String, String)>,
+        /// Carries a picture or video.
+        #[serde(default)]
+        image: bool,
+    },
 }
 
 impl Part {
@@ -201,6 +222,11 @@ pub fn plain_text(parts: &[Part]) -> String {
             Part::Text { text } => text.as_str(),
             Part::Attachment { name, .. } => name.as_str(),
             Part::Html { .. } => continue,
+            // A card speaks for a message only when it has no words of its own.
+            Part::Embed { title, description, .. } if !parts.iter().any(|p| matches!(p, Part::Text { .. })) => {
+                if title.is_empty() { description.as_str() } else { title.as_str() }
+            }
+            Part::Embed { .. } => continue,
         };
         if !out.is_empty() && !piece.is_empty() {
             out.push('\n');

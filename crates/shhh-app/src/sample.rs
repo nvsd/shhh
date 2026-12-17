@@ -3,7 +3,7 @@
 
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind};
 
-use crate::model::{AccountView, Convo, File, Msg, MsgKind};
+use crate::model::{AccountView, Card, Convo, File, Msg, MsgKind};
 
 const MIN: u64 = 60;
 const HOUR: u64 = 3_600;
@@ -248,12 +248,39 @@ fn raw_messages(remote: &str, now: u64) -> Vec<Msg> {
             a.ai = true;
             a
         }],
-        "help" => vec![
-            m("h0", "mika", false, ago(40 * MIN), "has anyone hit the font cache bug on Linux?"),
-            m("h1", "lee", false, ago(30 * MIN), "clear ~/.cache/fontconfig and restart"),
-            m("h2", "You", true, ago(25 * MIN), "and check the app isn’t pinned to an old fc-cache"),
-            m("h3", "mika", false, ago(12 * MIN), "that was it, thanks both!"),
-        ],
+        "help" => {
+            let mut fix = m(
+                "h1",
+                "lee",
+                false,
+                ago(30 * MIN),
+                "clear the cache and restart:\n```sh\nrm -rf ~/.cache/fontconfig\nfc-cache -f\n```\n-# works on Fedora and Arch",
+            );
+            fix.reactions = vec![("👍".into(), 3, true)];
+            let mut mine = m("h2", "You", true, ago(25 * MIN), "and check the app isn’t pinned to an **old** `fc-cache` <:thinkies:1234567890>");
+            mine.quote = Some("lee: clear the cache and restart: rm -rf ~/.cache/fontconfig".into());
+            let mut link = m("h4", "lee", false, ago(14 * MIN), "upstream issue for it: https://github.com/anomalyco/rune/issues/412");
+            link.cards = vec![Card {
+                url: "https://github.com/anomalyco/rune/issues/412".into(),
+                title: "Font cache goes stale after a system update · Issue #412".into(),
+                description: "Text renders with **fallback glyphs** until the cache is rebuilt. Repro steps and a workaround inside.".into(),
+                site: "GitHub".into(),
+                color: Some(0x1f2328),
+                ..Card::default()
+            }];
+            let mut thanks = m("h3", "mika", false, ago(12 * MIN), "that was it, thanks both! <@2|lee> you're a ~~legend~~ *wizard*");
+            thanks.quote = Some("lee: upstream issue for it".into());
+            vec![
+                m("h0", "mika", false, ago(40 * MIN), "has anyone hit the __font cache__ bug on Linux? text goes *blurry* after updates"),
+                m("h0b", "mika", false, ago(40 * MIN - 20), "> Rune 0.4, Wayland, fractional scaling\n> same on X11"),
+                fix,
+                mine,
+                link,
+                thanks,
+                m("h5", "mika", false, ago(12 * MIN - 15), "🎉🔥"),
+                m("h6", "mika", false, ago(11 * MIN), "spoiler for friday: ||we're shipping the new renderer|| <t:1797800400:R>"),
+            ]
+        }
         "alexw" => vec![
             m("x0", "You", true, ago(3 * HOUR + 10 * MIN), "game night friday?"),
             m("x1", "alexw", false, ago(3 * HOUR), "sick, sending invites"),

@@ -148,13 +148,78 @@ pub fn to_thread(c: &Value, users: &mut Users) -> ThreadUpsert {
     }
 }
 
+/// `<@id>` and `<@!id>` become `<@id|Name>`, so the window can show a name without the user list.
+pub fn name_mentions(content: &str, users: &Users) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(i) = rest.find("<@") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 2..];
+        let body = tail.strip_prefix('!').unwrap_or(tail);
+        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && body[digits..].starts_with('>') {
+            let id = &body[..digits];
+            let name = users.display(id);
+            let name = if name.is_empty() { users.username(id).unwrap_or_default() } else { name };
+            if name.is_empty() {
+                out.push_str(&format!("<@{id}>"));
+            } else {
+                out.push_str(&format!("<@{id}|{}>", name.replace(['>', '|'], "")));
+            }
+            rest = &body[digits + 1..];
+        } else {
+            out.push_str("<@");
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A link preview or bot card. Gif and image previews of a link in the text keep only the picture.
+fn to_embed(e: &Value) -> Option<Part> {
+    let s = |v: &Value| v.as_str().unwrap_or_default().trim().to_owned();
+    let image = !e["image"].is_null() || !e["thumbnail"].is_null() || !e["video"].is_null();
+    let site = [s(&e["provider"]["name"]), s(&e["author"]["name"])].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+    let fields: Vec<(String, String)> = e["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| (s(&f["name"]), s(&f["value"])))
+        .filter(|(n, v)| !n.is_empty() || !v.is_empty())
+        .collect();
+    let title = s(&e["title"]);
+    let description = s(&e["description"]);
+    let footer = s(&e["footer"]["text"]);
+    let description = match (description.is_empty(), footer.is_empty()) {
+        (_, true) => description,
+        (true, false) => format!("-# {footer}"),
+        (false, false) => format!("{description}\n-# {footer}"),
+    };
+    if title.is_empty() && description.is_empty() && site.is_empty() && fields.is_empty() && !image {
+        return None;
+    }
+    Some(Part::Embed {
+        url: s(&e["url"]),
+        title,
+        description,
+        site,
+        color: e["color"].as_u64().map(|c| c as u32),
+        fields,
+        image,
+    })
+}
+
 pub fn to_message(m: &Value, users: &mut Users, historical: bool) -> MessageUpsert {
     users.learn(&m["author"]);
     let author = m["author"]["id"].as_str().unwrap_or_default().to_owned();
     let from_me = !users.me.is_empty() && author == users.me;
     let id = m["id"].as_str().unwrap_or_default().to_owned();
     let mut parts = Vec::new();
-    let content = m["content"].as_str().unwrap_or_default();
+    for u in m["mentions"].as_array().into_iter().flatten() {
+        users.learn(u);
+    }
+    let content = name_mentions(m["content"].as_str().unwrap_or_default(), users);
     if !content.is_empty() {
         parts.push(Part::text(content));
     } else if let Some(sticker) = m["sticker_items"][0]["name"].as_str() {
@@ -168,6 +233,11 @@ pub fn to_message(m: &Value, users: &mut Users, historical: bool) -> MessageUpse
             size: a["size"].as_u64().unwrap_or(0),
             sha256: None,
         });
+    }
+    for e in m["embeds"].as_array().into_iter().flatten() {
+        if let Some(p) = to_embed(e) {
+            parts.push(p);
+        }
     }
     let reactions = m["reactions"].as_array().map(|rs| {
         rs.iter()

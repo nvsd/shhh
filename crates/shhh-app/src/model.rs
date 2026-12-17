@@ -76,6 +76,8 @@ impl From<ThreadSummary> for Convo {
             };
             let who = if who.is_empty() { s.title.clone() } else { who };
             (who, s.title.clone(), clean_mail(&s.preview))
+        } else if s.channel == Channel::Discord {
+            (s.title.clone(), String::new(), crate::discord_md::plain(&s.preview))
         } else {
             (s.title.clone(), String::new(), s.preview.clone())
         };
@@ -205,6 +207,19 @@ impl File {
     }
 }
 
+/// A link preview or bot card under a message.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Card {
+    pub url: String,
+    pub title: String,
+    /// Discord markup.
+    pub description: String,
+    pub site: String,
+    pub color: Option<u32>,
+    pub fields: Vec<(String, String)>,
+    pub image: bool,
+}
+
 /// One message in the open conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
@@ -222,6 +237,8 @@ pub struct Msg {
     /// (emoji, count, mine)
     pub reactions: Vec<(String, usize, bool)>,
     pub files: Vec<File>,
+    /// Link previews and bot cards (Discord embeds).
+    pub cards: Vec<Card>,
     pub ai: bool,
     pub kind: MsgKind,
     /// An email's body as structure (paragraphs, lists, quotes, links), when it is mail.
@@ -244,6 +261,7 @@ impl Msg {
             quote: None,
             reactions: Vec::new(),
             files: Vec::new(),
+            cards: Vec::new(),
             ai: false,
             kind: MsgKind::Text,
             doc: None,
@@ -256,10 +274,13 @@ impl Msg {
     }
 
     pub fn from_stored(m: StoredMessage, all: &[StoredMessage]) -> Msg {
+        let discord = m.thread.split().and_then(|(a, _)| a.channel()) == Some(Channel::Discord);
         let quote = m.reply_to.as_ref().and_then(|r| {
             all.iter().find(|o| &o.remote_id == r).map(|o| {
                 let who = if o.from_me { "You".to_owned() } else { o.sender_name.clone() };
-                format!("{who}: {}", o.text.lines().next().unwrap_or(""))
+                let line = o.text.lines().next().unwrap_or("");
+                let line = if discord { crate::discord_md::plain(line) } else { line.to_owned() };
+                format!("{who}: {line}")
             })
         });
         let files = m
@@ -271,6 +292,22 @@ impl Msg {
                     size: *size,
                     image: mime.starts_with("image/"),
                     remote: remote.clone(),
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let cards = m
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Embed { url, title, description, site, color, fields, image } => Some(Card {
+                    url: url.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    site: site.clone(),
+                    color: *color,
+                    fields: fields.clone(),
+                    image: *image,
                 }),
                 _ => None,
             })
@@ -298,6 +335,7 @@ impl Msg {
             quote,
             reactions: m.reactions.iter().map(|r| (r.emoji.clone(), r.by.len(), false)).collect(),
             files,
+            cards,
             ai: m.ai,
             kind: MsgKind::Text,
             doc: None,

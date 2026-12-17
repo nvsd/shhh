@@ -15,6 +15,7 @@ use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind, now_unix};
 
 pub mod backend;
+pub mod discord_md;
 pub mod live;
 pub mod logs;
 pub mod mcp;
@@ -177,6 +178,8 @@ pub struct State {
     pub read_here: Option<ThreadId>,
     /// The first message that came in since you last looked: the "New" marker goes above it.
     pub fresh_from: Option<String>,
+    /// Discord messages whose spoilers were pressed open.
+    pub spoilers: std::collections::HashSet<String>,
     pub scope: Scope,
     pub scope_open: bool,
     pub searching: bool,
@@ -236,6 +239,7 @@ impl State {
             selected: None,
             read_here: None,
             fresh_from: None,
+            spoilers: Default::default(),
             scope: Scope::Inbox,
             scope_open: false,
             searching: false,

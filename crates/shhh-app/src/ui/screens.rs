@@ -320,13 +320,15 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         let extra = std::mem::take(&mut run);
         let first_of_run = extra.first().copied().unwrap_or(m);
         let prev = msgs.iter().position(|x| x.id == first_of_run.id).and_then(|p| p.checked_sub(1)).and_then(|p| msgs.get(p));
-        let first = prev.is_none_or(|p| !same(p, first_of_run) || time::day_key(p.sent_at) != d);
+        let first = prev.is_none_or(|p| !same(p, first_of_run) || time::day_key(p.sent_at) != d)
+            || s.fresh_from.as_deref() == Some(first_of_run.id.as_str());
         // Seven Years' Message: every run from someone else opens with their name and the time.
         let _ = group;
         let name = email || (first && !m.from_me);
         let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
         let quotes_open = s.quotes_open.contains(&m.id);
-        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open }));
+        let revealed = s.spoilers.contains(&m.id);
+        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open, revealed }));
     }
 
     let mut body = col().w_full().max_w(712.0).self_center().pt(8.0).pb(16.0).gap(16.0);
@@ -461,7 +463,7 @@ fn text_items<'a>(s: &'a State, c: &model::Convo, msgs: &'a [model::Msg], items:
         }
         if m.kind != model::MsgKind::Text {
             let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
-            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new(), quotes_open: false }));
+            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new(), quotes_open: false, revealed: false }));
             continue;
         }
         let joins = |a: &model::Msg, b: &model::Msg| {

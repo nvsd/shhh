@@ -885,6 +885,8 @@ pub struct MsgView<'a> {
     pub extra: Vec<&'a Msg>,
     /// An email's quoted history is unfolded.
     pub quotes_open: bool,
+    /// Discord spoilers pressed open.
+    pub revealed: bool,
 }
 
 /// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
@@ -972,6 +974,22 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
         MsgKind::Text if doc.is_some() => {
             c = c.child(mail_body(doc.unwrap(), &m.id, v.quotes_open, t));
         }
+        MsgKind::Text if v.channel == Channel::Discord => {
+            let dim = mine && (m.failed() || m.status == MessageStatus::Pending);
+            for (i, x) in v.extra.iter().copied().chain(std::iter::once(m)).enumerate() {
+                if x.text.is_empty() {
+                    continue;
+                }
+                let _ = dim;
+                let b = super::discord::body(x, v.revealed, t);
+                let b = if mine { b } else { b.w_full() };
+                c = c.child(if mine {
+                    el().key(format!("line{i}")).max_w_frac(0.8).px(16.0).py(8.0).radius(8.0).fill(t.bub).child(b)
+                } else {
+                    col().key(format!("line{i}")).w_full().max_w(560.0).child(b)
+                });
+            }
+        }
         MsgKind::Text => {
             let lines: Vec<String> = v.extra.iter().chain(std::iter::once(&m)).flat_map(|x| split_lines(x)).collect();
             for (i, line) in lines.iter().enumerate() {
@@ -1020,6 +1038,9 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                 .child(text(name.clone()).font(ty::UI_500).color(t.ink))
                 .child(text(time::size(*size)).font(ty::META_NUM).color(t.ink3))
         });
+    }
+    for (i, card) in m.cards.iter().enumerate() {
+        c = c.child(super::discord::card(card, format!("card{i}"), t));
     }
     if !m.reactions.is_empty() {
         let mut rr = row().gap(4.0).mt(2.0);

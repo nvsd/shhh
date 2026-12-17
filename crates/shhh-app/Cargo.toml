@@ -16,6 +16,8 @@ shhh-index.workspace = true
 # `tooling` keeps Rune's headless flags (`--snap`, `--list-scenes`, …) in release builds too:
 # without it only debug builds read them, and a release `shhh --list-scenes` opens a window.
 rune = { workspace = true, default-features = true, features = ["tooling"] }
+# Same revision as `rune`: brings the window forward when a second launch knocks.
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f20a4e3ec6ab1729db23ede1e30fa680e4575c6d" }
 shhh-sync = { workspace = true, features = ["sqlcipher"] }
 shhh-store.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

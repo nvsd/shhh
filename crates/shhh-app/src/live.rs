@@ -54,6 +54,8 @@ pub enum Cmd {
 /// What the backend sends back.
 #[derive(Debug)]
 pub enum Update {
+    /// Another launch of Shhh asked this window to come forward.
+    Show,
     Data { accounts: Vec<AccountView>, convos: Vec<Convo> },
     Messages { thread: ThreadId, msgs: Vec<Msg> },
     Hits { query: String, hits: Vec<Hit> },
@@ -215,6 +217,9 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     crate::mcp::listen(crate::ops::Ops::new(engine.clone()));
     // Tells shhh-cli the app is open, so it reports these accounts' states as live.
     let _presence = crate::presence::announce(&crate::backend::data_dir());
+    // A second launch knocks here instead of running its own engine.
+    let knock = Out { tx: out.tx.clone(), waker: out.waker.clone() };
+    crate::single::listen(&crate::backend::data_dir(), move || knock.send(Update::Show));
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;

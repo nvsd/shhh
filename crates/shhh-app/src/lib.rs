@@ -26,6 +26,7 @@ pub mod plain;
 pub mod presence;
 pub mod sample;
 pub mod sandbox;
+pub mod single;
 pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
@@ -1245,6 +1246,7 @@ impl State {
                 self.catch_up = Some(r.unwrap_or_else(|e| plain::plain(None, &e, plain::Context::App)))
             }
             U::Error(e) => self.error = Some(e),
+            U::Show => rune_notify::bring_to_front(),
             U::Started(id) => self.started(id, tx),
             U::Moved { from, to } => {
                 if let Some(m) = self.messages.remove(&from) {

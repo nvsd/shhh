@@ -300,7 +300,7 @@ pub mod connector {
 
         async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
             let now = crate::now_unix();
-            Ok(SendReceipt {
+            Ok(SendReceipt { thread: None,
                 remote_id: Some(format!("{}-sent-{}", out.thread, out.local_id)),
                 sent_at: now,
             })

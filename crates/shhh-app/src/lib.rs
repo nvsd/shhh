@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
-use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, now_unix};
+use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind, now_unix};
 
 pub mod backend;
 pub mod live;
@@ -676,6 +676,45 @@ impl State {
         }
     }
 
+    // ---- starting conversations -------------------------------------------------------------
+
+    /// A new conversation with `to` (an email address, a phone number) from `account`.
+    pub fn start_conversation(&mut self, account: AccountId, to: String, tx: &mut Tx) {
+        self.overlay = None;
+        if self.live.is_some() {
+            self.cmd(live::Cmd::Compose(account, vec![to]));
+            return;
+        }
+        let Some(channel) = self.account(&account).map(|a| a.channel) else { return };
+        let kind = if channel == Channel::Email { ThreadKind::EmailThread } else { ThreadKind::Direct };
+        let id = ThreadId::scoped(&account, &shhh_core::new_thread_id());
+        self.convos.push(Convo::started(id.clone(), account, channel, kind, &to, self.now));
+        self.started(id, tx);
+    }
+
+    /// A new chat with the assistant behind `account`, asking `text` right away when given.
+    pub fn new_chat(&mut self, account: AccountId, text: String, tx: &mut Tx) {
+        self.overlay = None;
+        if self.live.is_some() {
+            self.cmd(live::Cmd::NewChat(account, text));
+            return;
+        }
+        let id = ThreadId::scoped(&account, &shhh_core::local_id());
+        self.convos.push(Convo::started(id.clone(), account, Channel::Ai, ThreadKind::AiChat, "New chat", self.now));
+        self.started(id, tx);
+        if !text.trim().is_empty() {
+            self.draft.replace_text(text.trim());
+            self.send(tx);
+        }
+    }
+
+    /// Opens a conversation that was just started, ready to write in.
+    fn started(&mut self, id: ThreadId, tx: &mut Tx) {
+        self.scope = Scope::Inbox;
+        self.open(id, tx);
+        tx.focus("composer", false);
+    }
+
     // ---- overlays --------------------------------------------------------------------------
 
     pub fn open_palette(&mut self, new: bool, tx: &mut Tx) {
@@ -1088,6 +1127,15 @@ impl State {
             }
             U::CatchUp(r) => self.catch_up = Some(r.unwrap_or_else(|e| e)),
             U::Error(e) => self.error = Some(e),
+            U::Started(id) => self.started(id, tx),
+            U::Moved { from, to } => {
+                if let Some(m) = self.messages.remove(&from) {
+                    self.messages.entry(to.clone()).or_insert(m);
+                }
+                if self.selected.as_ref() == Some(&from) {
+                    self.selected = Some(to);
+                }
+            }
         }
     }
 }

@@ -274,6 +274,21 @@ pub fn local_id() -> String {
     (((ms.saturating_sub(DISCORD_EPOCH_MS)) << 22) | seq).to_string()
 }
 
+/// Remote ids of threads started here that the network doesn't know yet (a new email or text)
+/// begin with this. The first send creates the real thread; until then the outbox hands the
+/// connector [`Outgoing::recipients`](crate::Outgoing::recipients) to address it.
+pub const NEW_THREAD: &str = "new:";
+
+/// A fresh remote id for a thread that starts here.
+pub fn new_thread_id() -> String {
+    format!("{NEW_THREAD}{}", local_id())
+}
+
+/// Whether `remote` is a thread that starts here and hasn't reached the network yet.
+pub fn is_new_thread(remote: &str) -> bool {
+    remote.starts_with(NEW_THREAD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

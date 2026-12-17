@@ -823,7 +823,7 @@ impl Connector for AgentConnector {
                 }))
                 .await;
         });
-        Ok(SendReceipt { remote_id: None, sent_at: now_unix() })
+        Ok(SendReceipt { thread: None, remote_id: None, sent_at: now_unix() })
     }
 
     async fn backfill(

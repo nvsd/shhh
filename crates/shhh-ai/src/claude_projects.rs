@@ -884,7 +884,7 @@ async fn send_via_claude_cli(session_id: &str, body: &str) -> Result<SendReceipt
             stderr
         }));
     }
-    Ok(SendReceipt {
+    Ok(SendReceipt { thread: None,
         remote_id: None,
         sent_at: shhh_core::now_unix(),
     })
@@ -932,7 +932,7 @@ impl Connector for ClaudeProjectsConnector {
                         "Claude Projects blocked delivery: {reason}"
                     )));
                 }
-                SendReceipt {
+                SendReceipt { thread: None,
                     remote_id: Some(sent.message_id),
                     sent_at: sent
                         .created_at

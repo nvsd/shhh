@@ -462,13 +462,25 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 		Text           string `json:"text"`
 		TmpID          string `json:"tmp_id"`
 		ReplyTo        string `json:"reply_to"`
+		// Phone numbers for a conversation that doesn't exist yet (a new text from Shhh).
+		To []string `json:"to"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
 	c := h.need()
+	var conv *gmproto.Conversation
+	if len(p.To) > 0 {
+		var err error
+		if conv, err = h.startConversation(ctx, p.To); err != nil {
+			return nil, err
+		}
+		p.ConversationID = conv.GetConversationID()
+	}
 	h.mu.Lock()
-	conv := h.convs[p.ConversationID]
+	if conv == nil {
+		conv = h.convs[p.ConversationID]
+	}
 	h.mu.Unlock()
 	if conv == nil {
 		var err error
@@ -501,7 +513,32 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
 		return nil, fmt.Errorf("Google Messages refused the send (%s)", resp.GetStatus().String())
 	}
-	return map[string]any{"tmp_id": tmp}, nil
+	return map[string]any{"tmp_id": tmp, "conversation_id": p.ConversationID}, nil
+}
+
+// startConversation finds or creates the conversation with these numbers, and reports it
+// so Shhh has the thread before the first message's echo arrives.
+func (h *helper) startConversation(ctx context.Context, numbers []string) (*gmproto.Conversation, error) {
+	req := &gmproto.GetOrCreateConversationRequest{}
+	for _, n := range numbers {
+		req.Numbers = append(req.Numbers, &gmproto.ContactNumber{MysteriousInt: 2, Number: n, Number2: n})
+	}
+	c := h.need()
+	resp, err := c.GetOrCreateConversation(ctx, req)
+	if err == nil && resp.GetStatus() == gmproto.GetOrCreateConversationResponse_CREATE_RCS {
+		yes, name := true, ""
+		req.CreateRCSGroup, req.RCSGroupName = &yes, &name
+		resp, err = c.GetOrCreateConversation(ctx, req)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("couldn't start the conversation: %w", err)
+	}
+	conv := resp.GetConversation()
+	if conv.GetConversationID() == "" {
+		return nil, fmt.Errorf("Google Messages didn't start the conversation (%s)", resp.GetStatus().String())
+	}
+	h.conversation(conv)
+	return conv, nil
 }
 
 func (h *helper) backfill(ctx context.Context, params json.RawMessage) (any, error) {

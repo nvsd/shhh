@@ -809,7 +809,7 @@ impl Connector for GeminiWebConnector {
             }))
             .await?;
 
-        Ok(SendReceipt {
+        Ok(SendReceipt { thread: None,
             remote_id: reply.response_id.or(Some(out.local_id)),
             sent_at: now,
         })

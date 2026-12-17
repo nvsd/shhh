@@ -507,7 +507,33 @@ impl EngineHandle {
         kind: shhh_core::ThreadKind,
         title: &str,
     ) -> Result<ThreadId> {
-        let remote = shhh_core::local_id();
+        self.start(account, shhh_core::local_id(), kind, title, Vec::new()).await
+    }
+
+    /// Starts a conversation with `to` (email addresses, phone numbers) that the network
+    /// doesn't have yet. The first send creates it there, and the thread moves to the
+    /// network's id ([`Changes::moved`]).
+    pub async fn start_conversation(&self, account: &AccountId, to: &[String]) -> Result<ThreadId> {
+        let kind = match account.channel() {
+            Some(Channel::Email) => shhh_core::ThreadKind::EmailThread,
+            _ if to.len() > 1 => shhh_core::ThreadKind::Group,
+            _ => shhh_core::ThreadKind::Direct,
+        };
+        let people = to
+            .iter()
+            .map(|t| shhh_core::Participant { remote_id: t.clone(), name: t.clone(), handle: Some(t.clone()), ..Default::default() })
+            .collect();
+        self.start(account, shhh_core::new_thread_id(), kind, &to.join(", "), people).await
+    }
+
+    async fn start(
+        &self,
+        account: &AccountId,
+        remote: String,
+        kind: shhh_core::ThreadKind,
+        title: &str,
+        participants: Vec<shhh_core::Participant>,
+    ) -> Result<ThreadId> {
         let id = ThreadId::scoped(account, &remote);
         let t = title.to_owned();
         let env = Envelope {
@@ -516,6 +542,7 @@ impl EngineHandle {
                 remote_id: remote,
                 kind,
                 title: Some(t),
+                participants,
                 last_activity: Some(shhh_core::now_unix()),
                 ..Default::default()
             }),
@@ -526,6 +553,27 @@ impl EngineHandle {
         })
         .await??;
         Ok(id)
+    }
+
+    /// Removes a thread with no messages and no draft (a conversation started and left).
+    pub async fn drop_if_unused(&self, id: &ThreadId) -> Result<bool> {
+        let Some((account, remote)) = id.split() else { return Ok(false) };
+        let (id, remote) = (id.clone(), remote.to_owned());
+        let r = self
+            .write(move |s| {
+                let unused = s.messages(&id, None, 1).map(|m| m.is_empty()).unwrap_or(false)
+                    && s.draft(&id).ok().flatten().is_none_or(|(d, _)| d.trim().is_empty());
+                if !unused {
+                    return (Ok(false), Changes::default());
+                }
+                let env = Envelope { account, event: Event::ThreadGone { thread: remote } };
+                match s.apply(std::slice::from_ref(&env)) {
+                    Ok(ch) => (Ok(true), ch),
+                    Err(e) => (Err(e), Changes::default()),
+                }
+            })
+            .await??;
+        Ok(r)
     }
 
     /// Queues a message. It shows at once as pending; the outbox sends it.
@@ -911,10 +959,21 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
             let attempts = item.attempts + 1;
             let _ = engine
                 .write(move |s| {
+                    let mut ch = Changes::default();
                     let r = match result {
                         Ok(receipt) => s
                             .mark_sent(&local, receipt.remote_id.as_deref(), receipt.sent_at)
-                            .map(|_| ()),
+                            .and_then(|_| match &receipt.thread {
+                                // The first send of a thread started here made the real one.
+                                Some(remote) => s.adopt_thread(&thread, remote).map(|to| {
+                                    if let Some(to) = to {
+                                        ch.gone.insert(thread.clone());
+                                        ch.threads.insert(to.clone());
+                                        ch.moved.push((thread.clone(), to));
+                                    }
+                                }),
+                                None => Ok(()),
+                            }),
                         Err(ConnectorError::Transient(e))
                             if retries && attempts < MAX_AUTO_ATTEMPTS =>
                         {
@@ -928,7 +987,6 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
                     if let Err(e) = r {
                         tracing::error!(error = %e, "recording a send result failed");
                     }
-                    let mut ch = Changes::default();
                     ch.threads.insert(thread);
                     ((), ch)
                 })

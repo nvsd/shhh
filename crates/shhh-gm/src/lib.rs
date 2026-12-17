@@ -381,11 +381,18 @@ impl Connector for GmConnector {
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
-        self.helper()?
+        // A first text to a number: the helper finds or starts the conversation with it.
+        let new = shhh_core::is_new_thread(&out.thread);
+        if new && out.recipients.is_empty() {
+            return Err(ConnectorError::Fatal("No one to send this to".into()));
+        }
+        let v = self
+            .helper()?
             .call(
                 "send",
                 json!({
-                    "conversation_id": out.thread,
+                    "conversation_id": if new { "" } else { out.thread.as_str() },
+                    "to": if new { out.recipients.clone() } else { Vec::new() },
                     "text": out.body,
                     "tmp_id": out.local_id,
                     "reply_to": out.reply_to.unwrap_or_default(),
@@ -394,7 +401,11 @@ impl Connector for GmConnector {
             .await
             .map_err(ConnectorError::Transient)?;
         // The real id arrives with the echo, which carries our tmp id.
-        Ok(SendReceipt { remote_id: None, sent_at: shhh_core::now_unix() })
+        Ok(SendReceipt {
+            thread: if new { v["conversation_id"].as_str().filter(|c| !c.is_empty()).map(str::to_owned) } else { None },
+            remote_id: None,
+            sent_at: shhh_core::now_unix(),
+        })
     }
 
     async fn mark_read(&self, thread: &str, up_to: &str) -> Result<(), ConnectorError> {

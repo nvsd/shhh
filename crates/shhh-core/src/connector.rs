@@ -79,6 +79,10 @@ pub struct SendReceipt {
     pub remote_id: Option<String>,
     /// Unix seconds.
     pub sent_at: u64,
+    /// The network's id for the thread the message went into, when the send started it (a
+    /// first email to someone, a first text to a number). The engine moves the local thread
+    /// there.
+    pub thread: Option<String>,
 }
 
 /// A page of older messages.

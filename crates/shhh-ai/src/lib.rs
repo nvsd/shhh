@@ -326,7 +326,7 @@ impl Connector for AiConnector {
                 ..Default::default()
             }))
             .await?;
-        Ok(SendReceipt { remote_id: Some(out.local_id), sent_at: now })
+        Ok(SendReceipt { thread: None, remote_id: Some(out.local_id), sent_at: now })
     }
 }
 

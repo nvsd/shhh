@@ -51,9 +51,18 @@ impl Connector for TestConnector {
         if n == 0 {
             return Err(ConnectorError::Transient("flaky".into()));
         }
+        if shhh_core::is_new_thread(&out.thread) {
+            // A first message to someone: the network makes the thread.
+            assert_eq!(out.recipients, vec!["u9".to_string()]);
+            return Ok(SendReceipt {
+                thread: Some("dm9".into()),
+                remote_id: Some(format!("sent-{}", out.local_id)),
+                sent_at: 3000,
+            });
+        }
         assert_eq!(out.thread, "dm1");
         assert_eq!(out.recipients, vec!["u1".to_string()]);
-        Ok(SendReceipt {
+        Ok(SendReceipt { thread: None,
             remote_id: Some(format!("sent-{}", out.local_id)),
             sent_at: 2000,
         })
@@ -206,6 +215,33 @@ async fn sign_in_sync_send_retry_and_backfill() {
         engine.query({ let t = thread.clone(); move |s| s.thread(&t).unwrap().unwrap().unread }).await,
         0
     );
+
+    // A conversation started here moves to the network's thread on its first send.
+    let started = engine.start_conversation(&account, &["u9".to_string()]).await.unwrap();
+    assert!(shhh_core::is_new_thread(started.split().unwrap().1));
+    let mut changes = engine.subscribe();
+    engine.send(&started, "hi Lin", None).await.unwrap();
+    let real = ThreadId::scoped(&account, "dm9");
+    let r = real.clone();
+    let msgs = wait_for(&engine, move |s| {
+        s.messages(&r, None, 10).ok().filter(|m| m.iter().any(|m| m.status == MessageStatus::Sent))
+    })
+    .await;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].text, "hi Lin");
+    let st = started.clone();
+    assert!(engine.query(move |s| s.thread(&st).unwrap()).await.is_none(), "the local thread is gone");
+    let moved = loop {
+        let ch = tokio::time::timeout(Duration::from_secs(5), changes.recv()).await.unwrap().unwrap();
+        if !ch.moved.is_empty() {
+            break ch.moved.clone();
+        }
+    };
+    assert_eq!(moved, vec![(started.clone(), real.clone())]);
+    // A started conversation left with nothing in it goes away.
+    let empty = engine.start_conversation(&account, &["u10".to_string()]).await.unwrap();
+    assert!(engine.drop_if_unused(&empty).await.unwrap());
+    assert!(!engine.drop_if_unused(&real).await.unwrap());
 
     engine.remove_account(&account, true).await.unwrap();
     assert!(secrets.get(account.as_str()).unwrap().is_none());

@@ -476,11 +476,17 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
 #[derive(Clone)]
 enum Pal {
     Open(shhh_core::ThreadId),
+    /// A new email or text: from this account, to this address or number.
+    Start(shhh_core::AccountId, String),
+    /// A new AI chat, asking this when it isn't empty.
+    Chat(shhh_core::AccountId, String),
     New,
     CatchUp,
     Hold,
     Draft,
     Settings,
+    /// No account can reach what was typed: add one.
+    Connect,
 }
 
 fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
@@ -505,6 +511,38 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
         tall: true,
         ..OptionItem::default()
     };
+    // A typed address or number starts a conversation, from each account that can reach it.
+    let raw = s.palette.text.trim();
+    let to = model::as_email(raw).map(|a| (a, true)).or_else(|| model::as_phone(raw).map(|n| (n, false)));
+    if let Some((addr, email)) = &to {
+        let from: Vec<&model::AccountView> = s
+            .accounts
+            .iter()
+            .filter(|a| if *email { a.channel == Channel::Email } else { matches!(a.channel, Channel::GoogleMessages | Channel::GoogleFi) })
+            .collect();
+        let shown = if *email { addr.clone() } else { raw.to_owned() };
+        for a in &from {
+            out.push((
+                "New".to_owned(),
+                OptionItem {
+                    label: format!("{} {shown}", if *email { "Email" } else { "Text" }),
+                    channel: Some(Brand::of(a.channel, a.id.as_str())),
+                    sub: if from.len() > 1 { format!("from {}", if a.handle.is_empty() { &a.label } else { &a.handle }) } else { String::new() },
+                    tall: true,
+                    ..OptionItem::default()
+                },
+                Pal::Start(a.id.clone(), addr.clone()),
+            ));
+        }
+        if from.is_empty() {
+            let what = if *email { "Connect Gmail to email" } else { "Connect Google Messages to text" };
+            out.push((
+                "New".to_owned(),
+                OptionItem { label: format!("{what} {shown}"), glyph: Some(Glyph::Plus), tall: true, ..OptionItem::default() },
+                Pal::Connect,
+            ));
+        }
+    }
     let mut convos: Vec<&model::Convo> = s
         .convos
         .iter()
@@ -513,6 +551,12 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
                 || c.title.to_lowercase().contains(&q)
                 || c.subtitle.to_lowercase().contains(&q)
                 || c.subject.to_lowercase().contains(&q)
+                // A typed number finds its conversation however the number is written there.
+                || matches!(&to, Some((n, false)) if {
+                    let d: String = c.subtitle.chars().filter(char::is_ascii_digit).collect();
+                    let n = n.trim_start_matches('+');
+                    d.len() >= 7 && (d.ends_with(n) || n.ends_with(&d))
+                })
         })
         .filter(|c| !new || c.kind != ThreadKind::Channel)
         .collect();
@@ -520,6 +564,23 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     let group = if new { "Conversations" } else if q.is_empty() { "Recent" } else { "Conversations" };
     for c in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
         out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
+    }
+    // New AI chats: plain, or asking what was typed.
+    if new && to.is_none() {
+        for a in s.accounts.iter().filter(|a| a.channel == Channel::Ai) {
+            let Some(name) = model::chat_name(&a.id) else { continue };
+            let names_it = !q.is_empty() && name.to_lowercase().starts_with(&q);
+            let (label, sub, ask) = if q.is_empty() || names_it {
+                (format!("New chat with {name}"), String::new(), String::new())
+            } else {
+                (format!("Ask {name}"), raw.to_owned(), raw.to_owned())
+            };
+            out.push((
+                "AI".to_owned(),
+                OptionItem { label, channel: Some(Brand::of(Channel::Ai, a.id.as_str())), sub, tall: true, ..OptionItem::default() },
+                Pal::Chat(a.id.clone(), ask),
+            ));
+        }
     }
     if !new {
         // Catch up always shows: without an AI it opens "Connect AI" instead.
@@ -548,6 +609,9 @@ fn run_pal(s: &mut State, p: Pal, tx: &mut Tx) {
             tx.focus("composer", false);
         }
         Pal::New => s.open_palette(true, tx),
+        Pal::Start(account, to) => s.start_conversation(account, to, tx),
+        Pal::Chat(account, text) => s.new_chat(account, text, tx),
+        Pal::Connect => s.connect(tx),
         Pal::CatchUp => s.catch_up(tx),
         Pal::Hold => s.toggle_hold(),
         Pal::Draft => s.ai_draft(tx),
@@ -561,7 +625,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
     let field = text_input(&s.palette, ty::HEAD_400)
         .key("palette/input")
         .label(if new { "Who to message" } else { "Jump to a conversation, or run a command" })
-        .placeholder(if new { "Who to message" } else { "Jump to a conversation, or run a command" }, t.ink3)
+        .placeholder(if new { "A name, email or phone number" } else { "Jump to a conversation, or run a command" }, t.ink3)
         .color(t.ink)
         .caret_color(t.ink)
         .single_line()

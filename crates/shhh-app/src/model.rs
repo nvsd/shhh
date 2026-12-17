@@ -502,3 +502,83 @@ mod mail_tests {
         assert_eq!(clean_mail(raw), "Not a fan? Unsubscribe");
     }
 }
+
+// ---- starting conversations -----------------------------------------------------------------
+
+/// `q` as one email address (`someone@example.com`), lowercased.
+pub fn as_email(q: &str) -> Option<String> {
+    let q = q.trim().trim_start_matches("mailto:");
+    let (local, domain) = q.split_once('@')?;
+    let ok = !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !q.chars().any(|c| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"'));
+    ok.then(|| q.to_lowercase())
+}
+
+/// `q` as a phone number: what goes to the network (digits, with a leading `+` when typed).
+pub fn as_phone(q: &str) -> Option<String> {
+    let q = q.trim();
+    if q.is_empty() || !q.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' ')) {
+        return None;
+    }
+    if q.rfind('+').is_some_and(|i| i > 0) {
+        return None;
+    }
+    let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+    (7..=15).contains(&digits.len()).then(|| if q.starts_with('+') { format!("+{digits}") } else { digits })
+}
+
+/// The assistant an AI account starts new chats with, when it can ("Claude").
+pub fn chat_name(account: &AccountId) -> Option<&'static str> {
+    let (_, who) = account.as_str().split_once(':')?;
+    shhh_ai::Provider::from_key(who).map(|p| p.name())
+}
+
+impl Convo {
+    /// A conversation started here, before the backend has it (the sample inbox).
+    pub fn started(id: ThreadId, account: AccountId, channel: Channel, kind: ThreadKind, title: &str, now: u64) -> Convo {
+        Convo {
+            id,
+            account,
+            channel,
+            kind,
+            title: title.to_owned(),
+            subtitle: String::new(),
+            unread: 0,
+            pinned: false,
+            muted: false,
+            archived: false,
+            last_activity: now,
+            preview: String::new(),
+            preview_from_me: false,
+            preview_who: String::new(),
+            subject: String::new(),
+            draft: None,
+            failed: false,
+            private: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn reads_addresses_and_numbers() {
+        assert_eq!(as_email(" Ada@Example.com ").as_deref(), Some("ada@example.com"));
+        assert_eq!(as_email("ada@example"), None);
+        assert_eq!(as_email("ada smith@example.com"), None);
+        assert_eq!(as_email("@example.com"), None);
+        assert_eq!(as_phone("(555) 013-2290").as_deref(), Some("5550132290"));
+        assert_eq!(as_phone("+1 555 013 2290").as_deref(), Some("+15550132290"));
+        assert_eq!(as_phone("555"), None);
+        assert_eq!(as_phone("5+55 013 2290"), None);
+        assert_eq!(as_phone("jordan"), None);
+        assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude")), Some("Claude"));
+        assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude-code")), None);
+    }
+}

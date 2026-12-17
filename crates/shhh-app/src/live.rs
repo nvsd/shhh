@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use rune::Waker;
-use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId};
+use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId, ThreadKind};
 use shhh_store::InboxQuery;
 use shhh_sync::{EngineHandle, LoginFlow};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -31,6 +31,10 @@ pub enum Cmd {
     Archive(ThreadId, bool),
     /// The composer's text, kept with its conversation (`true`: AI wrote it).
     Draft(ThreadId, String, bool),
+    /// A new conversation with these addresses or numbers on this account.
+    Compose(AccountId, Vec<String>),
+    /// A new AI chat, sending `text` when there is some.
+    NewChat(AccountId, String),
     Search(String),
     Summarize(ThreadId),
     AiDraft(ThreadId),
@@ -55,6 +59,10 @@ pub enum Update {
     Summary { thread: ThreadId, result: Result<String, String> },
     Draft { thread: ThreadId, result: Result<String, String> },
     CatchUp(Result<String, String>),
+    /// A conversation started from New message is ready: open it.
+    Started(ThreadId),
+    /// A conversation started here now lives under the network's id.
+    Moved { from: ThreadId, to: ThreadId },
     Error(String),
 }
 
@@ -185,6 +193,12 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             c = changes.recv() => {
                 match c {
                     Ok(ch) => {
+                        for (from, to) in &ch.moved {
+                            if open.as_ref() == Some(from) {
+                                open = Some(to.clone());
+                            }
+                            out.send(Update::Moved { from: from.clone(), to: to.clone() });
+                        }
                         if let Some(t) = &open && (ch.threads.contains(t) || ch.gone.contains(t)) {
                             messages(&engine, t, &out).await;
                             // The open conversation stays read while new messages arrive.
@@ -209,7 +223,13 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                 let o = out.clone();
                 let r: Result<(), String> = match c {
                     Cmd::Open(t) => {
-                        open = Some(t.clone());
+                        // A conversation started here and left with nothing written goes away.
+                        if let Some(prev) = open.replace(t.clone())
+                            && prev != t
+                            && prev.split().is_some_and(|(_, r)| shhh_core::is_new_thread(r))
+                        {
+                            let _ = e.drop_if_unused(&prev).await;
+                        }
                         messages(&e, &t, &o).await;
                         let _ = e.backfill(&t, 50).await;
                         e.mark_read(&t).await.map_err(err)
@@ -223,6 +243,23 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Cmd::Mute(t, v) => e.set_muted(&t, v).await.map_err(err),
                     Cmd::Archive(t, v) => e.set_archived(&t, v).await.map_err(err),
                     Cmd::Draft(t, body, ai) => e.set_draft(&t, &body, ai).await.map_err(err),
+                    Cmd::Compose(account, to) => match e.start_conversation(&account, &to).await {
+                        Ok(t) => {
+                            snapshot(&e, &o, &mut last).await;
+                            o.send(Update::Started(t));
+                            Ok(())
+                        }
+                        Err(x) => Err(format!("Couldn't start the conversation: {x}")),
+                    },
+                    Cmd::NewChat(account, text) => match e.start_thread(&account, ThreadKind::AiChat, shhh_ai::NEW_CHAT_TITLE).await {
+                        Ok(t) => {
+                            let sent = if text.trim().is_empty() { Ok(()) } else { e.send(&t, text.trim(), None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")) };
+                            snapshot(&e, &o, &mut last).await;
+                            o.send(Update::Started(t));
+                            sent
+                        }
+                        Err(x) => Err(format!("Couldn't start a chat: {x}")),
+                    },
                     Cmd::Search(q) => {
                         tokio::spawn(async move {
                             let query = q.clone();

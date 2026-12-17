@@ -565,7 +565,9 @@ impl Connector for GmailConnector {
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
-        let thread = self.thread(&out.thread, "metadata").await.ok();
+        // A first email to someone: there is no Gmail thread yet, and the send makes one.
+        let new = shhh_core::is_new_thread(&out.thread);
+        let thread = if new { None } else { self.thread(&out.thread, "metadata").await.ok() };
         let last = thread.as_ref().and_then(|t| {
             t.messages.iter().rev().find(|m| !m.label_ids.iter().any(|l| l == "DRAFT"))
         });
@@ -578,7 +580,7 @@ impl Connector for GmailConnector {
             &self.name,
             last,
             &fallback,
-            &out.thread_title,
+            if new { "" } else { &out.thread_title },
             &out.body,
             &out.local_id,
         );
@@ -591,6 +593,7 @@ impl Connector for GmailConnector {
             .await?;
         self.wake.notify_one();
         Ok(SendReceipt {
+            thread: if new { v["threadId"].as_str().map(str::to_owned) } else { None },
             remote_id: v["id"].as_str().map(str::to_owned),
             sent_at: shhh_core::now_unix(),
         })

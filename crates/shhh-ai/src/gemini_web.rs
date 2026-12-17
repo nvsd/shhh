@@ -263,7 +263,22 @@ impl GeminiWebClient {
     pub async fn list_conversations(&self, limit: u32) -> Result<Vec<GeminiConversation>, ConnectorError> {
         let payload = json!([limit.clamp(1, 100), Value::Null, [0, Value::Null, 1]]);
         let inner = self.batch_execute("MaZiqc", &payload).await?;
-        Ok(parse_conversation_list(&inner))
+        let list = parse_conversation_list(&inner);
+        if list.is_empty() {
+            // Shape only, never content: enough to see if Gemini moved the list.
+            let shape: Vec<&str> = inner
+                .as_array()
+                .map(|a| a.iter().map(|v| match v {
+                    Value::Null => "null",
+                    Value::Array(_) => "array",
+                    Value::String(_) => "string",
+                    Value::Number(_) => "number",
+                    _ => "other",
+                }).collect())
+                .unwrap_or_default();
+            tracing::warn!(?shape, "Gemini's chat list came back empty");
+        }
+        Ok(list)
     }
 
     /// Reads turns for one conversation via `hNvQHb`.
@@ -412,7 +427,13 @@ pub fn parse_batchexecute(text: &str, rpc_id: &str) -> Result<Value, ConnectorEr
                 return serde_json::from_str(inner_str)
                     .map_err(|e| ConnectorError::fatal(format!("Malformed {rpc_id} payload: {e}")));
             }
-            return Err(ConnectorError::fatal(format!("Empty {rpc_id} response from Gemini")));
+            // No payload: Gemini refused, with a gRPC status code in slot 5 ([16] = signed out).
+            let code = arr.get(5).and_then(|c| c.get(0)).and_then(Value::as_i64);
+            return Err(match code {
+                Some(16) => ConnectorError::NeedsSignIn("Gemini wants you to sign in again.".into()),
+                Some(c) => ConnectorError::fatal(format!("Gemini refused {rpc_id} (status {c})")),
+                None => ConnectorError::fatal(format!("Empty {rpc_id} response from Gemini")),
+            });
         }
     }
     Err(ConnectorError::fatal(format!("No {rpc_id} frame in Gemini response")))

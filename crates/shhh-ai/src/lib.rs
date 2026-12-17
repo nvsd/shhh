@@ -113,7 +113,8 @@ impl ConnectorFactory for AiFactory {
         }
         // Existing chats read from the provider's website (`ai:chatgpt-web`).
         if raw["web"].as_str() == Some(web_chats::CHATGPT_KEY) {
-            return Ok(Arc::new(web_chats::ChatGptConnector::new(init.sink)));
+            let session = web_chats::session_cookies(&raw);
+            return Ok(Arc::new(web_chats::ChatGptConnector::new(init.sink).with_session(session)));
         }
         let secret: AiSecret = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Add the key again".into()))?;

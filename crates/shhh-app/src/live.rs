@@ -416,6 +416,8 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
     let mut answer: Option<LoginInput> = None;
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
     let mut web: Option<shhh_sync::web_window::WebWindow> = None;
+    // A session picked up from the person's browser, set in the window if a later step needs it.
+    let mut picked: Vec<(String, String, String)> = Vec::new();
     loop {
         let step = flow.next(answer.take()).await;
         match &step {
@@ -425,9 +427,35 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
             }
             LoginStep::WebSignIn { url, cookies, extract_js, visible } => {
                 out.send(Update::Login(step.clone()));
+                // Cookies alone come from the person's own browser, where they're likely
+                // signed in already; the built-in window is the fallback.
+                if extract_js.is_none() && !cookies.is_empty() {
+                    let cookies_wanted = cookies.clone();
+                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
+                        Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
+                            tracing::info!(%browser, "picked up a browser session");
+                            for (name, value) in &cookies {
+                                let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+                                if let Some(w) = cookies_wanted.iter().find(|w| w.name == *name || w.name.trim_end_matches('*') == base) {
+                                    picked.push((name.clone(), value.clone(), w.domain.clone()));
+                                }
+                            }
+                            answer = Some(LoginInput::Cookies(cookies));
+                            continue;
+                        }
+                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
+                        Err(reason) => {
+                            out.send(Update::Login(LoginStep::Failed { reason }));
+                            return;
+                        }
+                    }
+                }
                 if web.is_none() {
                     match shhh_sync::web_window::WebWindow::open() {
-                        Ok(w) => web = Some(w),
+                        Ok(mut w) => {
+                            w.set_session(std::mem::take(&mut picked));
+                            web = Some(w);
+                        }
                         Err(reason) => {
                             out.send(Update::Login(LoginStep::Failed { reason }));
                             return;

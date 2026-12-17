@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 /// Default GitHub Releases API endpoint for `nvsd/shhh`.
 pub const DEFAULT_UPDATE_URL: &str = "https://api.github.com/repos/nvsd/shhh/releases/latest";
 const DEFAULT_INTERVAL_SECS: u64 = 300;
-const BINARIES: &[&str] = &["shhh", "shhh-cli", "shhh-web", "shhh-gm"];
+const BINARIES: &[&str] = &["shhh", "shhh-cli", "shhh-web", "shhh-gm", "shhh-auth"];
 
 /// Persisted updater state in `<data_dir>/update-state.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod browser_sign_in;
 pub mod oauth;
 pub mod web_window;
 

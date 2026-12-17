@@ -76,10 +76,6 @@ impl ClaudeCodeCreds {
     }
 }
 
-/// Tokens this process already refreshed, keyed by the refresh token Claude Code has stored.
-/// Shared by every [`ClaudeProjectsClient`] so one stored token is refreshed only once.
-static REFRESHED: std::sync::LazyLock<Mutex<HashMap<String, ClaudeCodeCreds>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// How credentials are obtained (abstracted so tests can inject static credentials).
 #[async_trait]
@@ -353,6 +349,9 @@ pub struct SendMessageResponse {
 
 // ── HTTP client ─────────────────────────────────────────────────────────────────────────────
 
+/// What to do when Claude Code's sign-in has run out.
+pub const CLAUDE_CODE_EXPIRED: &str = "Claude Code's sign-in on this computer has expired. Open Terminal and run `claude` once; then choose Sign in again here.";
+
 pub struct ClaudeProjectsClient {
     http: reqwest::Client,
     api_base: String,
@@ -392,73 +391,14 @@ impl ClaudeProjectsClient {
             return Ok(c.clone());
         }
 
-        // Re-read from local store first in case `claude` already refreshed it.
-        let mut creds = self.creds_provider.load().await?;
-        if creds.is_expiring(now_ms)
-            && let Some(rt) = creds.refresh_token.clone()
-        {
-            // One refresh per stored token for the whole process: the sign-in probe and the
-            // connector (and any restart) each build their own client, and without this each
-            // refreshed the same token again.
-            let mut refreshed = REFRESHED.lock().await;
-            if let Some(r) = refreshed.get(&rt).filter(|r| !r.is_expiring(now_ms)) {
-                creds.access_token = r.access_token.clone();
-                creds.refresh_token = r.refresh_token.clone();
-                creds.expires_at_ms = r.expires_at_ms;
-            } else {
-                match self.refresh_token(&rt, &creds.client_id).await {
-                    Ok((new_access, new_refresh, expires_in)) => {
-                        creds.access_token = new_access;
-                        if let Some(r) = new_refresh {
-                            creds.refresh_token = Some(r);
-                        }
-                        creds.expires_at_ms = expires_in.map(|s| now_ms.saturating_add(s * 1000));
-                        refreshed.insert(rt, creds.clone());
-                    }
-                    Err(e) => {
-                        warn!("claude-projects token refresh failed: {e}");
-                    }
-                }
-            }
+        // Always Claude Code's own current token. Shhh never refreshes it: refreshing rotates the
+        // refresh token, which signs Claude Code itself out on this computer.
+        let creds = self.creds_provider.load().await?;
+        if creds.is_expiring(now_ms) {
+            return Err(ConnectorError::NeedsSignIn(CLAUDE_CODE_EXPIRED.into()));
         }
         *guard = Some(creds.clone());
         Ok(creds)
-    }
-
-    async fn refresh_token(
-        &self,
-        refresh_token: &str,
-        client_id: &str,
-    ) -> Result<(String, Option<String>, Option<u64>), ConnectorError> {
-        let resp = self
-            .http
-            .post(&self.oauth_token_url)
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .json(&json!({
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": client_id,
-            }))
-            .send()
-            .await
-            .map_err(ConnectorError::transient)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(ConnectorError::transient)?;
-        if !status.is_success() {
-            return Err(ConnectorError::NeedsSignIn(format!(
-                "Claude Code sign-in expired (HTTP {}). Run `claude` to refresh.",
-                status.as_u16()
-            )));
-        }
-        let v: Value = serde_json::from_str(&body).map_err(ConnectorError::fatal)?;
-        let access = v["access_token"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ConnectorError::fatal("OAuth refresh returned no access_token"))?
-            .to_owned();
-        let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let expires_in = v["expires_in"].as_u64();
-        Ok((access, refresh, expires_in))
     }
 
     fn apply_headers(
@@ -504,7 +444,7 @@ impl ClaudeProjectsClient {
             });
         }
         Err(ConnectorError::NeedsSignIn(
-            "Claude Code sign-in expired. Run `claude` and `/login`, then try again.".into(),
+            CLAUDE_CODE_EXPIRED.into(),
         ))
     }
 
@@ -627,7 +567,7 @@ fn api_error(status: reqwest::StatusCode, body: &str) -> ConnectorError {
     let resource = v["error"]["resource"].as_str().unwrap_or("");
     match status.as_u16() {
         401 => ConnectorError::NeedsSignIn(format!(
-            "Claude Code sign-in expired ({msg}). Run `claude` to refresh."
+            "{CLAUDE_CODE_EXPIRED} ({msg})"
         )),
         403 if resource == "untrusted_device" => ConnectorError::NeedsSignIn(
             "Your organization requires Trusted Devices for Claude Projects. Open `claude` once to enroll this machine."

@@ -9,6 +9,7 @@ GM="$ROOT/target/release/shhh-gm"
 ICNS="$ROOT/crates/shhh-app/assets/icon/AppIcon.icns"
 
 WEB="$ROOT/target/release/shhh-web"
+AUTH="$ROOT/target/release/shhh-auth"
 
 # Always rebuild, so the bundle never ships stale binaries (cargo skips what's up to date).
 echo "Building release binaries..."
@@ -56,6 +57,8 @@ cp "$BIN" "$APP/Contents/MacOS/shhh"
 [[ -x "$CLI" ]] && cp "$CLI" "$APP/Contents/MacOS/shhh-cli"
 [[ -x "$GM" ]] && cp "$GM" "$APP/Contents/MacOS/shhh-gm"
 cp "$WEB" "$APP/Contents/MacOS/shhh-web"
+# The sign-in keeper. A copy that is already running keeps running (and keeps everyone signed in).
+cp "$AUTH" "$APP/Contents/MacOS/shhh-auth"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

@@ -835,7 +835,16 @@ impl State {
     /// Signs one account in again. Claude Code and Codex have nothing to sign in to: they're
     /// added again straight away.
     pub fn sign_in_account(&mut self, id: &AccountId, tx: &mut Tx) {
-        if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
+        // AI accounts that read a website (or Claude Code) go straight back to that sign-in.
+        let web = match id.as_str().strip_prefix("ai:") {
+            Some("claude-projects") => Some("claude-projects"),
+            Some("gemini-ultra") => Some("gemini-ultra"),
+            Some("chatgpt-web") => Some("chatgpt-web"),
+            _ => None,
+        };
+        if let Some(v) = web {
+            self.begin_login(Channel::Ai, Some(v), tx);
+        } else if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
             self.begin_login(Channel::Ai, Some(a.key()), tx);
         } else if let Some(c) = id.channel() {
             self.sign_in(c, tx);
@@ -874,7 +883,8 @@ impl State {
                 Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c }
             }
             (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
-            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini Ultra".into() },
+            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini".into() },
+            (Channel::Ai, Some("chatgpt-web")) => Connect::Waiting { who: "ChatGPT".into() },
             (Channel::Ai, Some(k)) if shhh_ai::agents::Agent::from_key(k).is_some() => {
                 Connect::Waiting { who: shhh_ai::agents::Agent::from_key(k).map_or("", |a| a.name()).into() }
             }

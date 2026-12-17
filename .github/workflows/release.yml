@@ -56,7 +56,7 @@ jobs:
         run: |
           cargo build --release --workspace
           mkdir -p dist/bin
-          for b in shhh shhh-cli shhh-web shhh-gm; do
+          for b in shhh shhh-cli shhh-web shhh-gm shhh-auth; do
             [ -x "target/release/$b" ] && cp "target/release/$b" dist/bin/
           done
           tar -czf dist/shhh-linux-x86_64.tar.gz -C dist/bin .

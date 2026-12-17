@@ -938,7 +938,7 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
         }
         Connect::Waiting { who } => sheet("connect", "Finish in your browser", t)
             .child(row().gap(10.0).center_y().child(waiting_dots(t)).child(text(format!("Waiting for {who}")).font(ty::SM_500).color(t.ink2)))
-            .child(words(&format!("Approve Shhh in the {who} window that just opened. This closes by itself."), t))
+            .child(words(&format!("If you're already signed in to {who} in your browser, this takes a moment. Otherwise finish signing in there; this closes by itself."), t))
             .child(actions().child(cancel())),
         Connect::DiscordRisk => sheet("connect", "Before you connect Discord", t)
             .child(words("Discord does not officially allow third-party apps on personal accounts, and your account could be restricted.", t))
@@ -965,7 +965,7 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
             sheet("connect", "Connect Google", t)
         } else {
             sheet("connect", "Connect AI", t)
-            .child(words("Bring in the chats you already have. You sign in on the site itself, and Shhh keeps no password.", t))
+            .child(words("Bring in the chats you already have. Shhh uses the session in your own browser, or opens the site there so you can sign in. It never sees a password.", t))
                 .child(
                 col()
                     .w_full()

@@ -224,6 +224,21 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             LoginStep::WebSignIn { url, cookies, extract_js, visible }
                 if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
             {
+                if extract_js.is_none() && !cookies.is_empty() {
+                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, |b| {
+                        if !json {
+                            println!("Sign in at {url} in {}; Shhh picks it up from there…", b.as_deref().unwrap_or("your browser"));
+                        }
+                    })
+                    .await?;
+                    if let shhh_sync::browser_sign_in::Outcome::Found { browser, cookies } = found {
+                        if !json {
+                            println!("Using your {browser} session.");
+                        }
+                        input = Some(LoginInput::Cookies(cookies));
+                        continue;
+                    }
+                }
                 if web.is_none() {
                     web = Some(shhh_app::web_window::WebWindow::open()?);
                     if !json {

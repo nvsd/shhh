@@ -1,7 +1,9 @@
 //! Your existing ChatGPT chats, read the way chatgpt.com's own page reads them.
 //!
-//! Signing in happens in Shhh's web window (`shhh-web`) on chatgpt.com itself; the site's
-//! session stays in that window's storage, and Shhh keeps no token. The connector keeps a hidden
+//! Signing in picks up the chatgpt.com session from the person's own browser (opening
+//! chatgpt.com there when they aren't signed in yet); the session cookie is kept in the keychain
+//! with the account. Where browsers can't be read, Shhh's web window (`shhh-web`) is the
+//! fallback, and its own storage holds the session. The connector keeps a hidden
 //! web window on chatgpt.com and, every minute, runs a small script there that asks the site's
 //! own endpoints (`/api/auth/session`, `/backend-api/conversations`, `/backend-api/conversation/<id>`)
 //! for what changed. Running inside the site's own page means the same cookies, the same
@@ -29,18 +31,6 @@ const HOME: &str = "https://chatgpt.com/";
 const POLL: Duration = Duration::from_secs(60);
 /// Chats fetched in full on the first look; the rest arrive as they change.
 const FIRST_CHATS: usize = 40;
-
-/// Waits on chatgpt.com until the person is signed in, then says who they are.
-const SIGN_IN_JS: &str = r#"(async () => {
-  if (location.hostname !== "chatgpt.com") return new Promise(() => {});
-  for (;;) {
-    try {
-      const s = await fetch("/api/auth/session", { credentials: "include" }).then(r => r.json());
-      if (s && s.accessToken) return { email: s.user?.email || "", name: s.user?.name || "" };
-    } catch (e) {}
-    await new Promise(r => setTimeout(r, 1500));
-  }
-})()"#;
 
 /// Lists recent chats and reads those whose `update_time` differs from `known` (id to time).
 /// Only the visible conversation path is kept: the user's turns and the assistant's final text.
@@ -84,28 +74,56 @@ impl Default for ChatGptLogin {
     }
 }
 
+/// The session cookie chatgpt.com sets; large sessions are split into `.0`, `.1`, ….
+const SESSION_COOKIE: &str = "__Secure-next-auth.session-token";
+
+/// The session cookies kept in an account's secret (`{"web": …, "cookies": {…}}`).
+pub fn session_cookies(secret: &Value) -> Vec<(String, String, String)> {
+    secret["cookies"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned(), ".chatgpt.com".to_owned())))
+        .collect()
+}
+
 #[async_trait]
 impl Login for ChatGptLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         match input {
             Some(LoginInput::Cancel) => LoginStep::Failed { reason: "Cancelled".into() },
             Some(LoginInput::Cookies(found)) => {
+                let session: serde_json::Map<String, Value> = found
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(SESSION_COOKIE))
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                // From the web window: the page itself answered (email, name) and keeps the session.
                 let email = found.get("email").cloned().unwrap_or_default();
                 let name = found.get("name").cloned().unwrap_or_default();
+                if session.is_empty() && email.is_empty() && name.is_empty() {
+                    return LoginStep::Failed { reason: "ChatGPT didn't hand over a session. Sign in at chatgpt.com, then try again.".into() };
+                }
+                let handle = if !email.is_empty() { email } else if !name.is_empty() { name } else { "chatgpt.com".into() };
                 LoginStep::Done(NewAccount {
                     channel: Channel::Ai,
                     who: CHATGPT_KEY.into(),
                     label: "ChatGPT".into(),
-                    handle: if email.is_empty() { name } else { email },
-                    secret: serde_json::to_vec(&json!({ "web": CHATGPT_KEY })).unwrap_or_default(),
+                    handle,
+                    secret: serde_json::to_vec(&json!({ "web": CHATGPT_KEY, "cookies": session })).unwrap_or_default(),
                 })
             }
             _ if !self.started => {
                 self.started = true;
+                // Cookies only: the app takes them from the person's own browser.
                 LoginStep::WebSignIn {
-                    url: "https://chatgpt.com/auth/login".into(),
-                    cookies: Vec::new(),
-                    extract_js: Some(SIGN_IN_JS.into()),
+                    url: HOME.into(),
+                    cookies: vec![shhh_core::login::CookieWanted {
+                        name: format!("{SESSION_COOKIE}*"),
+                        domain: ".chatgpt.com".into(),
+                        required: true,
+                    }],
+                    extract_js: None,
                     visible: true,
                 }
             }
@@ -126,11 +144,18 @@ pub struct ChatGptConnector {
     sink: EventSink,
     web: Mutex<Option<WebWindow>>,
     state: Mutex<State>,
+    /// The session picked up from the person's browser, set in the hidden window.
+    session: Vec<(String, String, String)>,
 }
 
 impl ChatGptConnector {
     pub fn new(sink: EventSink) -> Self {
-        ChatGptConnector { sink, web: Mutex::new(None), state: Mutex::default() }
+        ChatGptConnector { sink, web: Mutex::new(None), state: Mutex::default(), session: Vec::new() }
+    }
+
+    pub fn with_session(mut self, session: Vec<(String, String, String)>) -> Self {
+        self.session = session;
+        self
     }
 
     async fn sync(&self, first: bool) -> Result<(), ConnectorError> {
@@ -141,12 +166,15 @@ impl ChatGptConnector {
             .replace("FIRST", &FIRST_CHATS.to_string());
         let answer = {
             let mut web = self.web.lock().await;
-            if web.is_none() {
-                *web = Some(WebWindow::open().map_err(ConnectorError::Fatal)?);
+            let fresh = web.is_none();
+            if fresh {
+                let mut w = WebWindow::open().map_err(ConnectorError::Fatal)?;
+                w.set_session(self.session.clone());
+                *web = Some(w);
             }
             let w = web.as_mut().expect("opened");
             // Load the site once; later runs reuse the open page.
-            let url = if first { HOME } else { "" };
+            let url = if first || fresh { HOME } else { "" };
             match w.ask("ChatGPT", url, &[], Some(&js), false).await {
                 Ok(a) => a,
                 Err(e) => {

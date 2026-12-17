@@ -223,6 +223,7 @@ impl Theme {
             Brand::Claude => Color::srgb(if dark { 0xE08A6C } else { 0xC15F3C }),
             Brand::OpenAi => self.ink,
             Brand::Gemini => Color::srgb(if dark { 0xA996E0 } else { 0x6E56B8 }),
+            Brand::Antigravity => Color::srgb(if dark { 0x669DF6 } else { 0x3B78E7 }),
             Brand::Ai => self.ink2,
             Brand::Other => self.ink3,
         }

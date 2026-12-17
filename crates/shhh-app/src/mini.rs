@@ -971,11 +971,11 @@ stroke_icon!(
 stroke_icon!(I_ALERT, "mini-alert", "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 8v4M12 16h.01");
 stroke_icon!(I_OPEN, "mini-open", "M7 7h10v10M7 17 17 7");
 stroke_icon!(I_SPINNER, "mini-spinner", "M12 4a8 8 0 0 1 8 8");
-stroke_icon!(
-    L_FI,
-    "mini-fi",
-    "M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384"
-);
+static L_FI: Icon = Icon {
+    name: "mini-fi",
+    view: 24.0,
+    body: r#"<g fill="currentColor" transform="translate(-7.596 -7.596) scale(0.2613)"><path d="M100.5 32.9h-51c-6.7 0-12.2 5.5-12.2 12.2s5.5 12.2 12.2 12.2h51a12.2 12.2 0 1 0 0-24.4z"/><path d="M69.5 63.9h-20c-6.7 0-12.2 5.5-12.2 12.2v28.8c0 6.7 5.5 12.2 12.2 12.2s12.2-5.5 12.2-12.2V88.3h7.8c6.7 0 12.2-5.5 12.2-12.2s-5.4-12.2-12.2-12.2z"/><path d="M112.7 76.1c0-6.7-5.5-12.2-12.2-12.2s-12.2 5.5-12.2 12.2v28.8c0 6.7 5.5 12.2 12.2 12.2s12.2-5.5 12.2-12.2z"/></g>"#,
+};
 // Channel marks from Simple Icons (CC0).
 fill_icon!(
     L_MESSAGES,

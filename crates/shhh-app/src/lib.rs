@@ -1147,6 +1147,11 @@ impl State {
         use ui::icons::{Brand, Glyph};
 
         let ai = self.has_ai();
+        let ai_brand = self
+            .accounts
+            .iter()
+            .find(|a| a.channel == Channel::Ai)
+            .map(|a| Brand::of(Channel::Ai, a.id.as_str()));
         let current = self.current();
         let conv = current.is_some();
         let held = self.hold.is_some();
@@ -1168,8 +1173,8 @@ impl State {
 
         // Conversation actions (previously in header / hover bar / shortcuts).
         if ai && conv {
-            push(0.6, "summarize".into(), "Summarize".into(), "AI sums up this conversation".into(), "", Some(Glyph::Ai), None, Slash::Summarize);
-            push(0.6, "draft".into(), "Draft a reply".into(), "AI writes, you send".into(), "⌘J", Some(Glyph::Ai), None, Slash::Draft);
+            push(0.6, "summarize".into(), "Summarize".into(), "AI sums up this conversation".into(), "", ai_brand.is_none().then_some(Glyph::File), ai_brand, Slash::Summarize);
+            push(0.6, "draft".into(), "Draft a reply".into(), "AI writes, you send".into(), "⌘J", ai_brand.is_none().then_some(Glyph::Reply), ai_brand, Slash::Draft);
         }
         if conv {
             push(
@@ -1212,7 +1217,7 @@ impl State {
         // Everyday messaging, search & AI commands.
         push(0.35, "new".into(), "New message".into(), "Pick who it goes to".into(), "⌘N", Some(Glyph::Plus), None, Slash::New);
         push(0.35, "search".into(), "Search".into(), "Search conversations and messages".into(), "⌘F", Some(Glyph::Search), None, Slash::Search);
-        push(0.35, "catchup".into(), "Catch up".into(), "AI sums up what you missed".into(), "", Some(Glyph::Ai), None, Slash::CatchUp);
+        push(0.35, "catchup".into(), "Catch up".into(), "AI sums up what you missed".into(), "", ai_brand.is_none().then_some(Glyph::Inbox), ai_brand, Slash::CatchUp);
         push(
             0.35,
             "hold".into(),
@@ -1256,14 +1261,15 @@ impl State {
                 _ => "",
             };
             let short = model::short(*ch);
+            let scope_brand = if *ch == Channel::Ai { ai_brand } else { Some((*ch).into()) };
             push(
                 0.15,
                 format!("scope:{}", ch.key()),
                 format!("Show {short}"),
                 format!("Filter list to {short}"),
                 key,
-                None,
-                Some((*ch).into()),
+                scope_brand.is_none().then_some(Glyph::Inbox),
+                scope_brand,
                 Slash::Scope(Scope::Channel(*ch)),
             );
             if accounts.len() > 1 {
@@ -1292,7 +1298,7 @@ impl State {
         push(0.1, "connect:chatgpt".into(), "Connect ChatGPT".into(), "Bring in your chatgpt.com chats".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("chatgpt-web")));
         push(0.1, "connect:claude-code".into(), "Connect Claude Code".into(), "Local Claude Code sessions on this Mac".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-code")));
         push(0.1, "connect:codex".into(), "Connect Codex".into(), "Local Codex sessions on this Mac".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("codex")));
-        push(0.1, "connect:antigravity".into(), "Connect Antigravity".into(), "Local Antigravity sessions on this Mac".into(), "", None, Some(Brand::Gemini), Slash::Connect(Channel::Ai, Some("antigravity")));
+        push(0.1, "connect:antigravity".into(), "Connect Antigravity".into(), "Local Antigravity sessions on this Mac".into(), "", None, Some(Brand::Antigravity), Slash::Connect(Channel::Ai, Some("antigravity")));
         push(0.1, "connect:ai-key".into(), "Connect AI with API key".into(), "Paste a Claude, OpenAI or Gemini API key".into(), "", Some(Glyph::Plus), None, Slash::Connect(Channel::Ai, None));
 
         // Per-account actions (previously unfolded inside Settings → Accounts).
@@ -1335,8 +1341,8 @@ impl State {
             if self.prefs.catch_up { "Disable catch up on launch" } else { "Enable catch up on launch" }.into(),
             "AI summary when Shhh opens".into(),
             "",
-            Some(Glyph::Ai),
-            None,
+            ai_brand.is_none().then_some(Glyph::Inbox),
+            ai_brand,
             Slash::ToggleCatchUp,
         );
         push(

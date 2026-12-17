@@ -106,7 +106,7 @@ fn notices(s: &State) -> Vec<NoticeItem> {
             action: None,
             dismiss: false,
         });
-    } else if s.accounts.iter().any(|a| a.state == AccountState::Connecting) {
+    } else if s.accounts.iter().any(|a| a.state == AccountState::Connecting && s.was_live.contains(&a.id)) {
         out.push(NoticeItem { key: "connecting".into(), alert: false, text: "Reconnecting.".into(), action: None, dismiss: false });
     }
     if s.accounts.iter().any(|a| a.loading) {

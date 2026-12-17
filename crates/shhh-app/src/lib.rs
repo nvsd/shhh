@@ -169,6 +169,8 @@ impl Default for Prefs {
 pub struct State {
     pub now: u64,
     pub accounts: Vec<AccountView>,
+    /// Accounts seen live in this run: only those can be "reconnecting".
+    pub was_live: BTreeSet<shhh_core::AccountId>,
     pub convos: Vec<Convo>,
     /// Messages of conversations opened so far (all of them, in the sample inbox).
     pub messages: BTreeMap<ThreadId, Vec<Msg>>,
@@ -239,6 +241,7 @@ impl State {
             accounts: Vec::new(),
             convos: Vec::new(),
             messages: BTreeMap::new(),
+            was_live: BTreeSet::new(),
             selected: None,
             read_here: None,
             fresh_from: None,
@@ -1144,6 +1147,11 @@ impl State {
                 // conversation is read here, once it counts as read.
                 let open = self.read_here.clone().filter(|r| self.selected.as_ref() == Some(r));
                 self.accounts = accounts;
+                for a in &self.accounts {
+                    if a.state == AccountState::Live {
+                        self.was_live.insert(a.id.clone());
+                    }
+                }
                 self.convos = convos;
                 if let Some(id) = &open
                     && let Some(c) = self.convo_mut(id)

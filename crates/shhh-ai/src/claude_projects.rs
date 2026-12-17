@@ -54,6 +54,10 @@ const MAX_PROJECT_PAGES: usize = 5;
 pub struct ClaudeProjectsSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
+    /// claude.ai's own session (`sessionKey` and friends), from the person's browser. When set,
+    /// Shhh reads Projects as claude.ai does, and Claude Code's sign-in isn't used at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_cookies: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base: Option<String>,
 }
@@ -68,6 +72,8 @@ pub struct ClaudeCodeCreds {
     pub client_id: String,
     pub organization_id: Option<String>,
     pub trusted_device_token: Option<String>,
+    /// A claude.ai session cookie header, used instead of the bearer token.
+    pub cookie: Option<String>,
 }
 
 impl ClaudeCodeCreds {
@@ -76,6 +82,76 @@ impl ClaudeCodeCreds {
     }
 }
 
+
+/// claude.ai, where the person's own browser session works.
+pub const WEB_BASE: &str = "https://claude.ai";
+const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+/// claude.ai's session, picked up from the person's browser.
+pub struct WebCreds {
+    pub cookies: std::collections::BTreeMap<String, String>,
+    pub organization_id: Option<String>,
+}
+
+impl WebCreds {
+    fn header(&self) -> String {
+        self.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
+    /// The organization to read: claude.ai's `lastActiveOrg` cookie, else the first one
+    /// `/api/organizations` lists.
+    pub async fn find_org(&self, http: &reqwest::Client) -> Result<String, ConnectorError> {
+        if let Some(o) = self.organization_id.clone().or_else(|| self.cookies.get("lastActiveOrg").cloned()) {
+            return Ok(o);
+        }
+        let resp = http
+            .get(format!("{WEB_BASE}/api/organizations"))
+            .header("Cookie", self.header())
+            .header("User-Agent", WEB_UA)
+            .send()
+            .await
+            .map_err(ConnectorError::transient)?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(ConnectorError::transient)?;
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ConnectorError::NeedsSignIn(format!(
+                "claude.ai didn't accept your browser's session (HTTP {}). Sign in at claude.ai in your browser, then try again.",
+                status.as_u16()
+            )));
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|_| {
+            ConnectorError::fatal(format!("claude.ai answered HTTP {} with something other than JSON (likely its bot check)", status.as_u16()))
+        })?;
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|o| o["uuid"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| ConnectorError::fatal("claude.ai listed no organizations"))
+    }
+}
+
+#[async_trait]
+impl CredsProvider for WebCreds {
+    async fn load(&self) -> Result<ClaudeCodeCreds, ConnectorError> {
+        Ok(ClaudeCodeCreds {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_at_ms: None,
+            client_id: String::new(),
+            organization_id: self.organization_id.clone().or_else(|| self.cookies.get("lastActiveOrg").cloned()),
+            trusted_device_token: None,
+            cookie: Some(self.header()),
+        })
+    }
+}
+
+/// The browser cookies a claude.ai sign-in needs.
+pub fn web_cookies_wanted() -> Vec<shhh_core::login::CookieWanted> {
+    [("sessionKey*", true), ("lastActiveOrg", false), ("cf_clearance", false), ("__cf_bm", false), ("anthropic-device-id", false)]
+        .into_iter()
+        .map(|(n, r)| shhh_core::login::CookieWanted { name: n.into(), domain: ".claude.ai".into(), required: r })
+        .collect()
+}
 
 /// How credentials are obtained (abstracted so tests can inject static credentials).
 #[async_trait]
@@ -242,6 +318,7 @@ pub fn parse_claude_code_credentials(
         client_id,
         organization_id,
         trusted_device_token,
+        cookie: None,
     })
 }
 
@@ -452,9 +529,16 @@ impl ClaudeProjectsClient {
         req: reqwest::RequestBuilder,
         creds: &ClaudeCodeCreds,
     ) -> reqwest::RequestBuilder {
-        let mut r = req
-            .bearer_auth(&creds.access_token)
-            .header("anthropic-version", ANTHROPIC_VERSION);
+        let mut r = match &creds.cookie {
+            Some(c) => req
+                .header("Cookie", c)
+                .header("anthropic-client-platform", "web_claude_ai")
+                .header("Origin", WEB_BASE)
+                .header("Referer", format!("{WEB_BASE}/code"))
+                .header("User-Agent", WEB_UA),
+            None => req.bearer_auth(&creds.access_token),
+        }
+        .header("anthropic-version", ANTHROPIC_VERSION);
         if let Some(org) = creds.organization_id.as_deref().filter(|s| !s.is_empty()) {
             r = r.header("x-organization-uuid", org);
         }
@@ -650,6 +734,11 @@ impl ClaudeProjectsConnector {
             .api_base
             .or_else(|| std::env::var("SHHH_CLAUDE_PROJECTS_API_BASE").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
+        if let Some(cookies) = secret.web_cookies {
+            let creds = Arc::new(WebCreds { cookies, organization_id: secret.organization_id });
+            let client = Arc::new(ClaudeProjectsClient::new(crate::providers::http(), WEB_BASE, creds));
+            return Self::new(client, init.sink);
+        }
         let creds = Arc::new(SystemCredsProvider {
             fallback_org_id: secret.organization_id,
         });
@@ -986,6 +1075,7 @@ impl Connector for ClaudeProjectsConnector {
 pub struct ClaudeProjectsLogin {
     api_base: String,
     creds_provider: Arc<dyn CredsProvider>,
+    injected: bool,
 }
 
 impl Default for ClaudeProjectsLogin {
@@ -997,15 +1087,38 @@ impl Default for ClaudeProjectsLogin {
         Self {
             api_base,
             creds_provider: Arc::new(SystemCredsProvider::default()),
+            injected: false,
         }
     }
 }
 
 impl ClaudeProjectsLogin {
+    /// Signs in with these credentials instead of claude.ai's browser session (tests, or
+    /// Claude Code's own sign-in).
     pub fn with_provider(api_base: impl Into<String>, creds_provider: Arc<dyn CredsProvider>) -> Self {
         Self {
             api_base: api_base.into(),
             creds_provider,
+            injected: true,
+        }
+    }
+
+    async fn probe_provider(&self) -> LoginStep {
+        let client = ClaudeProjectsClient::new(crate::providers::http(), self.api_base.clone(), self.creds_provider.clone());
+        match client.probe().await {
+            Ok(org_id) => LoginStep::Done(NewAccount {
+                channel: Channel::Ai,
+                who: ACCOUNT_WHO.into(),
+                label: "Claude Projects".into(),
+                handle: "claude.ai/code".into(),
+                secret: serde_json::to_vec(&crate::AiSecret::claude_projects(ClaudeProjectsSecret {
+                    organization_id: org_id,
+                    api_base: (self.api_base != DEFAULT_API_BASE).then(|| self.api_base.clone()),
+                    web_cookies: None,
+                }))
+                .unwrap_or_default(),
+            }),
+            Err(e) => LoginStep::Failed { reason: e.to_string() },
         }
     }
 }
@@ -1013,39 +1126,54 @@ impl ClaudeProjectsLogin {
 #[async_trait]
 impl Login for ClaudeProjectsLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
-        if matches!(input, Some(LoginInput::Cancel)) {
-            return LoginStep::Failed { reason: "Cancelled".into() };
+        if self.injected {
+            return self.probe_provider().await;
         }
-        let client = ClaudeProjectsClient::new(
-            crate::providers::http(),
-            self.api_base.clone(),
-            self.creds_provider.clone(),
-        );
-        let probe = tokio::time::timeout(std::time::Duration::from_secs(90), client.probe()).await;
-        let probe = probe.unwrap_or_else(|_| {
-            Err(ConnectorError::NeedsSignIn(
-                "Couldn't read Claude Code's sign-in in time. If macOS asked for keychain access, allow it, then try again.".into(),
-            ))
-        });
-        match probe {
-            Ok(org_id) => {
-                let secret = crate::AiSecret::claude_projects(ClaudeProjectsSecret {
-                    organization_id: org_id,
-                    api_base: if self.api_base == DEFAULT_API_BASE {
-                        None
-                    } else {
-                        Some(self.api_base.clone())
-                    },
-                });
-                LoginStep::Done(NewAccount {
-                    channel: Channel::Ai,
-                    who: ACCOUNT_WHO.into(),
-                    label: "Claude Projects".into(),
-                    handle: "claude.ai/code".into(),
-                    secret: serde_json::to_vec(&secret).unwrap_or_default(),
-                })
+        let cookies = match input {
+            Some(LoginInput::Cancel) => return LoginStep::Failed { reason: "Cancelled".into() },
+            Some(LoginInput::Cookies(c)) => c,
+            // claude.ai's own session from the person's browser (opens claude.ai there if needed).
+            _ => {
+                return LoginStep::WebSignIn {
+                    url: format!("{WEB_BASE}/code"),
+                    cookies: web_cookies_wanted(),
+                    extract_js: None,
+                    visible: true,
+                };
             }
-            Err(e) => LoginStep::Failed { reason: e.to_string() },
+        };
+        let http = crate::providers::http();
+        let mut web = WebCreds { cookies, organization_id: None };
+        let org = match web.find_org(&http).await {
+            Ok(o) => o,
+            Err(e) => {
+                warn!("claude-projects sign-in: {e}");
+                return LoginStep::Failed { reason: e.to_string() };
+            }
+        };
+        web.organization_id = Some(org.clone());
+        let cookies = web.cookies.clone();
+        let client = ClaudeProjectsClient::new(http, WEB_BASE, Arc::new(web));
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(60), client.probe())
+            .await
+            .unwrap_or_else(|_| Err(ConnectorError::transient("claude.ai didn't answer in time")));
+        match probe {
+            Ok(_) => LoginStep::Done(NewAccount {
+                channel: Channel::Ai,
+                who: ACCOUNT_WHO.into(),
+                label: "Claude Projects".into(),
+                handle: "claude.ai".into(),
+                secret: serde_json::to_vec(&crate::AiSecret::claude_projects(ClaudeProjectsSecret {
+                    organization_id: Some(org),
+                    api_base: None,
+                    web_cookies: Some(cookies),
+                }))
+                .unwrap_or_default(),
+            }),
+            Err(e) => {
+                warn!("claude-projects sign-in probe failed: {e}");
+                LoginStep::Failed { reason: format!("claude.ai signed you in, but Projects didn't load: {e}") }
+            }
         }
     }
 }

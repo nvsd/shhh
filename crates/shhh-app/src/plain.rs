@@ -140,6 +140,10 @@ fn classify(raw: &str) -> Kind {
     if l.starts_with("keychain") {
         return Kind::Keychain;
     }
+    // A connector's own sentence that already says what to do next: keep it as written.
+    if raw.contains(" then ") && raw.trim_end().ends_with('.') && raw.chars().next().is_some_and(char::is_uppercase) {
+        return Kind::Human(raw.to_owned());
+    }
     if has(&[
         "quota",
         "rate limit",

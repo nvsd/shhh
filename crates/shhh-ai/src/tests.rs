@@ -241,6 +241,7 @@ async fn claude_projects_login_sync_and_send() {
         client_id: claude_projects::DEFAULT_OAUTH_CLIENT_ID.into(),
         organization_id: Some("org-test-1".into()),
         trusted_device_token: None,
+        cookie: None,
     }));
 
     // 1. Login probes /v1/code/channels and produces an ai:claude-projects NewAccount.

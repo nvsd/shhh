@@ -214,8 +214,17 @@ impl GmConnector {
         let d = &ev.data;
         match ev.event.as_str() {
             "session" => {
-                *self.session.lock().unwrap() = d.clone();
-                let secret = serde_json::to_vec(d).unwrap_or_default();
+                let mut next = d.clone();
+                {
+                    let mut sess = self.session.lock().unwrap();
+                    if let Some(prof) = sess.get("shhh_profile").cloned() {
+                        if let Some(obj) = next.as_object_mut() {
+                            obj.entry("shhh_profile").or_insert(prof);
+                        }
+                    }
+                    *sess = next.clone();
+                }
+                let secret = serde_json::to_vec(&next).unwrap_or_default();
                 self.sink.emit(Event::Secret { secret }).await?;
             }
             "status" => {
@@ -457,16 +466,23 @@ impl Connector for GmConnector {
     }
 
     async fn run(self: Arc<Self>, cursor: Option<String>) -> Result<(), ConnectorError> {
-        match self.run_once(cursor.as_deref()).await {
-            Err(ConnectorError::NeedsSignIn(_)) => {
-                tracing::info!("google messages reported signed out; attempting silent cookie refresh");
-                if self.refresh_cookies().await {
-                    self.run_once(cursor.as_deref()).await
-                } else {
-                    Err(ConnectorError::NeedsSignIn("Google signed this device out".into()))
+        let mut last_refresh: Option<std::time::Instant> = None;
+        loop {
+            match self.run_once(cursor.as_deref()).await {
+                Err(ConnectorError::NeedsSignIn(_)) => {
+                    if last_refresh.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60)) {
+                        tracing::warn!("google messages still signed out right after silent cookie refresh");
+                        return Err(ConnectorError::NeedsSignIn("Google signed this device out".into()));
+                    }
+                    tracing::info!("google messages reported signed out; attempting silent cookie refresh");
+                    if self.refresh_cookies().await {
+                        last_refresh = Some(std::time::Instant::now());
+                        continue;
+                    }
+                    return Err(ConnectorError::NeedsSignIn("Google signed this device out".into()));
                 }
+                other => return other,
             }
-            other => other,
         }
     }
 

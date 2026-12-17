@@ -445,8 +445,8 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
 
 /// The list's one line: the scope control (title, unread count, chevron) and search. While
 /// searching it becomes the search field.
-pub fn list_header(s: &State, title: &str, count: u32, t: &Theme) -> El {
-    let r = row().key("list/header").w_full().h(56.0).pl(20.0).pr(14.0).gap(8.0).center_y();
+pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> El {
+    let r = row().key("list/header").w_full().h(56.0).pl(if lead > 0.0 { lead + 12.0 } else { 20.0 }).pr(14.0).gap(8.0).center_y();
     if s.searching {
         let field = text_input(&s.search, ty::UI)
             .key("search")
@@ -598,10 +598,11 @@ pub fn inbox_list(
     notices: &[NoticeItem],
     entries: Vec<ListEntry>,
     empty: Option<Empty>,
+    lead: f32,
     t: &Theme,
 ) -> El {
     let mut c = col().key("list").role("navigation").label("Conversations").w_full().h_full().min_h(0.0);
-    c = c.child(list_header(s, title, count, t));
+    c = c.child(list_header(s, title, count, lead, t));
     if !notices.is_empty() {
         let mut n = col().key("notices").w_full().px(8.0).pb(8.0);
         for it in notices {
@@ -685,12 +686,14 @@ pub struct HeadItem {
     pub ai: bool,
     pub pinned: bool,
     pub muted: bool,
+    /// Room for the macOS window controls when the header is the window's top-left.
+    pub lead: f32,
 }
 
 /// One 56 px line: channel mark, title, and where (channel, account, handle). Actions show on
 /// hover or focus.
 pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
-    let mut r = row().key("conv/header").role("toolbar").label("Conversation").w_full().h(56.0).gap(10.0).center_y().hover_group();
+    let mut r = row().key("conv/header").role("toolbar").label("Conversation").w_full().h(56.0).pl(h.lead).gap(10.0).center_y().hover_group();
     if h.back {
         r = r.child(
             el().ml(-6.0).mr(-4.0).child(

@@ -141,8 +141,23 @@ async fn snapshot(engine: &EngineHandle, out: &Out, last: &mut Last) {
 
 async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
     let id = thread.clone();
-    let stored = engine.query(move |s| s.messages(&id, None, 300)).await.unwrap_or_default();
-    let msgs = stored.iter().cloned().map(|m| Msg::from_stored(m, &stored)).collect();
+    let (stored, email) = engine
+        .query(move |s| {
+            let email = s.thread(&id).ok().flatten().is_some_and(|t| t.channel == Channel::Email);
+            (s.messages(&id, None, 300).unwrap_or_default(), email)
+        })
+        .await;
+    let msgs = stored
+        .iter()
+        .cloned()
+        .map(|m| {
+            let mut m = Msg::from_stored(m, &stored);
+            if email {
+                m.text = crate::model::clean_mail(&m.text);
+            }
+            m
+        })
+        .collect();
     out.send(Update::Messages { thread: thread.clone(), msgs });
 }
 

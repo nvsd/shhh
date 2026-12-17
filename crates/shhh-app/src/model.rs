@@ -51,26 +51,35 @@ impl Convo {
 
 impl From<ThreadSummary> for Convo {
     fn from(s: ThreadSummary) -> Self {
-        let (subject, preview) = if s.channel == Channel::Email {
-            split_subject(&s.preview)
+        let email = s.channel == Channel::Email;
+        // Email rows lead with who wrote, and the subject goes before the snippet.
+        let (title, subject, preview) = if email {
+            let who = if !s.sender.is_empty() {
+                s.sender.clone()
+            } else {
+                s.subtitle.split(" +").next().unwrap_or("").to_owned()
+            };
+            let who = if who.is_empty() { s.title.clone() } else { who };
+            (who, s.title.clone(), clean_mail(&s.preview))
         } else {
-            (String::new(), s.preview.clone())
+            (s.title.clone(), String::new(), s.preview.clone())
         };
+        let group = matches!(s.kind, ThreadKind::Group | ThreadKind::Channel);
         Convo {
             id: s.id,
             account: s.account,
             channel: s.channel,
             kind: s.kind,
-            title: s.title,
+            title,
             subtitle: s.subtitle,
             unread: s.unread,
             pinned: s.pinned,
             muted: s.muted,
             archived: s.archived,
             last_activity: s.last_activity,
-            preview,
+            preview: preview.split_whitespace().collect::<Vec<_>>().join(" "),
             preview_from_me: s.preview_from_me,
-            preview_who: String::new(),
+            preview_who: if group && !s.preview_from_me { s.sender } else { String::new() },
             subject,
             draft: s.draft.filter(|d| !d.trim().is_empty()),
             failed: s.failed,
@@ -79,12 +88,74 @@ impl From<ThreadSummary> for Convo {
     }
 }
 
-/// Email previews from the store may start with "Subject — ": split it off when present.
-fn split_subject(preview: &str) -> (String, String) {
-    match preview.split_once(" — ") {
-        Some((subject, rest)) if subject.len() < 120 => (subject.to_owned(), rest.to_owned()),
-        _ => (String::new(), preview.to_owned()),
+/// Plain-text email made readable: tracking links, image placeholders and separator lines go;
+/// a bare link shows as its site. Paragraphs stay.
+pub fn clean_mail(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = strip_links(raw);
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let t = line.trim().trim_end_matches(['(', '<', '[']).trim_end();
+        // "-----", "*****", "_____", "=====", a lone ")" and the like.
+        if !t.is_empty() && t.chars().all(|c| "-_=*~#.|()<>[]".contains(c) || c.is_whitespace()) && (t.chars().count() >= 3 || t.chars().all(|c| "()<>[]".contains(c))) {
+            continue;
+        }
+        // A line that held only a link or an image is gone, not a paragraph break.
+        if t.is_empty() && !raw.trim().is_empty() {
+            continue;
+        }
+        if t.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        out.push(t.to_owned());
     }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// One line without its links: "Text ( https://… )", "<https://…>" and "[image: Logo]" go, a
+/// bare link becomes its host ("amazon.com"), and any other unbroken run past 40 characters is
+/// cut.
+fn strip_links(line: &str) -> String {
+    let mut s = line.to_owned();
+    // Bracketed forms first.
+    for (open, close) in [("[image:", "]"), ("( http", ")"), ("(http", ")"), ("<http", ">"), ("[http", "]")] {
+        while let Some(a) = s.find(open) {
+            match s[a..].find(close) {
+                Some(b) => s.replace_range(a..a + b + close.len(), ""),
+                None => {
+                    s.truncate(a);
+                    break;
+                }
+            }
+        }
+    }
+    s.split(' ')
+        .filter_map(|w| {
+            let lower = w.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+                let rest = w.split_once("//").map_or(w, |(_, r)| r);
+                let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host = host.strip_prefix("www.").unwrap_or(host);
+                // Tracking hosts say nothing worth reading.
+                if host.is_empty() || ["click", "track", "email.", "links.", "url", "list-manage", "mailchi"].iter().any(|k| host.contains(k)) {
+                    None
+                } else {
+                    Some(host.to_owned())
+                }
+            } else if w.chars().count() > 40 && !w.contains('@') {
+                Some(format!("{}…", w.chars().take(24).collect::<String>()))
+            } else {
+                Some(w.to_owned())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What kind of item a message is.
@@ -270,12 +341,30 @@ pub fn connect_hint(c: Channel) -> &'static str {
     }
 }
 
+/// Who an email reply goes to: the first person by name, and how many others.
+pub fn recipients(c: &Convo) -> (String, usize) {
+    if c.subtitle.contains(',') {
+        let all: Vec<&str> = c.subtitle.split(',').map(str::trim).collect();
+        return (all[0].to_owned(), all.len() - 1);
+    }
+    let others = c
+        .subtitle
+        .rsplit_once(" +")
+        .and_then(|(_, n)| n.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let first = if c.is_email() && !c.title.is_empty() { c.title.clone() } else { c.subtitle.clone() };
+    (first, others)
+}
+
 /// The empty composer's sentence: the kind of message and who it goes to.
 pub fn destination(c: &Convo, several_accounts: bool, account_label: &str) -> String {
-    let who = if c.is_email() && c.subtitle.contains(',') {
-        let n = c.subtitle.split(',').count();
-        let first = c.subtitle.split(',').next().unwrap_or("").trim().to_owned();
-        if n > 1 { format!("{first} and {} others", n - 1) } else { first }
+    let (first, others) = recipients(c);
+    let who = if c.is_email() {
+        match others {
+            0 => first,
+            1 => format!("{first} and 1 other"),
+            n => format!("{first} and {n} others"),
+        }
     } else {
         c.title.clone()
     };
@@ -290,7 +379,7 @@ pub fn destination(c: &Convo, several_accounts: bool, account_label: &str) -> St
             }
         }
         Channel::Email => {
-            let verb = if c.subtitle.contains(',') { "Reply all" } else { "Reply" };
+            let verb = if others > 0 { "Reply all" } else { "Reply" };
             if several_accounts {
                 format!("{verb} from {account_label} · {who}")
             } else {
@@ -384,4 +473,27 @@ fn flat((a, b, c): (String, String, String)) -> (String, String, String) {
     let trail = if c.starts_with(char::is_whitespace) { " " } else { "" };
     let c: String = one(&c).chars().take(140).collect();
     (format!("{}{lead}", one(&a)), one(&b), format!("{trail}{c}"))
+}
+
+#[cfg(test)]
+mod mail_tests {
+    use super::clean_mail;
+
+    #[test]
+    fn tracking_links_and_junk_go() {
+        let raw = "Underdog Logo ( https://clicks.underdogsports.com/f/a/tQ7j4a5mX4FBFvMMx~~/AAQRxRA~/JgkY5 )\n\n\n\nYour Orders https://www.amazon.com/gp/css/order-history?ref_=pe_123\n[image: Google]\n----------\nThanks,\nNorthwind";
+        assert_eq!(clean_mail(raw), "Underdog Logo\n\nYour Orders amazon.com\nThanks,\nNorthwind");
+    }
+
+    #[test]
+    fn plain_text_is_left_alone() {
+        let raw = "Hi Zack,\n\nThe 21st works. See you then.\n\nPriya";
+        assert_eq!(clean_mail(raw), raw);
+    }
+
+    #[test]
+    fn unsubscribe_link_on_its_own_line_goes() {
+        let raw = "Not a fan? Unsubscribe (\nhttps://clicks.example.com/f/a/xyz\n)";
+        assert_eq!(clean_mail(raw), "Not a fan? Unsubscribe");
+    }
 }

@@ -93,6 +93,8 @@ pub struct ThreadSummary {
     pub draft: Option<String>,
     /// Whether one of my messages in it failed to send.
     pub failed: bool,
+    /// Who wrote the newest message that isn't mine ("" when none).
+    pub sender: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -546,7 +548,8 @@ impl Store {
             "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
                     t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                     t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
-                    EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed')
+                    EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), '')
              FROM threads t WHERE 1 = 1",
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -600,7 +603,8 @@ impl Store {
                 "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
                         t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                         t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
-                        EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed')
+                        EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), '')
                  FROM threads t WHERE t.id = ?1",
                 params![id.0],
                 summary_from_row,
@@ -1082,6 +1086,7 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         archived: r.get(13)?,
         draft: r.get(14)?,
         failed: r.get(15)?,
+        sender: r.get(16)?,
     })
 }
 

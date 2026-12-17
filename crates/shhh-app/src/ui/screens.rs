@@ -25,13 +25,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = Theme::of(dark);
     let (w, _) = cx.window_size();
     let narrow = w < NARROW;
+    // macOS draws its window controls over the top-left of the content.
+    let lead = cx.titlebar_inset();
 
     let base = if s.first_run() {
         first_run(s, &t)
     } else if s.loading {
         el().w_full().h_full()
     } else if narrow {
-        if s.narrow_conv && s.current().is_some() { conversation(s, true, &t) } else { list(s, &t) }
+        if s.narrow_conv && s.current().is_some() { conversation(s, true, lead, &t) } else { list(s, lead, &t) }
     } else {
         row()
             .w_full()
@@ -41,9 +43,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .h_full()
                     .min_h(0.0)
                     .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
-                    .child(list(s, &t)),
+                    .child(list(s, lead, &t)),
             )
-            .child(conversation(s, false, &t))
+            .child(conversation(s, false, 0.0, &t))
     };
 
     let mut root = el()
@@ -122,9 +124,6 @@ fn notices(s: &State) -> Vec<NoticeItem> {
             dismiss: false,
         });
     }
-    if s.accounts.len() == 1 && !s.dismissed.contains("offer") {
-        out.push(NoticeItem { key: "offer".into(), alert: false, text: String::new(), action: Some("Add another account".into()), dismiss: true });
-    }
     out
 }
 
@@ -133,7 +132,7 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-fn list(s: &State, t: &Theme) -> El {
+fn list(s: &State, lead: f32, t: &Theme) -> El {
     let title = s.scope.title(&s.accounts);
     let count = match s.scope {
         Scope::Inbox | Scope::Unread => s.unread_total(),
@@ -187,7 +186,7 @@ fn list(s: &State, t: &Theme) -> El {
             });
         }
     }
-    let mut c = el().w_full().h_full().child(inbox_list(s, &title, count, &notices(s), entries, empty, t));
+    let mut c = el().w_full().h_full().child(inbox_list(s, &title, count, &notices(s), entries, empty, lead, t));
     if s.scope_open {
         c = c.child(scope_menu(s, t));
     }
@@ -252,7 +251,7 @@ fn scope_menu(s: &State, t: &Theme) -> El {
 
 // ── Conversation ────────────────────────────────────────────────────────────────────────────
 
-fn conversation(s: &State, narrow: bool, t: &Theme) -> El {
+fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     let frame = col().key("conv").role("main").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).px(24.0).pb(24.0);
     let Some(c) = s.current() else {
         return frame.center().child(
@@ -265,12 +264,15 @@ fn conversation(s: &State, narrow: bool, t: &Theme) -> El {
     };
     let account = s.account(&c.account);
     let label = s.account_label(&c.account);
+    let email = c.is_email();
     let meta = {
         let mut parts = vec![model::short(c.channel).to_owned()];
         if !label.is_empty() {
             parts.push(label.clone());
         }
-        if !c.subtitle.is_empty() && c.subtitle != c.title {
+        if email && !c.subject.is_empty() {
+            parts.push(c.subject.clone());
+        } else if !c.subtitle.is_empty() && c.subtitle != c.title {
             parts.push(c.subtitle.clone());
         }
         parts.join(" · ")
@@ -284,11 +286,11 @@ fn conversation(s: &State, narrow: bool, t: &Theme) -> El {
         ai: s.has_ai() && c.channel != Channel::Ai,
         pinned: c.pinned,
         muted: c.muted,
+        lead: (lead - 18.0).max(0.0),
     };
     let msgs = s.messages.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
     let mut items = Vec::new();
     let mut day = None;
-    let email = c.is_email();
     let group = c.is_group() || email;
     let mut run: Vec<&model::Msg> = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
@@ -343,24 +345,30 @@ fn conversation(s: &State, narrow: bool, t: &Theme) -> El {
         ..ComposerItem::default()
     };
     if email {
-        let others = c.subtitle.split(',').count();
-        let first = c.subtitle.split(',').next().unwrap_or("").trim().split(' ').next().unwrap_or("").to_owned();
+        let (first, others) = model::recipients(c);
         if s.email_open {
             let from = account.map(|a| a.handle.clone()).unwrap_or_default();
-            let mut to = c.subtitle.split(',').map(str::trim);
-            let to_first = to.next().unwrap_or("").to_owned();
-            let cc: Vec<&str> = to.collect();
+            let (to, cc) = if c.subtitle.contains(',') {
+                let mut all = c.subtitle.split(',').map(str::trim);
+                (all.next().unwrap_or("").to_owned(), all.collect::<Vec<_>>().join(", "))
+            } else {
+                let addr = c.subtitle.split(" +").next().unwrap_or("").to_owned();
+                (addr, if others > 0 { format!("{others} more") } else { String::new() })
+            };
             it.fields = vec![
                 ("From".into(), from),
-                ("To".into(), to_first),
-                ("Cc".into(), cc.join(", ")),
+                ("To".into(), to),
+                ("Cc".into(), cc),
                 ("Bcc".into(), String::new()),
                 ("Subject".into(), format!("Re: {}", c.subject)),
             ];
-        } else if others > 1 {
-            it.summary = format!("To {first} and {} other{}", others - 1, if others > 2 { "s" } else { "" });
         } else {
-            it.summary = format!("To {}", c.subtitle);
+            let first = first.split(' ').next().unwrap_or("").to_owned();
+            it.summary = match others {
+                0 => format!("To {first}"),
+                1 => format!("To {first} and 1 other"),
+                n => format!("To {first} and {n} others"),
+            };
         }
         if !s.draft_ai {
             it.note = Some(("Enter adds a line.".into(), t.ink3));

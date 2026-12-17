@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod antigravity_remote;
 pub mod claude_projects;
 pub mod gemini_web;
 pub mod layer;
@@ -32,6 +33,9 @@ use shhh_core::Channel;
 use shhh_sync::ConnectorFactory;
 use shhh_sync::oauth::{self, PendingAuth, TokenKeeper, TokenSet};
 
+pub use antigravity_remote::{
+    AntigravityRemoteConnector, AntigravityRemoteLogin, AntigravityRemoteSecret,
+};
 pub use claude_projects::{ClaudeProjectsConnector, ClaudeProjectsLogin, ClaudeProjectsSecret};
 pub use gemini_web::{GeminiWebConnector, GeminiWebLogin, GeminiWebSecret};
 pub use providers::{Auth, Client, Model, Provider, Turn};
@@ -57,6 +61,8 @@ pub struct AiSecret {
     pub claude_projects: Option<ClaudeProjectsSecret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_web: Option<GeminiWebSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_remote: Option<AntigravityRemoteSecret>,
 }
 
 impl AiSecret {
@@ -67,6 +73,7 @@ impl AiSecret {
             google: None,
             claude_projects: Some(cp),
             gemini_web: None,
+            antigravity_remote: None,
         }
     }
 
@@ -77,6 +84,18 @@ impl AiSecret {
             google: None,
             claude_projects: None,
             gemini_web: Some(gw),
+            antigravity_remote: None,
+        }
+    }
+
+    pub fn antigravity_remote(ar: AntigravityRemoteSecret) -> Self {
+        Self {
+            provider: Provider::Gemini,
+            api_key: None,
+            google: None,
+            claude_projects: None,
+            gemini_web: None,
+            antigravity_remote: Some(ar),
         }
     }
 
@@ -124,6 +143,9 @@ impl ConnectorFactory for AiFactory {
         if let Some(gw) = secret.gemini_web {
             return Ok(Arc::new(GeminiWebConnector::from_init(init, gw)));
         }
+        if let Some(ar) = secret.antigravity_remote {
+            return Ok(Arc::new(AntigravityRemoteConnector::from_init(init, ar)));
+        }
         let client = secret
             .client()
             .ok_or_else(|| ConnectorError::NeedsSignIn("Add the key again".into()))?;
@@ -159,6 +181,12 @@ impl ConnectorFactory for AiFactory {
             Some("gemini-ultra" | "gemini_ultra" | "gemini-web" | "ultra")
         ) {
             return Box::new(GeminiWebLogin::default());
+        }
+        if matches!(
+            variant,
+            Some("antigravity-remote" | "antigravity_remote" | "agy-remote")
+        ) {
+            return Box::new(AntigravityRemoteLogin::default());
         }
         Box::new(AiLogin {
             provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
@@ -237,6 +265,7 @@ impl Login for AiLogin {
                     google: None,
                     claude_projects: None,
                     gemini_web: None,
+                    antigravity_remote: None,
                 };
                 // One tiny call proves the key before it's saved.
                 let client = secret.client().expect("key auth");
@@ -263,6 +292,7 @@ impl Login for AiLogin {
                         google: Some(tokens),
                         claude_projects: None,
                         gemini_web: None,
+                        antigravity_remote: None,
                     }),
                     Ok(_) => LoginStep::Failed { reason: "Google didn't return a refresh token.".into() },
                     Err(e) => LoginStep::Failed { reason: e.to_string() },

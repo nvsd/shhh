@@ -145,6 +145,18 @@ pub const ALL: &[ConnectorSpec] = &[
         in_prompt: true,
     },
     ConnectorSpec {
+        id: "antigravity-remote",
+        aliases: &["antigravity_remote", "agy-remote"],
+        name: "Antigravity Remote",
+        summary: "Live Antigravity Desktop chats over Remote Control",
+        waiting_who: "Antigravity Remote",
+        channel: Channel::Ai,
+        variant: Some("antigravity-remote"),
+        brand: Brand::Antigravity,
+        kind: Kind::AiWeb,
+        in_prompt: true,
+    },
+    ConnectorSpec {
         id: "antigravity",
         aliases: &["agy"],
         name: "Antigravity",
@@ -223,7 +235,8 @@ pub fn by_account(id: &AccountId) -> Option<&'static ConnectorSpec> {
     let ch = id.channel()?;
     if ch == Channel::Ai {
         let who = id.who().to_ascii_lowercase();
-        ALL.iter().find(|s| s.channel == Channel::Ai && s.variant == Some(who.as_str()))
+        let base = who.split(':').next().unwrap_or(who.as_str());
+        ALL.iter().find(|s| s.channel == Channel::Ai && s.variant == Some(base))
     } else {
         by_login(ch, None)
     }

@@ -769,6 +769,7 @@ pub fn chat_name(account: &AccountId) -> Option<&'static str> {
     match base {
         "gemini-ultra" => Some("Gemini"),
         "antigravity" => Some("Antigravity"),
+        "antigravity-remote" => Some("Antigravity Remote"),
         other => shhh_ai::Provider::from_key(other).map(|p| p.name()),
     }
 }

@@ -721,7 +721,13 @@ impl Connector for GmailConnector {
         if last.is_none() && fallback.is_empty() {
             return Err(ConnectorError::Fatal("No one to send this to".into()));
         }
-        let raw = mime::build_reply(
+        let mut files = Vec::new();
+        for a in &out.attachments {
+            let bytes = std::fs::read(&a.path)
+                .map_err(|e| ConnectorError::Fatal(format!("Couldn't read attachment {}: {e}", a.name)))?;
+            files.push((a.name.clone(), a.mime.clone(), bytes));
+        }
+        let raw = mime::build_reply_with_attachments(
             &self.email,
             &self.name,
             last,
@@ -729,6 +735,7 @@ impl Connector for GmailConnector {
             if new { "" } else { &out.thread_title },
             &out.body,
             &out.local_id,
+            &files,
         );
         let mut body = serde_json::json!({ "raw": raw });
         if thread.is_some() {
@@ -768,6 +775,10 @@ impl Connector for GmailConnector {
             messages: t.messages.iter().map(|m| mime::to_message(m, &self.email)).collect(),
             more: false,
         })
+    }
+
+    async fn fetch(&self, remote: &str) -> Result<Vec<u8>, ConnectorError> {
+        fetch_attachment(self, remote).await
     }
 }
 

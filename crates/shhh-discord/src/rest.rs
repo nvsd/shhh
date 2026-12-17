@@ -204,6 +204,67 @@ impl Rest {
     pub async fn post_anon(&self, path: &str, body: &Value) -> Result<Value, ConnectorError> {
         self.call(reqwest::Method::POST, path, Some(body)).await
     }
+
+    /// Downloads an attachment from Discord's CDN (or media proxy).
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>, ConnectorError> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(ConnectorError::Fatal("Invalid Discord attachment URL".into()));
+        }
+        let resp = self.http.get(url).send().await.map_err(ConnectorError::transient)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ConnectorError::transient(format!("Discord attachment HTTP {}", status.as_u16())));
+        }
+        resp.bytes().await.map(|b| b.to_vec()).map_err(ConnectorError::transient)
+    }
+
+    /// Sends a message with file attachments using `multipart/form-data`.
+    pub async fn post_multipart(
+        &self,
+        path: &str,
+        payload: &Value,
+        files: &[(String, String, Vec<u8>)],
+    ) -> Result<Value, ConnectorError> {
+        let boundary = format!("shhh-boundary-{}", shhh_core::local_id());
+        let mut buf: Vec<u8> = Vec::new();
+        let json_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+        buf.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{json_str}\r\n"
+            )
+            .as_bytes(),
+        );
+        for (i, (name, mime, bytes)) in files.iter().enumerate() {
+            let safe_name = name.replace(['"', '\r', '\n'], "_");
+            let safe_mime = if mime.is_empty() { "application/octet-stream" } else { mime.as_str() };
+            buf.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{i}]\"; filename=\"{safe_name}\"\r\nContent-Type: {safe_mime}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            buf.extend_from_slice(bytes);
+            buf.extend_from_slice(b"\r\n");
+        }
+        buf.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let resp = self
+            .request(reqwest::Method::POST, path)
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(buf)
+            .send()
+            .await
+            .map_err(ConnectorError::transient)?;
+        let status = resp.status();
+        if status.as_u16() == 401 && self.token.is_some() {
+            return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            return Ok(serde_json::from_str(&text).unwrap_or_default());
+        }
+        Err(refusal(status.as_u16(), path, &text))
+    }
 }
 
 /// Turns a refused call into something a person can act on, and logs what Discord said

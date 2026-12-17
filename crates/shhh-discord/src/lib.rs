@@ -522,7 +522,20 @@ impl Connector for DiscordConnector {
         if let Some(r) = out.reply_to {
             body["message_reference"] = json!({ "channel_id": out.thread, "message_id": r });
         }
-        let m = self.rest().await.post(&format!("/channels/{}/messages", out.thread), &body).await?;
+        let m = if out.attachments.is_empty() {
+            self.rest().await.post(&format!("/channels/{}/messages", out.thread), &body).await?
+        } else {
+            let mut files = Vec::new();
+            for a in &out.attachments {
+                let bytes = std::fs::read(&a.path)
+                    .map_err(|e| ConnectorError::Fatal(format!("Couldn't read attachment {}: {e}", a.name)))?;
+                files.push((a.name.clone(), a.mime.clone(), bytes));
+            }
+            self.rest()
+                .await
+                .post_multipart(&format!("/channels/{}/messages", out.thread), &body, &files)
+                .await?
+        };
         let id = m["id"].as_str().map(str::to_owned);
         Ok(SendReceipt { thread: None,
             sent_at: m["timestamp"].as_str().and_then(map::iso_time).unwrap_or_else(shhh_core::now_unix),
@@ -550,6 +563,10 @@ impl Connector for DiscordConnector {
             list.as_array().into_iter().flatten().map(|m| map::to_message(m, &mut s.users, true)).collect()
         };
         Ok(Backfill { more: messages.len() as u32 == limit, messages })
+    }
+
+    async fn fetch(&self, remote: &str) -> Result<Vec<u8>, ConnectorError> {
+        self.rest().await.download(remote).await
     }
 
     fn retries_sends(&self) -> bool {

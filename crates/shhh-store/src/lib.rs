@@ -143,6 +143,7 @@ pub struct OutboxItem {
     pub body: String,
     pub reply_to: Option<String>,
     pub attempts: u32,
+    pub attachments: Vec<shhh_core::connector::OutgoingAttachment>,
 }
 
 /// Which threads the list shows.
@@ -336,6 +337,16 @@ impl Store {
         body: &str,
         reply_to: Option<&str>,
     ) -> Result<(String, MessageId)> {
+        self.enqueue_send_with_attachments(thread, body, reply_to, &[])
+    }
+
+    pub fn enqueue_send_with_attachments(
+        &mut self,
+        thread: &ThreadId,
+        body: &str,
+        reply_to: Option<&str>,
+        attachments: &[shhh_core::connector::OutgoingAttachment],
+    ) -> Result<(String, MessageId)> {
         let (account, _) = thread
             .split()
             .ok_or_else(|| StoreError::NotFound(thread.0.clone()))?;
@@ -351,19 +362,42 @@ impl Store {
         if !exists {
             return Err(StoreError::NotFound(thread.0.clone()));
         }
-        let parts = serde_json::to_string(&[Part::text(body)]).unwrap_or_default();
+        let mut msg_parts = Vec::new();
+        if !body.is_empty() {
+            msg_parts.push(Part::text(body));
+        }
+        for a in attachments {
+            let size = std::fs::metadata(&a.path).map(|m| m.len()).unwrap_or(0);
+            msg_parts.push(Part::Attachment {
+                remote: format!("file:{}", a.path),
+                name: a.name.clone(),
+                mime: a.mime.clone(),
+                size,
+                sha256: None,
+            });
+        }
+        if msg_parts.is_empty() {
+            msg_parts.push(Part::text(body));
+        }
+        let parts = serde_json::to_string(&msg_parts).unwrap_or_default();
+        let att_json = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".into());
+        let preview = if !body.is_empty() {
+            body.to_owned()
+        } else {
+            attachments.first().map(|a| a.name.clone()).unwrap_or_default()
+        };
         tx.execute(
             "INSERT INTO messages (id, account_id, thread_id, remote_id, local_id, sender_name,
                  from_me, sent_at, body_text, parts, status, reply_to)
              VALUES (?1, ?2, ?3, ?4, ?5, '', 1, ?6, ?7, ?8, 'pending', ?9)",
-            params![id.0, account.0, thread.0, remote, local, now as i64, body, parts, reply_to],
+            params![id.0, account.0, thread.0, remote, local, now as i64, preview, parts, reply_to],
         )?;
         tx.execute(
-            "INSERT INTO outbox (local_id, account_id, thread_id, body, reply_to, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![local, account.0, thread.0, body, reply_to, now as i64],
+            "INSERT INTO outbox (local_id, account_id, thread_id, body, reply_to, created_at, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![local, account.0, thread.0, body, reply_to, now as i64, att_json],
         )?;
-        bump_thread(&tx, &thread.0, now, body, true)?;
+        bump_thread(&tx, &thread.0, now, &preview, true)?;
         tx.execute(
             "UPDATE threads SET unread = 0, read_at = max(read_at, ?2) WHERE id = ?1",
             params![thread.0, now as i64],
@@ -378,12 +412,13 @@ impl Store {
     pub fn outbox(&self) -> Result<Vec<(OutboxItem, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT o.local_id, o.account_id, o.thread_id, t.remote_id, o.body, o.reply_to,
-                    o.attempts, o.state
+                    o.attempts, o.state, o.attachments
              FROM outbox o JOIN threads t ON t.id = o.thread_id
              ORDER BY o.created_at, o.local_id",
         )?;
         let rows = stmt
             .query_map([], |r| {
+                let att: String = r.get(8)?;
                 Ok((
                     OutboxItem {
                         local_id: r.get(0)?,
@@ -393,6 +428,7 @@ impl Store {
                         body: r.get(4)?,
                         reply_to: r.get(5)?,
                         attempts: r.get(6)?,
+                        attachments: serde_json::from_str(&att).unwrap_or_default(),
                     },
                     r.get::<_, String>(7)?,
                 ))
@@ -425,11 +461,12 @@ impl Store {
         let items = {
             let mut stmt = tx.prepare(
                 "SELECT o.local_id, o.account_id, o.thread_id, t.remote_id, o.body, o.reply_to,
-                        o.attempts
+                        o.attempts, o.attachments
                  FROM outbox o JOIN threads t ON t.id = o.thread_id
                  WHERE o.state = 'queued' ORDER BY o.created_at, o.local_id LIMIT ?1",
             )?;
             stmt.query_map(params![limit], |r| {
+                let att: String = r.get(7)?;
                 Ok(OutboxItem {
                     local_id: r.get(0)?,
                     account: AccountId(r.get(1)?),
@@ -438,6 +475,7 @@ impl Store {
                     body: r.get(4)?,
                     reply_to: r.get(5)?,
                     attempts: r.get(6)?,
+                    attachments: serde_json::from_str(&att).unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?

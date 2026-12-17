@@ -97,6 +97,8 @@ pub enum Overlay {
     Connect(Connect),
     /// "Remove work mail?"
     Remove(AccountId),
+    /// Full-size image preview lightbox.
+    Media { remote: String, name: String, size: u64 },
 }
 
 /// The steps of adding an account, one card each.
@@ -242,8 +244,14 @@ pub struct State {
     pub live: Option<live::Bridge>,
     /// Still waiting for the first data from the backend.
     pub loading: bool,
-    /// Photos shown inline, by attachment remote id (`None`: asked for, or couldn't load).
+    /// Photos and video thumbnails shown inline, by attachment remote id (`None`: asked for, or couldn't load).
     pub images: BTreeMap<String, Option<rune::image::Image>>,
+    /// Raw bytes for inline images so opening the lightbox can decode at full size.
+    pub raw_images: BTreeMap<String, Vec<u8>>,
+    /// Full-size image currently shown in `Overlay::Media`.
+    pub lightbox_image: Option<rune::image::Image>,
+    /// Files attached to the composer draft waiting to be sent.
+    pub pending_files: Vec<shhh_core::connector::OutgoingAttachment>,
     pub image_cache: Option<rune::ImageCache>,
     /// What ran from `/` and the palette, and when: ranks them next time.
     pub usage: rank::Usage,
@@ -291,6 +299,9 @@ impl State {
             live: None,
             loading: false,
             images: BTreeMap::new(),
+            raw_images: BTreeMap::new(),
+            lightbox_image: None,
+            pending_files: Vec::new(),
             image_cache: None,
             usage: rank::Usage::default(),
         }
@@ -564,20 +575,41 @@ impl State {
         }
         let Some(id) = self.selected.clone() else { return };
         let body = self.draft.text.trim().to_owned();
-        if body.is_empty() {
+        let attachments = std::mem::take(&mut self.pending_files);
+        if body.is_empty() && attachments.is_empty() {
             return;
         }
         self.now = self.now.max(now_unix());
         if self.live.is_some() {
-            self.cmd(live::Cmd::Send(id.clone(), body.clone()));
+            self.cmd(live::Cmd::Send(id.clone(), body.clone(), attachments.clone()));
         }
         let now = self.now;
         let msgs = self.messages.entry(id.clone()).or_default();
         let mut m = Msg::text(&format!("local-{}-{}", now, msgs.len()), "You", true, now, &body);
+        m.files = attachments
+            .iter()
+            .map(|a| {
+                let kind = model::MediaKind::detect(&a.mime, &a.name);
+                let size = std::fs::metadata(&a.path).map(|md| md.len()).unwrap_or(0);
+                model::File {
+                    name: a.name.clone(),
+                    size,
+                    mime: a.mime.clone(),
+                    kind,
+                    image: kind == model::MediaKind::Image,
+                    remote: format!("file:{}", a.path),
+                }
+            })
+            .collect();
         m.status = if self.live.is_some() { MessageStatus::Pending } else { MessageStatus::Sent };
         msgs.push(m);
+        let preview = if !body.is_empty() {
+            body
+        } else {
+            attachments.first().map(|a| a.name.clone()).unwrap_or_default()
+        };
         if let Some(c) = self.convo_mut(&id) {
-            c.preview = body;
+            c.preview = preview;
             c.preview_from_me = true;
             c.last_activity = now;
             c.draft = None;
@@ -824,10 +856,44 @@ impl State {
             self.cmd(live::Cmd::CancelLogin);
         }
         self.key_answers_login = false;
+        self.lightbox_image = None;
         self.overlay = None;
         if self.selected.is_some() {
             tx.focus("composer", false);
         }
+    }
+
+    /// Opens the native file picker to attach images, videos, or files to the draft.
+    pub fn pick_files(&mut self) {
+        self.cmd(live::Cmd::PickFiles);
+    }
+
+    /// Removes one pending attachment from the composer strip.
+    pub fn remove_pending_file(&mut self, index: usize) {
+        if index < self.pending_files.len() {
+            self.pending_files.remove(index);
+        }
+    }
+
+    /// Opens an image attachment in the full-size lightbox overlay.
+    pub fn open_media(&mut self, remote: String, name: String, size: u64) {
+        let full = match (self.raw_images.get(&remote), &self.image_cache) {
+            (Some(bytes), Some(cache)) => {
+                Some(cache.load_resized(bytes.clone(), [1200.0, 900.0], 2.0, rune::SurfaceFit::Fit))
+            }
+            _ => self.images.get(&remote).cloned().flatten(),
+        };
+        self.lightbox_image = full;
+        self.overlay = Some(Overlay::Media { remote, name, size });
+    }
+
+    /// Downloads (if needed) and opens any attachment (video, audio, PDF, image) in its native macOS app.
+    pub fn open_attachment(&mut self, remote: String, name: String) {
+        if remote.is_empty() {
+            return;
+        }
+        let Some(thread) = self.selected.clone() else { return };
+        self.cmd(live::Cmd::OpenAttachment { thread, remote, name });
     }
 
     pub fn open_settings(&mut self) {
@@ -1492,11 +1558,17 @@ impl State {
                 }
             }
             U::Messages { thread, msgs } => {
-                // Photos show inline: ask for each one's bytes once.
+                // Photos and video thumbnails show inline: ask for each one's bytes once.
                 for f in msgs.iter().flat_map(|m| &m.files) {
-                    if f.image && !f.remote.is_empty() && !self.images.contains_key(&f.remote) {
+                    let wants_thumb = matches!(f.kind, model::MediaKind::Image | model::MediaKind::Video);
+                    if wants_thumb && !f.remote.is_empty() && !self.images.contains_key(&f.remote) {
                         self.images.insert(f.remote.clone(), None);
-                        self.cmd(live::Cmd::Fetch(thread.clone(), f.remote.clone()));
+                        self.cmd(live::Cmd::Fetch {
+                            thread: thread.clone(),
+                            remote: f.remote.clone(),
+                            name: f.name.clone(),
+                            video: f.kind == model::MediaKind::Video,
+                        });
                     }
                 }
                 let first = !self.messages.contains_key(&thread);
@@ -1513,13 +1585,37 @@ impl State {
                 }
             }
             U::Blob { remote, bytes } => {
+                if let Some(b) = &bytes {
+                    if self.raw_images.len() >= 64 {
+                        if let Some(oldest) = self.raw_images.keys().next().cloned() {
+                            self.raw_images.remove(&oldest);
+                        }
+                    }
+                    self.raw_images.insert(remote.clone(), b.clone());
+                }
                 let img = match (bytes, &self.image_cache) {
                     (Some(b), Some(cache)) => {
-                        Some(cache.load_resized(b, [280.0, 360.0], 2.0, rune::SurfaceFit::Fit))
+                        Some(cache.load_resized(b, [320.0, 360.0], 2.0, rune::SurfaceFit::Fit))
                     }
                     _ => None,
                 };
                 self.images.insert(remote, img);
+            }
+            U::PickedFiles(files) => {
+                for f in files {
+                    let remote = format!("file:{}", f.path);
+                    let kind = model::MediaKind::detect(&f.mime, &f.name);
+                    if kind == model::MediaKind::Image
+                        && !self.images.contains_key(&remote)
+                        && let Ok(bytes) = std::fs::read(&f.path)
+                        && let Some(cache) = &self.image_cache
+                    {
+                        self.raw_images.insert(remote.clone(), bytes.clone());
+                        let img = cache.load_resized(bytes, [320.0, 360.0], 2.0, rune::SurfaceFit::Fit);
+                        self.images.insert(remote, Some(img));
+                    }
+                    self.pending_files.push(f);
+                }
             }
             U::Read(thread) => {
                 if self.selected.as_ref() == Some(&thread) {

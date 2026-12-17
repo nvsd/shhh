@@ -1309,7 +1309,17 @@ impl Connector for AgentConnector {
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
         let cwd = self.session_cwd(&out.thread);
-        let (program, args) = self.agent.reply_args(&out.thread, &out.body);
+        let mut prompt = out.body.clone();
+        if !out.attachments.is_empty() {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str("Attached files:");
+            for a in &out.attachments {
+                prompt.push_str(&format!("\n- {}", a.path));
+            }
+        }
+        let (program, args) = self.agent.reply_args(&out.thread, &prompt);
         let mut child = agent_command(program, &args, cwd.as_deref())
             .spawn()
             .map_err(|e| ConnectorError::Fatal(format!("Couldn't start {}: {e}", self.agent.name())))?;

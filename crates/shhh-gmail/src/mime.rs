@@ -366,6 +366,21 @@ pub fn build_reply(
     body: &str,
     local_id: &str,
 ) -> String {
+    build_reply_with_attachments(me, my_name, last, fallback_to, subject, body, local_id, &[])
+}
+
+/// An RFC 822 reply with optional file attachments (`multipart/mixed`), base64url-encoded.
+#[allow(clippy::too_many_arguments)]
+pub fn build_reply_with_attachments(
+    me: &str,
+    my_name: &str,
+    last: Option<&GmailMessage>,
+    fallback_to: &[String],
+    subject: &str,
+    body: &str,
+    local_id: &str,
+    attachments: &[(String, String, Vec<u8>)],
+) -> String {
     let (to, cc) = match last {
         Some(m) => reply_recipients(m, me),
         None => (fallback_to.to_vec(), Vec::new()),
@@ -373,8 +388,15 @@ pub fn build_reply(
     let subject = match last.and_then(|m| m.header("Subject")).or((!subject.is_empty()).then_some(subject)) {
         Some(s) if s.to_ascii_lowercase().starts_with("re:") => s.to_owned(),
         Some(s) => format!("Re: {s}"),
-        // A first email: its first line is the subject.
-        None => first_line_subject(body),
+        // A first email: its first line is the subject (or first attachment's name).
+        None => {
+            let s = first_line_subject(body);
+            if s.is_empty() {
+                attachments.first().map(|a| a.0.clone()).unwrap_or_else(|| "(no subject)".into())
+            } else {
+                s
+            }
+        }
     };
     let mut h = String::new();
     let from = if my_name.is_empty() || my_name == me {
@@ -396,14 +418,39 @@ pub fn build_reply(
             .unwrap_or_else(|| parent.to_owned());
         h.push_str(&format!("In-Reply-To: {parent}\r\nReferences: {refs}\r\n"));
     }
-    h.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-    let encoded = STANDARD.encode(body.replace("\r\n", "\n").replace('\n', "\r\n"));
-    let mut wrapped = String::new();
-    for chunk in encoded.as_bytes().chunks(76) {
-        wrapped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        wrapped.push_str("\r\n");
+    let wrap_b64 = |raw: &[u8]| -> String {
+        let encoded = STANDARD.encode(raw);
+        let mut out = String::with_capacity(encoded.len() + encoded.len() / 38 + 4);
+        for chunk in encoded.as_bytes().chunks(76) {
+            out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            out.push_str("\r\n");
+        }
+        out
+    };
+    let body_norm = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    if attachments.is_empty() {
+        h.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+        h.push_str(&wrap_b64(body_norm.as_bytes()));
+    } else {
+        let boundary = format!("shhh-mixed-{local_id}");
+        h.push_str(&format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        ));
+        h.push_str(&format!(
+            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        ));
+        h.push_str(&wrap_b64(body_norm.as_bytes()));
+        for (name, mime, bytes) in attachments {
+            let safe_name = name.replace(['"', '\r', '\n'], "_");
+            let safe_mime = if mime.is_empty() { "application/octet-stream" } else { mime.as_str() };
+            h.push_str(&format!(
+                "--{boundary}\r\nContent-Type: {safe_mime}; name=\"{safe_name}\"\r\nContent-Disposition: attachment; filename=\"{safe_name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            ));
+            h.push_str(&wrap_b64(bytes));
+        }
+        h.push_str(&format!("--{boundary}--\r\n"));
     }
-    URL_SAFE.encode(format!("{h}{wrapped}"))
+    URL_SAFE.encode(h)
 }
 
 #[cfg(test)]

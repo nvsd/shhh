@@ -14,6 +14,7 @@ pub enum Glyph {
     Alert,
     Archive,
     Attach,
+    Audio,
     Back,
     Call,
     Check,
@@ -44,6 +45,7 @@ pub enum Glyph {
     Trash,
     Undo,
     Unread,
+    Video,
     X,
 }
 
@@ -101,6 +103,8 @@ lucide!(G16_STOP, G12_STOP, "stop", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1 -2 2h-14
 lucide!(G16_TRASH, G12_TRASH, "trash", "M10 11v6M14 11v6M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2");
 lucide!(G16_UNDO, G12_UNDO, "undo", "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11");
 lucide!(G16_UNREAD, G12_UNREAD, "unread", "M22 7l-8.991 5.727a2 2 0 0 1-2.009 0L2 7M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z");
+lucide!(G16_AUDIO, G12_AUDIO, "audio", "M11 5 6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14");
+lucide!(G16_VIDEO, G12_VIDEO, "video", "M16 13l5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5M4 6h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z");
 lucide!(G16_X, G12_X, "x", "M18 6 6 18M6 6l12 12");
 
 impl Glyph {
@@ -115,6 +119,8 @@ impl Glyph {
             (Glyph::Archive, false) => &G12_ARCHIVE,
             (Glyph::Attach, true) => &G16_ATTACH,
             (Glyph::Attach, false) => &G12_ATTACH,
+            (Glyph::Audio, true) => &G16_AUDIO,
+            (Glyph::Audio, false) => &G12_AUDIO,
             (Glyph::Back, true) => &G16_BACK,
             (Glyph::Back, false) => &G12_BACK,
             (Glyph::Call, true) => &G16_CALL,
@@ -173,6 +179,8 @@ impl Glyph {
             (Glyph::Undo, false) => &G12_UNDO,
             (Glyph::Unread, true) => &G16_UNREAD,
             (Glyph::Unread, false) => &G12_UNREAD,
+            (Glyph::Video, true) => &G16_VIDEO,
+            (Glyph::Video, false) => &G12_VIDEO,
             (Glyph::X, true) => &G16_X,
             (Glyph::X, false) => &G12_X,
         }

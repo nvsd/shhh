@@ -23,7 +23,8 @@ pub enum Cmd {
     /// read now (opened on purpose); `false` marks it read only if it stays on screen for
     /// `DWELL` (passed over with J/K, or landed on after archiving).
     Open(ThreadId, bool),
-    Send(ThreadId, String),
+    /// Send a message with optional local file attachments.
+    Send(ThreadId, String, Vec<shhh_core::connector::OutgoingAttachment>),
     Retry(String),
     Discard(String),
     Read(ThreadId),
@@ -49,8 +50,12 @@ pub enum Cmd {
     CancelLogin,
     Remove(AccountId),
     Restart(AccountId),
-    /// An attachment's bytes (a photo to show inline), by its remote id.
-    Fetch(ThreadId, String),
+    /// An attachment's bytes (photo or video thumbnail to show inline), by its remote id.
+    Fetch { thread: ThreadId, remote: String, name: String, video: bool },
+    /// Download (if needed) and open an attachment in its native viewer (Preview, QuickTime, etc.).
+    OpenAttachment { thread: ThreadId, remote: String, name: String },
+    /// Open the native OS file picker and return selected files.
+    PickFiles,
 }
 
 /// What the backend sends back.
@@ -73,6 +78,8 @@ pub enum Update {
     Read(ThreadId),
     /// An attachment's bytes arrived (`None`: it couldn't be fetched).
     Blob { remote: String, bytes: Option<Vec<u8>> },
+    /// Files chosen from the native picker to attach to the draft.
+    PickedFiles(Vec<shhh_core::connector::OutgoingAttachment>),
     Error(String),
 }
 
@@ -337,7 +344,11 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                             Ok(())
                         }
                     }
-                    Cmd::Send(t, body) => e.send(&t, &body, None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")),
+                    Cmd::Send(t, body, attachments) => e
+                        .send_with_attachments(&t, &body, None, attachments)
+                        .await
+                        .map(|_| ())
+                        .map_err(|x| format!("Couldn't send: {x}")),
                     Cmd::Retry(l) => e.retry(&l).await.map_err(err),
                     Cmd::Discard(l) => e.discard(&l).await.map_err(err),
                     Cmd::Read(t) => e.mark_read(&t).await.map_err(err),
@@ -375,9 +386,16 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         });
                         Ok(())
                     }
-                    Cmd::Fetch(t, remote) => {
+                    Cmd::Fetch { thread: t, remote, name, video } => {
                         tokio::spawn(async move {
                             let bytes = match e.attachment(&t, &remote).await {
+                                Ok(b) if video => {
+                                    let name_c = name.clone();
+                                    tokio::task::spawn_blocking(move || video_thumbnail(&b, &name_c))
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                }
                                 Ok(b) => Some(b),
                                 Err(err) => {
                                     tracing::warn!(error = %err, "attachment fetch failed");
@@ -385,6 +403,39 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 }
                             };
                             o.send(Update::Blob { remote, bytes });
+                        });
+                        Ok(())
+                    }
+                    Cmd::OpenAttachment { thread: t, remote, name } => {
+                        tokio::spawn(async move {
+                            let res = if let Some(path) = remote.strip_prefix("file:") {
+                                open_local_file(std::path::Path::new(path))
+                            } else {
+                                match e.attachment(&t, &remote).await {
+                                    Ok(bytes) => {
+                                        let r = remote.clone();
+                                        let n = name.clone();
+                                        tokio::task::spawn_blocking(move || save_and_open(&r, &n, &bytes))
+                                            .await
+                                            .unwrap_or_else(|e| Err(e.to_string()))
+                                    }
+                                    Err(err) => Err(format!("Couldn't download {name}: {err}")),
+                                }
+                            };
+                            if let Err(msg) = res {
+                                o.send(Update::Error(msg));
+                            }
+                        });
+                        Ok(())
+                    }
+                    Cmd::PickFiles => {
+                        tokio::spawn(async move {
+                            let files = tokio::task::spawn_blocking(pick_files_native)
+                                .await
+                                .unwrap_or_default();
+                            if !files.is_empty() {
+                                o.send(Update::PickedFiles(files));
+                            }
                         });
                         Ok(())
                     }
@@ -590,5 +641,114 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 None => return,
             }
         }
+    }
+}
+
+/// Generates a PNG poster thumbnail for a video using macOS QuickLook (`qlmanage -t`).
+fn video_thumbnail(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, name);
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir().join(format!("shhh-thumb-{}", shhh_core::local_id()));
+        std::fs::create_dir_all(&tmp).ok()?;
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect();
+        let fname = if safe.is_empty() { "video.mp4".to_owned() } else { safe };
+        let vid_path = tmp.join(&fname);
+        std::fs::write(&vid_path, bytes).ok()?;
+        let _ = std::process::Command::new("/usr/bin/qlmanage")
+            .args(["-t", "-s", "640", "-o"])
+            .arg(&tmp)
+            .arg(&vid_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let thumb_path = tmp.join(format!("{fname}.png"));
+        let out = std::fs::read(&thumb_path).ok();
+        let _ = std::fs::remove_dir_all(&tmp);
+        out
+    }
+}
+
+/// Saves downloaded attachment bytes into a cache folder with its real filename and opens it.
+fn save_and_open(remote: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let base = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Library/Caches/Shhh/attachments"))
+        .unwrap_or_else(|| std::env::temp_dir().join("shhh-attachments"));
+    std::fs::create_dir_all(&base).map_err(|e| format!("Couldn't create cache folder: {e}"))?;
+    let mut hash: u64 = 14695981039346656037;
+    for b in remote.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+        .collect();
+    let fname = if safe.trim().is_empty() { "attachment".to_owned() } else { safe.trim().to_owned() };
+    let dest = base.join(format!("{hash:016x}-{fname}"));
+    std::fs::write(&dest, bytes).map_err(|e| format!("Couldn't save {fname}: {e}"))?;
+    open_local_file(&dest)
+}
+
+fn open_local_file(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("/usr/bin/open").arg(path).status();
+    #[cfg(not(target_os = "macos"))]
+    let status = std::process::Command::new("xdg-open").arg(path).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Couldn't open file (exit {})", s.code().unwrap_or(-1))),
+        Err(e) => Err(format!("Couldn't open file: {e}")),
+    }
+}
+
+/// Opens the native macOS file picker (`choose file with multiple selections allowed`).
+fn pick_files_native() -> Vec<shhh_core::connector::OutgoingAttachment> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+set chosen to choose file with prompt "Attach images, videos, or files" with multiple selections allowed
+set out to ""
+repeat with f in chosen
+    set out to out & (POSIX path of f) & linefeed
+end repeat
+return out
+"#;
+        let Ok(output) = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|p| {
+                let path = std::path::Path::new(p);
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                let mime = crate::model::guess_mime(&name).to_owned();
+                shhh_core::connector::OutgoingAttachment { name, mime, path: p.to_owned() }
+            })
+            .collect()
     }
 }

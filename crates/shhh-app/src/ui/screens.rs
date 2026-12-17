@@ -373,7 +373,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
         let quotes_open = s.quotes_open.contains(&m.id);
         let revealed = s.spoilers.contains(&m.id);
-        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open, revealed }));
+        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open, revealed, images: &s.images }));
     }
 
     let mut body = col().w_full().max_w(712.0).self_center().pt(8.0).pb(16.0).gap(16.0);
@@ -508,7 +508,7 @@ fn text_items<'a>(s: &'a State, c: &model::Convo, msgs: &'a [model::Msg], items:
         }
         if m.kind != model::MsgKind::Text {
             let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
-            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new(), quotes_open: false, revealed: false }));
+            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new(), quotes_open: false, revealed: false, images: &s.images }));
             continue;
         }
         let joins = |a: &model::Msg, b: &model::Msg| {
@@ -579,6 +579,7 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
         Overlay::Settings => (settings(s, t), true),
         Overlay::Connect(step) => (connect(s, step, t), false),
         Overlay::Remove(id) => (remove(s, id, t), false),
+        Overlay::Media { remote, name, size } => (media_lightbox(s, remote, name, *size, t), false),
     };
     let wrap = col().key("overlay").absolute(0.0, 0.0).w_full().h_full().fill(t.scrim).items_center().px(24.0);
     let wrap = if top { wrap.pt(96.0).pb(48.0) } else { wrap.justify_center() };
@@ -595,6 +596,7 @@ pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
         Overlay::Palette { new: false } => "palette",
         Overlay::Settings => "settings",
         Overlay::Remove(_) => "remove",
+        Overlay::Media { .. } => "media",
         Overlay::Connect(c) => match c {
             Connect::Pick => "pick",
             Connect::Waiting { .. } => "waiting",
@@ -1347,4 +1349,70 @@ fn agent_buttons(t: &Theme) -> El {
         );
     }
     r
+}
+
+/// Full-size image lightbox with filename, size, Open in native viewer, and Close.
+fn media_lightbox(s: &State, remote: &str, name: &str, size: u64, t: &Theme) -> El {
+    let img = s
+        .lightbox_image
+        .as_ref()
+        .or_else(|| s.images.get(remote).and_then(|o| o.as_ref()));
+    let (w, h) = match img {
+        Some(im) => {
+            let [iw, ih] = im.intrinsic_size().unwrap_or([640.0, 480.0]);
+            let k = (860.0 / iw).min(600.0 / ih).min(1.0);
+            ((iw * k).max(160.0), (ih * k).max(120.0))
+        }
+        None => (480.0, 320.0),
+    };
+    let preview = match img {
+        Some(im) => el()
+            .w(w)
+            .h(h)
+            .radius(12.0)
+            .fill(t.rise)
+            .pixels_fit(im.pixels(), rune::SurfaceFit::Fit),
+        None => el()
+            .w(w)
+            .h(h)
+            .radius(12.0)
+            .fill(t.rise)
+            .center()
+            .child(icon(Glyph::Image, 24.0, t.ink3)),
+    };
+    let r_open = remote.to_owned();
+    let n_open = name.to_owned();
+    let header = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .shrink()
+                .min_w(0.0)
+                .child(text(name.to_owned()).font(ty::UI_600).color(t.ink).truncate())
+                .child(text(time::size(size)).font(ty::META_NUM).color(t.ink3)),
+        )
+        .child(spacer())
+        .child(
+            button("media/open", "Open", Kind::Secondary, t)
+                .on_press(move |s: &mut State| s.open_attachment(r_open.clone(), n_open.clone())),
+        )
+        .child(
+            icon_button("media/close", "Close", Glyph::X, t.ink2, t)
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx)),
+        );
+    use crate::ui::comp::Lift as _;
+    col()
+        .key("media/card")
+        .max_w(900.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(16.0)
+        .fill(t.over)
+        .border(0.5, t.line2)
+        .lift(3, t)
+        .items_center()
+        .child(header)
+        .child(preview)
 }

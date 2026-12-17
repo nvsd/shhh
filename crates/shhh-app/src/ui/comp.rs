@@ -887,6 +887,8 @@ pub struct MsgView<'a> {
     pub quotes_open: bool,
     /// Discord spoilers pressed open.
     pub revealed: bool,
+    /// Inline photos and video thumbnails, by attachment remote id.
+    pub images: &'a std::collections::BTreeMap<String, Option<rune::image::Image>>,
 }
 
 /// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
@@ -1022,36 +1024,10 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
             }
         }
     }
-    for crate::model::File { name, size, image, .. } in &m.files {
-        c = c.child(if *image {
-            el().w(240.0)
-                .h(160.0)
-                .radius(12.0)
-                .fill(t.rise)
-                .my(2.0)
-                .px(12.0)
-                .py(10.0)
-                .items_end()
-                .role("img")
-                .label("Photo")
-                .child(text(name.clone()).font(ty::META).color(t.ink3))
-        } else {
-            row()
-                .h(36.0)
-                .pl(10.0)
-                .pr(12.0)
-                .gap(8.0)
-                .my(2.0)
-                .center_y()
-                .radius(8.0)
-                .fill(t.hov)
-                .border(0.5, t.line)
-                .cursor(Cursor::Pointer)
-                .hover_fill(t.rise)
-                .child(icon(Glyph::File, 16.0, t.ink2))
-                .child(text(name.clone()).font(ty::UI_500).color(t.ink))
-                .child(text(time::size(*size)).font(ty::META_NUM).color(t.ink3))
-        });
+    for (i, f) in m.files.iter().enumerate() {
+        c = c.child(
+            attachment_view(f, i, [12.0; 4], t.hov, t.ink, false, v.images, t).my(2.0),
+        );
     }
     for (i, card) in m.cards.iter().enumerate() {
         c = c.child(super::discord::card(card, format!("card{i}"), t));
@@ -1427,49 +1403,7 @@ pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
         let first = v.first && i == 0;
         let last = v.last && alone && i + 1 == files;
         let corners = bubble_corners(mine, first, last);
-        let img = (f.image).then(|| v.images.get(&f.remote).cloned().flatten()).flatten();
-        c = c.child(match img {
-            Some(img) => {
-                let [w, h] = img.intrinsic_size().unwrap_or([240.0, 180.0]);
-                let k = (280.0 / w).min(360.0 / h).min(1.0);
-                el().key(format!("img{i}"))
-                    .w((w * k).max(48.0))
-                    .h((h * k).max(48.0))
-                    .corners(corners)
-                    .fill(t.rise)
-                    .role("img")
-                    .label(f.name.clone())
-                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
-            }
-            None if f.image => el()
-                .key(format!("img{i}"))
-                .w(240.0)
-                .h(180.0)
-                .corners(corners)
-                .fill(t.rise)
-                .center()
-                .role("img")
-                .label("Photo")
-                .child(icon(Glyph::Image, 16.0, t.ink3)),
-            None => row()
-                .key(format!("file{i}"))
-                .max_w(320.0)
-                .pl(12.0)
-                .pr(16.0)
-                .py(10.0)
-                .gap(10.0)
-                .center_y()
-                .corners(corners)
-                .fill(fill)
-                .child(icon(Glyph::File, 16.0, ink))
-                .child(
-                    col()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(text(f.name.clone()).font(ty::UI_500).color(ink).truncate())
-                        .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
-                ),
-        });
+        c = c.child(attachment_view(f, i, corners, fill, ink, mine, v.images, t));
     }
     if !m.text.is_empty() {
         let first = v.first && files == 0;
@@ -1904,7 +1838,77 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         }
         c = c.child(l);
     } else {
-        let can_send = !s.draft.text.trim().is_empty();
+        let can_send = !s.draft.text.trim().is_empty() || !s.pending_files.is_empty();
+        if !s.pending_files.is_empty() {
+            let mut strip = row()
+                .key("composer/files")
+                .w_full()
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .wrap();
+            for (idx, a) in s.pending_files.iter().enumerate() {
+                let kind = crate::model::MediaKind::detect(&a.mime, &a.name);
+                let remote = format!("file:{}", a.path);
+                let thumb = (kind == crate::model::MediaKind::Image)
+                    .then(|| s.images.get(&remote).cloned().flatten())
+                    .flatten();
+                let remove = el()
+                    .key(format!("attach/rm/{idx}"))
+                    .role("button")
+                    .label(format!("Remove {}", a.name))
+                    .cursor(Cursor::Pointer)
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .fill(t.rise)
+                    .hover_fill(t.line2)
+                    .center()
+                    .on_press(move |s: &mut State| s.remove_pending_file(idx))
+                    .child(icon(Glyph::X, 12.0, t.ink2));
+                let chip = if let Some(img) = thumb {
+                    row()
+                        .key(format!("attach/item/{idx}"))
+                        .gap(6.0)
+                        .pl(4.0)
+                        .pr(6.0)
+                        .py(4.0)
+                        .center_y()
+                        .radius(12.0)
+                        .fill(t.over)
+                        .border(0.5, t.line2)
+                        .child(
+                            el().size(36.0, 36.0)
+                                .radius(8.0)
+                                .fill(t.rise)
+                                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+                        )
+                        .child(text(a.name.clone()).font(ty::META_500).color(t.ink).max_w(140.0).truncate())
+                        .child(remove)
+                } else {
+                    let g = match kind {
+                        crate::model::MediaKind::Image => Glyph::Image,
+                        crate::model::MediaKind::Video => Glyph::Video,
+                        crate::model::MediaKind::Audio => Glyph::Audio,
+                        crate::model::MediaKind::File => Glyph::File,
+                    };
+                    row()
+                        .key(format!("attach/item/{idx}"))
+                        .h(32.0)
+                        .pl(10.0)
+                        .pr(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(12.0)
+                        .fill(t.over)
+                        .border(0.5, t.line2)
+                        .child(icon(g, 14.0, t.ink2))
+                        .child(text(a.name.clone()).font(ty::META_500).color(t.ink).max_w(160.0).truncate())
+                        .child(remove)
+                };
+                strip = strip.child(chip);
+            }
+            c = c.child(strip);
+        }
         let field = text_input(&s.draft, ty::MSG)
             .key("composer")
             .label(it.placeholder.clone())
@@ -1946,7 +1950,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .key("attach")
             .role("button")
             .label("Attach a file")
-            .help("Add files")
+            .help("Add images, videos, or files")
             .focusable(true)
             .cursor(Cursor::Pointer)
             .size(32.0, 32.0)
@@ -1956,6 +1960,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .hover_fill(t.hov)
             .press_fill(t.rise)
             .focus_ring(1.5, 1.0, t.focus)
+            .on_press(|s: &mut State| s.pick_files())
             .child(icon(Glyph::Plus, 16.0, t.ink2));
         let boxr = row()
             .w_full()
@@ -1992,4 +1997,187 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         c = c.child(n);
     }
     c
+}
+
+/// Renders an image, video, audio clip, or generic file attachment inside a message or bubble.
+#[allow(clippy::too_many_arguments)]
+fn attachment_view(
+    f: &crate::model::File,
+    i: usize,
+    corners: [f32; 4],
+    fill: Color,
+    ink: Color,
+    mine: bool,
+    images: &std::collections::BTreeMap<String, Option<rune::image::Image>>,
+    t: &Theme,
+) -> El {
+    use crate::model::MediaKind;
+    let img = matches!(f.kind, MediaKind::Image | MediaKind::Video)
+        .then(|| images.get(&f.remote).cloned().flatten())
+        .flatten();
+    let remote = f.remote.clone();
+    let name = f.name.clone();
+    let size = f.size;
+
+    match f.kind {
+        MediaKind::Image => match img {
+            Some(img) => {
+                let [w, h] = img.intrinsic_size().unwrap_or([280.0, 200.0]);
+                let k = (320.0 / w).min(360.0 / h).min(1.0);
+                let mut e = el()
+                    .key(format!("img{i}"))
+                    .w((w * k).max(64.0))
+                    .h((h * k).max(64.0))
+                    .corners(corners)
+                    .fill(t.rise)
+                    .role("img")
+                    .label(f.name.clone())
+                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+                if !remote.is_empty() {
+                    e = e
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.open_media(remote.clone(), name.clone(), size));
+                }
+                e
+            }
+            None => {
+                let mut e = el()
+                    .key(format!("img{i}"))
+                    .w(240.0)
+                    .h(168.0)
+                    .corners(corners)
+                    .fill(t.rise)
+                    .center()
+                    .role("img")
+                    .label(f.name.clone())
+                    .child(icon(Glyph::Image, 16.0, t.ink3));
+                if !remote.is_empty() {
+                    e = e
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+                }
+                e
+            }
+        },
+        MediaKind::Video => {
+            let (vw, vh) = match &img {
+                Some(im) => {
+                    let [w, h] = im.intrinsic_size().unwrap_or([320.0, 180.0]);
+                    let k = (320.0 / w).min(240.0 / h).min(1.0);
+                    ((w * k).max(200.0), (h * k).max(120.0))
+                }
+                None => (280.0, 164.0),
+            };
+            let play_badge = el()
+                .size(44.0, 44.0)
+                .radius(22.0)
+                .fill(t.scrim)
+                .center()
+                .child(icon(Glyph::Play, 16.0, t.on_ink));
+            let label_bar = row()
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(6.0)
+                .center_y()
+                .fill(t.scrim)
+                .child(icon(Glyph::Video, 12.0, t.on_ink))
+                .child(text(f.name.clone()).font(ty::META_500).color(t.on_ink).shrink().min_w(0.0).truncate())
+                .child(spacer())
+                .child(text(time::size(f.size)).font(ty::META_NUM).color(t.on_ink.alpha(0.8)));
+            let mut card = col()
+                .key(format!("vid{i}"))
+                .w(vw)
+                .h(vh)
+                .corners(corners)
+                .fill(t.rise)
+                .border(0.5, t.line)
+                .role("button")
+                .label(format!("Play video {}", f.name))
+                .child(el().w_full().grow(1.0).center().child(play_badge))
+                .child(label_bar);
+            if let Some(im) = img {
+                card = card.pixels_fit(im.pixels(), rune::SurfaceFit::Fill);
+            }
+            if !remote.is_empty() {
+                card = card
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            }
+            card
+        }
+        MediaKind::Audio => {
+            let mut pill = row()
+                .key(format!("aud{i}"))
+                .min_w(220.0)
+                .max_w(320.0)
+                .pl(10.0)
+                .pr(14.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .corners(corners)
+                .fill(fill)
+                .border(0.5, t.line)
+                .role("button")
+                .label(format!("Play audio {}", f.name))
+                .child(
+                    el().size(28.0, 28.0)
+                        .radius(14.0)
+                        .fill(if mine { ink.alpha(0.18) } else { t.rise })
+                        .center()
+                        .child(icon(Glyph::Play, 12.0, ink)),
+                )
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(icon(Glyph::Audio, 12.0, if mine { ink.alpha(0.8) } else { t.ink2 }))
+                                .child(text(f.name.clone()).font(ty::UI_500).color(ink).shrink().min_w(0.0).truncate()),
+                        )
+                        .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
+                );
+            if !remote.is_empty() {
+                pill = pill
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(if mine { fill } else { t.rise })
+                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            }
+            pill
+        }
+        MediaKind::File => {
+            let mut pill = row()
+                .key(format!("file{i}"))
+                .max_w(320.0)
+                .pl(12.0)
+                .pr(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .corners(corners)
+                .fill(fill)
+                .border(0.5, t.line)
+                .role("button")
+                .label(format!("Open {}", f.name))
+                .child(icon(Glyph::File, 16.0, ink))
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text(f.name.clone()).font(ty::UI_500).color(ink).truncate())
+                        .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
+                );
+            if !remote.is_empty() {
+                pill = pill
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(if mine { fill } else { t.rise })
+                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            }
+            pill
+        }
+    }
 }

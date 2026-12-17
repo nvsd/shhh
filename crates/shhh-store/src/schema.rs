@@ -142,4 +142,8 @@ CREATE TABLE person_facts (
 );
 CREATE INDEX person_facts_active ON person_facts (person_id, fact_key) WHERE invalid_at IS NULL;
 "#,
+    // 4: file attachments on outgoing messages.
+    r#"
+ALTER TABLE outbox ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+"#,
 ];

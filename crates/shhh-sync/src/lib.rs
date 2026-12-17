@@ -606,11 +606,22 @@ impl EngineHandle {
         body: &str,
         reply_to: Option<&str>,
     ) -> Result<MessageId> {
+        self.send_with_attachments(thread, body, reply_to, Vec::new()).await
+    }
+
+    /// Queues a message with optional local file attachments.
+    pub async fn send_with_attachments(
+        &self,
+        thread: &ThreadId,
+        body: &str,
+        reply_to: Option<&str>,
+        attachments: Vec<shhh_core::connector::OutgoingAttachment>,
+    ) -> Result<MessageId> {
         let (thread, body, reply_to) =
             (thread.clone(), body.to_owned(), reply_to.map(str::to_owned));
         let id = self
             .write(move |s| {
-                let r = s.enqueue_send(&thread, &body, reply_to.as_deref());
+                let r = s.enqueue_send_with_attachments(&thread, &body, reply_to.as_deref(), &attachments);
                 let mut ch = Changes::default();
                 ch.threads.insert(thread);
                 (r, ch)
@@ -699,6 +710,10 @@ impl EngineHandle {
     /// An attachment's bytes: from `blobs/` when already downloaded, else from the network
     /// (then kept).
     pub async fn attachment(&self, thread: &ThreadId, remote: &str) -> Result<Vec<u8>> {
+        if let Some(path) = remote.strip_prefix("file:") {
+            return std::fs::read(path)
+                .map_err(|e| EngineError::Connector(ConnectorError::Fatal(format!("Couldn't read {path}: {e}"))));
+        }
         let r = remote.to_owned();
         if let Some(p) = self.query(move |s| s.remote_blob(&r)).await
             && let Ok(b) = std::fs::read(p)
@@ -994,6 +1009,7 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
                 history,
                 thread_title: title,
                 recipients,
+                attachments: item.attachments.clone(),
             };
             let result = connector.send(out).await;
             let local = item.local_id.clone();

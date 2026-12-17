@@ -193,11 +193,74 @@ pub enum MsgKind {
     Tool,
 }
 
+/// Kind of attachment, inferred from MIME type and filename extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    #[default]
+    File,
+}
+
+impl MediaKind {
+    pub fn detect(mime: &str, name: &str) -> MediaKind {
+        let m = mime.trim().to_ascii_lowercase();
+        if m.starts_with("image/") {
+            return MediaKind::Image;
+        }
+        if m.starts_with("video/") {
+            return MediaKind::Video;
+        }
+        if m.starts_with("audio/") {
+            return MediaKind::Audio;
+        }
+        let ext = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "avif" | "tiff" | "tif" => MediaKind::Image,
+            "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "3gp" | "ogv" => MediaKind::Video,
+            "mp3" | "m4a" | "wav" | "ogg" | "opus" | "aac" | "flac" | "caf" | "amr" => MediaKind::Audio,
+            _ => MediaKind::File,
+        }
+    }
+}
+
+/// Guesses a MIME type from a filename or path extension.
+pub fn guess_mime(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" | "heif" => "image/heic",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" | "md" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
 /// An attachment on a message.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct File {
     pub name: String,
     pub size: u64,
+    pub mime: String,
+    pub kind: MediaKind,
     pub image: bool,
     /// The network's id, to fetch the bytes ("" in the sample inbox).
     pub remote: String,
@@ -205,7 +268,9 @@ pub struct File {
 
 impl File {
     pub fn new(name: &str, size: u64, image: bool) -> File {
-        File { name: name.into(), size, image, remote: String::new() }
+        let mime = if image { "image/png" } else { guess_mime(name) };
+        let kind = if image { MediaKind::Image } else { MediaKind::detect(mime, name) };
+        File { name: name.into(), size, mime: mime.into(), kind, image: kind == MediaKind::Image, remote: String::new() }
     }
 }
 
@@ -289,12 +354,17 @@ impl Msg {
             .parts
             .iter()
             .filter_map(|p| match p {
-                Part::Attachment { name, size, mime, remote, .. } => Some(File {
-                    name: name.clone(),
-                    size: *size,
-                    image: mime.starts_with("image/"),
-                    remote: remote.clone(),
-                }),
+                Part::Attachment { name, size, mime, remote, .. } => {
+                    let kind = MediaKind::detect(mime, name);
+                    Some(File {
+                        name: name.clone(),
+                        size: *size,
+                        mime: mime.clone(),
+                        kind,
+                        image: kind == MediaKind::Image,
+                        remote: remote.clone(),
+                    })
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

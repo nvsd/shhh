@@ -53,6 +53,14 @@ pub struct ConnectorInit {
     pub sink: EventSink,
 }
 
+/// A local file attached to an outgoing message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutgoingAttachment {
+    pub name: String,
+    pub mime: String,
+    pub path: String,
+}
+
 /// A message to send.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outgoing {
@@ -70,6 +78,8 @@ pub struct Outgoing {
     pub thread_title: String,
     /// Remote ids of the thread's other participants (email recipients).
     pub recipients: Vec<String>,
+    /// Local files to upload/send with this message.
+    pub attachments: Vec<OutgoingAttachment>,
 }
 
 /// The network accepted a send.

@@ -301,6 +301,14 @@ impl State {
         self.accounts.iter().any(|a| a.channel == Channel::Ai)
     }
 
+    /// An AI that can write: a Claude, OpenAI or Gemini account. Read-only AI accounts
+    /// (Claude Code, Codex, ChatGPT or Gemini history) don't count.
+    pub fn has_model(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.channel == Channel::Ai && shhh_ai::providers::Provider::from_key(a.id.who()).is_some())
+    }
+
     pub fn first_run(&self) -> bool {
         self.live.is_some() && !self.loading && self.accounts.is_empty()
     }
@@ -551,6 +559,10 @@ impl State {
     /// ⌘J: AI writes a reply into the composer, in amber, for you to edit or send.
     pub fn ai_draft(&mut self, tx: &mut Tx) {
         let Some(id) = self.selected.clone() else { return };
+        if self.live.is_some() && !self.has_model() {
+            self.pick(Channel::Ai, tx);
+            return;
+        }
         if self.live.is_some() {
             self.cmd(live::Cmd::AiDraft(id));
         } else {
@@ -561,8 +573,17 @@ impl State {
     }
 
     /// "Catch up": what came in, in a few lines from AI.
+    /// Without an AI it opens "Connect AI" and leaves the list and read state alone. With one it
+    /// shows Unread but opens nothing, so nothing is marked read behind the person's back.
     pub fn catch_up(&mut self, tx: &mut Tx) {
-        self.set_scope(Scope::Unread, tx);
+        if self.live.is_some() && !self.has_model() {
+            self.pick(Channel::Ai, tx);
+            return;
+        }
+        self.scope = Scope::Unread;
+        self.scope_open = false;
+        self.close_search();
+        tx.scroll_to_y("rows/scroll", 0.0);
         if self.live.is_some() {
             self.catch_up = Some("Catching up.".into());
             self.cmd(live::Cmd::CatchUp);
@@ -1060,6 +1081,11 @@ impl State {
                 Ok(_) => {}
                 Err(e) => self.error = Some(e),
             },
+            // No usable AI (none added, or its key is gone): ask for one rather than show the error.
+            U::CatchUp(Err(e)) if e.starts_with("Add ") => {
+                self.catch_up = None;
+                self.pick(Channel::Ai, tx);
+            }
             U::CatchUp(r) => self.catch_up = Some(r.unwrap_or_else(|e| e)),
             U::Error(e) => self.error = Some(e),
         }

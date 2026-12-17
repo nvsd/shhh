@@ -176,6 +176,16 @@ fn slash_followed_by_text_is_sent_as_text() {
     rt.update(|s, _| s.draft.replace_text("/shrug ok"));
     settle(&mut rt);
     assert!(rt.find("slash/menu").is_none());
+
+fn catch_up_opens_nothing_and_marks_nothing_read() {
+    let mut rt = runtime();
+    let before = rt.state.selected.clone();
+    let unread: Vec<u32> = rt.state.convos.iter().map(|c| c.unread).collect();
+    rt.update(|s, tx| s.catch_up(tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.selected, before);
+    assert_eq!(rt.state.convos.iter().map(|c| c.unread).collect::<Vec<_>>(), unread);
+    assert!(rt.state.catch_up.is_some());
 }
 
 #[test]

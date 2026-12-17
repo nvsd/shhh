@@ -284,7 +284,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         meta,
         back: narrow,
         actions: true,
-        ai: s.has_ai() && c.channel != Channel::Ai,
+        ai: s.has_model() && c.channel != Channel::Ai,
         pinned: c.pinned,
         muted: c.muted,
         lead: (lead - 18.0).max(0.0),
@@ -489,17 +489,31 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     let convo = |c: &model::Convo| OptionItem {
         label: c.title.clone(),
         channel: Some(c.brand()),
+        // What it's about, so four "Amazon.com" hits read apart: the subject, else the last line.
         sub: {
+            let about = if c.subject.is_empty() { &c.preview } else { &c.subject };
+            let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
             let l = s.account_label(&c.account);
-            if l.is_empty() { c.subtitle.clone() } else { l }
+            match (about.is_empty(), l.is_empty()) {
+                (true, true) => c.subtitle.clone(),
+                (true, false) => l,
+                (false, true) => about,
+                (false, false) => format!("{about} · {l}"),
+            }
         },
+        time: time::age(c.last_activity, s.now),
         tall: true,
         ..OptionItem::default()
     };
     let mut convos: Vec<&model::Convo> = s
         .convos
         .iter()
-        .filter(|c| q.is_empty() || c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q))
+        .filter(|c| {
+            q.is_empty()
+                || c.title.to_lowercase().contains(&q)
+                || c.subtitle.to_lowercase().contains(&q)
+                || c.subject.to_lowercase().contains(&q)
+        })
         .filter(|c| !new || c.kind != ThreadKind::Channel)
         .collect();
     convos.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
@@ -508,10 +522,11 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
         out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
     }
     if !new {
-        let ai = s.has_ai();
+        // Catch up always shows: without an AI it opens "Connect AI" instead.
+        let ai = s.has_model();
         let acts: [(&str, Glyph, &str, Pal, bool); 5] = [
             ("New message", Glyph::Plus, "⌘N", Pal::New, true),
-            ("Catch up", Glyph::Ai, "", Pal::CatchUp, ai),
+            ("Catch up", Glyph::Ai, "", Pal::CatchUp, true),
             (if s.hold.is_some() { "Stop holding notifications" } else { "Hold notifications" }, Glyph::Hold, "⌘⇧H", Pal::Hold, true),
             ("Draft a reply with AI", Glyph::Ai, "⌘J", Pal::Draft, ai && s.selected.is_some()),
             ("Settings", Glyph::More, "⌘,", Pal::Settings, true),

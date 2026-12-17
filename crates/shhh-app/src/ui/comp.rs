@@ -203,6 +203,8 @@ pub struct OptionItem {
     pub glyph: Option<Glyph>,
     pub count: String,
     pub sub: String,
+    /// Age at the right edge ("2h"), for conversations.
+    pub time: String,
     pub key: String,
     pub selected: bool,
     pub tall: bool,
@@ -246,6 +248,9 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
         r = r.child(text(it.sub.clone()).font(ty::META_NUM).color(t.ink3).shrink().truncate());
     }
     r = r.child(spacer());
+    if !it.time.is_empty() {
+        r = r.child(text(it.time.clone()).font(ty::META_NUM).color(t.ink3));
+    }
     if !it.key.is_empty() {
         r = r.child(key_chip(&it.key, t));
     }

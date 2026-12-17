@@ -203,10 +203,10 @@ fn scope_menu(s: &State, t: &Theme) -> El {
         let sc = scope.clone();
         opts.child(option(key, &it, t).on_press(move |s: &mut State, tx: &mut Tx| s.set_scope(sc.clone(), tx)))
     };
-    let item = |label: &str, glyph: Option<Glyph>, ch: Option<Channel>, key: &str, scope: &Scope, count: u32| OptionItem {
+    let item = |label: &str, glyph: Option<Glyph>, brand: Option<Brand>, key: &str, scope: &Scope, count: u32| OptionItem {
         label: label.into(),
         glyph,
-        channel: ch.map(Into::into),
+        channel: brand,
         key: key.into(),
         selected: &s.scope == scope,
         count: if count > 0 { count.to_string() } else { String::new() },
@@ -226,11 +226,12 @@ fn scope_menu(s: &State, t: &Theme) -> El {
         }
         let sc = Scope::Channel(*ch);
         let key = format!("⌘{}", i + 3);
-        opts = add(opts, format!("scope/{}", model::short(*ch)), item(model::short(*ch), None, Some(*ch), &key, &sc, unread_in(&|c| c.channel == *ch)), sc);
+        opts = add(opts, format!("scope/{}", model::short(*ch)), item(model::short(*ch), None, Some((*ch).into()), &key, &sc, unread_in(&|c| c.channel == *ch)), sc);
         if accounts.len() > 1 {
             for a in accounts {
                 let sc = Scope::Account(a.id.clone());
-                let mut it = item(&a.label, None, None, "", &sc, unread_in(&|c| c.account == a.id));
+                let brand = Brand::of(a.channel, a.id.as_str());
+                let mut it = item(&a.label, None, Some(brand), "", &sc, unread_in(&|c| c.account == a.id));
                 it.indent = true;
                 opts = add(opts, format!("scope/{}", a.id.as_str()), it, sc);
             }
@@ -1086,27 +1087,7 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                 col()
                     .w_full()
                     .gap(8.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .child(
-                                button("connect/claude-projects", "Claude Projects", Kind::Secondary, t)
-                                    .on_press(|s: &mut State, tx: &mut Tx| {
-                                        s.begin_login(Channel::Ai, Some("claude-projects"), tx)
-                                    }),
-                            )
-                            .child(
-                                button("connect/gemini-ultra", "Gemini Ultra", Kind::Secondary, t)
-                                    .on_press(|s: &mut State, tx: &mut Tx| {
-                                        s.begin_login(Channel::Ai, Some("gemini-ultra"), tx)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        button("connect/chatgpt", "Sign in to ChatGPT", Kind::Secondary, t)
-                            .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
-                    )
+                    .child(ai_web_buttons(t))
                     .child(agent_buttons(t)),
                 )
                 .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
@@ -1259,8 +1240,22 @@ impl Margin for El {
     }
 }
 
-/// Claude Code and Codex, when their sessions are on this computer: one press adds them, no
-/// sign-in. Also how a removed one comes back.
+/// Web-session AI connectors (Claude Projects, Gemini Ultra, ChatGPT), from `connectors::ALL`.
+fn ai_web_buttons(t: &Theme) -> El {
+    let mut c = col().w_full().gap(8.0);
+    for spec in crate::connectors::ALL.iter().filter(|s| s.kind == crate::connectors::Kind::AiWeb) {
+        let ch = spec.channel;
+        let variant = spec.variant;
+        c = c.child(
+            button(format!("connect/{}", spec.id), spec.name, Kind::Secondary, t)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.begin_login(ch, variant, tx)),
+        );
+    }
+    c
+}
+
+/// Local coding agents (Claude Code, Codex, Antigravity), when their sessions are on this
+/// computer: one press adds them, no sign-in. Also how a removed one comes back.
 fn agent_buttons(t: &Theme) -> El {
     let mut r = row().w_full().gap(8.0);
     for a in shhh_ai::agents::Agent::present() {

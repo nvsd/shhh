@@ -15,6 +15,7 @@ use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind, now_unix};
 
 pub mod backend;
+pub mod connectors;
 pub mod discord_md;
 pub mod live;
 pub mod logs;
@@ -863,20 +864,14 @@ impl State {
         }
     }
 
-    /// Signs one account in again. Claude Code and Codex have nothing to sign in to: they're
-    /// added again straight away.
+    /// Signs one account in again using its [`connectors::ConnectorSpec`].
     pub fn sign_in_account(&mut self, id: &AccountId, tx: &mut Tx) {
-        // AI accounts that read a website (or Claude Code) go straight back to that sign-in.
-        let web = match id.as_str().strip_prefix("ai:") {
-            Some("claude-projects") => Some("claude-projects"),
-            Some("gemini-ultra") => Some("gemini-ultra"),
-            Some("chatgpt-web") => Some("chatgpt-web"),
-            _ => None,
-        };
-        if let Some(v) = web {
-            self.begin_login(Channel::Ai, Some(v), tx);
-        } else if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
-            self.begin_login(Channel::Ai, Some(a.key()), tx);
+        if let Some(spec) = connectors::by_account(id) {
+            if spec.kind == connectors::Kind::AiApi {
+                self.pick(Channel::Ai, tx);
+            } else {
+                self.begin_login(spec.channel, spec.variant, tx);
+            }
         } else if let Some(c) = id.channel() {
             self.sign_in(c, tx);
         }
@@ -884,19 +879,13 @@ impl State {
 
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
-        let step = match (c, variant) {
-            (Channel::Email, _) => Connect::Waiting { who: "Gmail".into() },
-            (Channel::Discord, _) => Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c },
-            (Channel::GoogleMessages | Channel::GoogleFi, _) => {
-                Connect::Waiting { who: "Google Messages".into() }
-            }
-            (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
-            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini".into() },
-            (Channel::Ai, Some("chatgpt-web")) => Connect::Waiting { who: "ChatGPT".into() },
-            (Channel::Ai, Some(k)) if shhh_ai::agents::Agent::from_key(k).is_some() => {
-                Connect::Waiting { who: shhh_ai::agents::Agent::from_key(k).map_or("", |a| a.name()).into() }
-            }
-            _ => Connect::Waiting { who: "the network".into() },
+        let step = if c == Channel::Discord {
+            Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c }
+        } else {
+            let who = connectors::by_login(c, variant)
+                .map(|s| s.waiting_who)
+                .unwrap_or("the network");
+            Connect::Waiting { who: who.into() }
         };
         self.overlay = Some(Overlay::Connect(step));
         let channel = if c == Channel::GoogleFi { Channel::GoogleMessages } else { c };
@@ -1252,16 +1241,19 @@ impl State {
         }
         push(0.15, "scope:archived".into(), "Show Archived".into(), "Switch to Archived".into(), "⌘8", Some(Glyph::Archive), None, Slash::Scope(Scope::Archived));
 
-        // Connect accounts (previously nested under Settings → Add account → Pick → Connect AI).
-        push(0.1, "connect:gmail".into(), "Connect Gmail".into(), "Add a Gmail account".into(), "", None, Some(Brand::Gmail), Slash::Connect(Channel::Email, None));
-        push(0.1, "connect:messages".into(), "Connect Google Messages".into(), "Pair your phone for texts and Fi".into(), "", None, Some(Brand::Messages), Slash::Connect(Channel::GoogleMessages, None));
-        push(0.1, "connect:discord".into(), "Connect Discord".into(), "Add your Discord account".into(), "", None, Some(Brand::Discord), Slash::Connect(Channel::Discord, None));
-        push(0.1, "connect:claude-projects".into(), "Connect Claude Projects".into(), "Bring in your claude.ai chats".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-projects")));
-        push(0.1, "connect:gemini-ultra".into(), "Connect Gemini Ultra".into(), "Bring in your gemini.google.com chats".into(), "", None, Some(Brand::Gemini), Slash::Connect(Channel::Ai, Some("gemini-ultra")));
-        push(0.1, "connect:chatgpt".into(), "Connect ChatGPT".into(), "Bring in your chatgpt.com chats".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("chatgpt-web")));
-        push(0.1, "connect:claude-code".into(), "Connect Claude Code".into(), "Local Claude Code sessions on this Mac".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-code")));
-        push(0.1, "connect:codex".into(), "Connect Codex".into(), "Local Codex sessions on this Mac".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("codex")));
-        push(0.1, "connect:antigravity".into(), "Connect Antigravity".into(), "Local Antigravity sessions on this Mac".into(), "", None, Some(Brand::Antigravity), Slash::Connect(Channel::Ai, Some("antigravity")));
+        // Connect accounts, driven from the unified ConnectorSpec registry.
+        for spec in connectors::prompt_specs() {
+            push(
+                0.1,
+                format!("connect:{}", spec.id),
+                format!("Connect {}", spec.name),
+                spec.summary.into(),
+                "",
+                None,
+                Some(spec.brand),
+                Slash::Connect(spec.channel, spec.variant),
+            );
+        }
         push(0.1, "connect:ai-key".into(), "Connect AI with API key".into(), "Paste a Claude, OpenAI or Gemini API key".into(), "", Some(Glyph::Plus), None, Slash::Connect(Channel::Ai, None));
 
         // Per-account actions (previously unfolded inside Settings → Accounts).

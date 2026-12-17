@@ -51,32 +51,12 @@ pub fn step_json(step: &LoginStep) -> Value {
     }
 }
 
-/// Which network `add` means, from a friendly name.
+/// Which network `add` means, from a friendly name (driven by `connectors::ALL`).
 pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
-    Ok(match name.to_lowercase().as_str() {
-        "gmail" | "email" => (Channel::Email, None),
-        "discord" => (Channel::Discord, None),
-        "messages" | "gm" | "fi" | "sms" => (Channel::GoogleMessages, None),
-        "sandbox" | "test" => (Channel::Other, None),
-        "chatgpt" | "openai" => (Channel::Ai, Some("openai")),
-        "claude-code" | "claudecode" | "cc" => (Channel::Ai, Some("claude-code")),
-        "codex" => (Channel::Ai, Some("codex")),
-        "antigravity" | "agy" => (Channel::Ai, Some("antigravity")),
-        "chatgpt-web" | "chatgpt-history" => (Channel::Ai, Some("chatgpt-web")),
-        "claude-projects" | "claude_projects" | "projects" => {
-            (Channel::Ai, Some("claude-projects"))
-        }
-        "gemini-ultra" | "gemini_ultra" | "gemini-web" | "ultra" => {
-            (Channel::Ai, Some("gemini-ultra"))
-        }
-        p => match Provider::from_key(p) {
-            Some(p) => (Channel::Ai, Some(p.key())),
-            None => return Err(
-                "unknown network: use gmail, discord, messages, claude, claude-projects, gemini-ultra, openai, gemini, claude-code, codex, chatgpt-history or sandbox"
-                    .into(),
-            ),
-        },
-    })
+    if let Some(spec) = crate::connectors::by_id(name) {
+        return Ok((spec.channel, spec.variant));
+    }
+    Err(format!("unknown network: use {}", crate::connectors::network_list()))
 }
 
 /// Persistent in-memory search & Mini Mode intelligence synced incrementally from `messages.seq`.

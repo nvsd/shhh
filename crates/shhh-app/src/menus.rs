@@ -84,5 +84,5 @@ pub fn items() -> Vec<MenuItem<State>> {
 
 /// The main window's app with its menu bar.
 pub fn app() -> App<State> {
-    items().into_iter().fold(App::new(crate::app_spec()), App::menu_item)
+    items().into_iter().fold(App::new(crate::app_spec()), App::menu_item).on_key_capture(|s, ev, tx| s.nav_key(ev, tx))
 }

@@ -958,6 +958,67 @@ impl State {
 
     // ---- keys ------------------------------------------------------------------------------
 
+    /// Ctrl+N / Ctrl+P move down and up whatever list is open (palette, `/` commands, the scope
+    /// menu, any dialog's rows); with nothing open they cycle chats. Tab / Shift+Tab cycle chats
+    /// too while nothing is focused (or only an empty composer is) and nothing is open.
+    pub fn nav_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if let Some(by) = ctrl_np(ev) {
+            if let Some(o) = &self.overlay {
+                if let Overlay::Palette { new } = o {
+                    let n = ui::screens::palette_len(self, *new);
+                    if n > 0 {
+                        self.palette_sel = wrap(self.palette_sel.min(n - 1), by, n);
+                    }
+                } else {
+                    let scope = format!("overlay/{}", ui::screens::overlay_tag(o));
+                    if by > 0 { tx.focus_next_in(scope, true) } else { tx.focus_previous_in(scope, true) }
+                }
+            } else if self.scope_open {
+                if by > 0 { tx.focus_next_in("scope/menu", true) } else { tx.focus_previous_in("scope/menu", true) }
+            } else if self.slash_query().is_some() {
+                let n = self.slash_items().len();
+                if n > 0 {
+                    self.slash_sel = wrap(self.slash_sel.min(n - 1), by, n);
+                }
+            } else {
+                self.cycle(by, tx);
+            }
+            return true;
+        }
+        if ev.key != Key::Tab || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        let free = match tx.focused() {
+            None => true,
+            Some("composer") => self.draft.text.trim().is_empty(),
+            _ => false,
+        };
+        if !free || self.overlay.is_some() || self.scope_open || self.slash_query().is_some() {
+            return false;
+        }
+        self.cycle(if ev.mods.shift { -1 } else { 1 }, tx);
+        true
+    }
+
+    /// Moves to the next (`1`) or previous (`-1`) chat in the list, wrapping at either end.
+    pub fn cycle(&mut self, by: i32, tx: &mut Tx) {
+        let ids: Vec<ThreadId> = self.visible().iter().map(|c| c.id.clone()).collect();
+        let n = ids.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|s| ids.iter().position(|i| i == s));
+        let next = match at {
+            Some(i) => wrap(i, by, n),
+            None if by < 0 => n - 1,
+            None => 0,
+        };
+        let id = ids[next].clone();
+        self.peek(id.clone());
+        tx.scroll_into_view_in("rows/scroll", format!("row/{}", id.as_str()));
+        self.scroll_conv(tx);
+    }
+
     /// Window-wide shortcuts. Letters (J, K, E, U, P, M, R) only work outside text fields.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let typing = tx.focused().is_some_and(|k| k == "composer" || k == "search" || k == "palette/input" || k == "key");
@@ -1541,3 +1602,26 @@ fn raw_errors_more(s: &mut State) {
 mod tests;
 #[cfg(test)]
 mod menu_tests;
+
+/// `i` moved by `by` in a list of `n`, wrapping at either end.
+fn wrap(i: usize, by: i32, n: usize) -> usize {
+    (i as i64 + by as i64).rem_euclid(n as i64) as usize
+}
+
+/// Ctrl+N (`1`) or Ctrl+P (`-1`), the Emacs list keys. On macOS only, where Ctrl is not the
+/// shortcut key; elsewhere Ctrl+N stays New message.
+pub fn ctrl_np(ev: &KeyEvent) -> Option<i32> {
+    if !cfg!(target_os = "macos") || !ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+        return None;
+    }
+    let c = match &ev.key {
+        Key::Command(c) => c.to_ascii_lowercase(),
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next()?.to_ascii_lowercase(),
+        _ => return None,
+    };
+    match c {
+        'n' | '\u{e}' => Some(1),
+        'p' | '\u{10}' => Some(-1),
+        _ => None,
+    }
+}

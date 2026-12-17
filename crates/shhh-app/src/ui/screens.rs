@@ -556,7 +556,7 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
 /// Which card the overlay shows. Each card (and each connect step) mounts fresh under its own
 /// key, so macOS accessibility never keeps the last card's frames and actions: pressing a row
 /// of one step must not run the row that sat there on the step before.
-fn overlay_tag(o: &Overlay) -> &'static str {
+pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
     match o {
         Overlay::Palette { new: true } => "new",
         Overlay::Palette { new: false } => "palette",
@@ -593,6 +593,11 @@ enum Pal {
     Settings,
     /// No account can reach what was typed: add one.
     Connect,
+}
+
+/// How many rows the palette shows now.
+pub(crate) fn palette_len(s: &State, new: bool) -> usize {
+    palette_items(s, new).len()
 }
 
 fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {

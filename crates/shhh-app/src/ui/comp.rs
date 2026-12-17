@@ -1267,7 +1267,7 @@ fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
     e
 }
 
-/// A data table from a mail (a receipt's lines): a quiet grid, figures to the right.
+/// A data table from a mail (a receipt's lines): a clean grid, figures to the right.
 fn table(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: MailInk, t: &Theme) -> El {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
     let font = if tone.font == ty::READ { ty::UI } else { tone.font };

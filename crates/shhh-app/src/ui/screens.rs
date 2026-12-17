@@ -1054,30 +1054,61 @@ fn actions() -> El {
 }
 
 fn channel_list(t: &Theme, key: &str) -> El {
-    let mut c = col().w_full();
-    // Google Fi texts arrive through Google Messages (same pairing), so Fi has no entry of its own.
-    for ch in [Channel::Email, Channel::GoogleMessages, Channel::Discord, Channel::Ai] {
+    let mut c = col()
+        .key(format!("{key}/list"))
+        .w_full()
+        .max_h(440.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
+    for spec in crate::connectors::prompt_specs() {
+        let ch = spec.channel;
+        let variant = spec.variant;
         c = c.child(
             row()
-                .key(format!("{key}/{}", model::short(ch)))
+                .key(format!("{key}/{}", spec.id))
                 .role("button")
-                .label(format!("{} {}", ch.name(), model::connect_hint(ch)))
+                .label(format!("{} {}", spec.name, spec.summary))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .w_full()
-                .h(48.0)
+                .h(44.0)
                 .gap(12.0)
                 .center_y()
                 .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
                 .hover_fill(t.hov)
                 .focus_ring(1.5, -1.5, t.focus)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.pick(ch, tx))
-                .child(channel(ch, Tone::Color, 16.0, t))
-                .child(text(if ch == Channel::Email { "Email".to_owned() } else { ch.name().to_owned() }).font(ty::UI_500).color(t.ink))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if ch == Channel::Discord {
+                        s.pick(Channel::Discord, tx);
+                    } else {
+                        s.begin_login(ch, variant, tx);
+                    }
+                })
+                .child(channel(spec.brand, Tone::Color, 16.0, t))
+                .child(text(spec.name).font(ty::UI_500).color(t.ink))
                 .child(spacer())
-                .child(text(model::connect_hint(ch)).font(ty::SM).color(t.ink3)),
+                .child(text(spec.summary).font(ty::SM).color(t.ink3).shrink().truncate()),
         );
     }
+    c = c.child(
+        row()
+            .key(format!("{key}/ai-key"))
+            .role("button")
+            .label("API key Claude, OpenAI or Gemini key")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(44.0)
+            .gap(12.0)
+            .center_y()
+            .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
+            .hover_fill(t.hov)
+            .focus_ring(1.5, -1.5, t.focus)
+            .on_press(|s: &mut State, tx: &mut Tx| s.pick(Channel::Ai, tx))
+            .child(icon(Glyph::Plus, 16.0, t.ink2))
+            .child(text("API key").font(ty::UI_500).color(t.ink))
+            .child(spacer())
+            .child(text("Claude, OpenAI or Gemini").font(ty::SM).color(t.ink3)),
+    );
     c
 }
 

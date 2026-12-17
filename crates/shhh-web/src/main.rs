@@ -81,7 +81,7 @@ mod real {
     }
 
     enum Job {
-        Cookies(Vec<Wanted>),
+        Cookies { wanted: Vec<Wanted>, reveal_at: Option<Instant> },
         Script { js: String, started: Instant, limit: Duration },
     }
 
@@ -204,10 +204,19 @@ mod real {
                                 required: c["required"].as_bool().unwrap_or(true),
                             })
                             .collect();
-                        job = Some(Job::Cookies(wanted));
+                        // When `visible: false` (e.g. messages.google.com/web/config), keep the
+                        // window hidden for 2.5s so an already-signed-in session grabs cookies
+                        // silently without flashing raw JSON, and only reveal it if the user
+                        // actually needs to sign in.
+                        let reveal_at = (!visible).then(|| Instant::now() + Duration::from_millis(2500));
+                        job = Some(Job::Cookies { wanted, reveal_at });
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
-                        window.set_visible(true);
-                        window.set_focus();
+                        if visible {
+                            window.set_visible(true);
+                            window.set_focus();
+                        } else {
+                            window.set_visible(false);
+                        }
                     }
                     if !url.is_empty() && webview.load_url(&url).is_err() {
                         job = None;
@@ -235,12 +244,12 @@ mod real {
                         }
                     }
                 }
-                Event::NewEvents(StartCause::ResumeTimeReached { .. }) => match &job {
-                    Some(Job::Cookies(wanted)) => {
+                Event::NewEvents(StartCause::ResumeTimeReached { .. }) => match &mut job {
+                    Some(Job::Cookies { wanted, reveal_at }) => {
                         let Ok(all) = webview.cookies() else { return };
                         let mut found = Map::new();
                         let mut ok = true;
-                        for w in wanted {
+                        for w in wanted.iter() {
                             let mut hit = false;
                             for c in all.iter().filter(|c| {
                                 name_matches(c.name(), &w.name)
@@ -257,6 +266,12 @@ mod real {
                             job = None;
                             window.set_visible(false);
                             reply(json!({"cookies": found}));
+                        } else if let Some(at) = *reveal_at
+                            && Instant::now() >= at
+                        {
+                            *reveal_at = None;
+                            window.set_visible(true);
+                            window.set_focus();
                         }
                     }
                     Some(Job::Script { started, limit, .. }) if started.elapsed() > *limit => {

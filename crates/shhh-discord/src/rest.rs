@@ -106,7 +106,10 @@ impl Rest {
             return;
         }
         if let Some(b) = self.fetch_build_number().await {
+            tracing::info!(build = b, "discord build number refreshed");
             self.build = b;
+        } else {
+            tracing::warn!(fallback = self.build, "discord build number fetch failed; using fallback");
         }
     }
 
@@ -178,6 +181,9 @@ impl Rest {
                 continue;
             }
             if status.as_u16() == 401 && self.token.is_some() {
+                let text = resp.text().await.unwrap_or_default();
+                let preview: String = text.chars().take(200).collect();
+                tracing::warn!(path, %preview, "discord REST 401 unauthorized");
                 return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
             }
             if status.as_u16() == 204 {

@@ -192,7 +192,11 @@ impl Login for DiscordLogin {
                         reason: "Discord didn't hand over the sign-in. Open discord.com in your browser, sign in, then try again.".into(),
                     };
                 }
-                tracing::info!("discord web sign-in: got a token");
+                tracing::info!(
+                    token_len = token.len(),
+                    has_dots = token.matches('.').count(),
+                    "discord web sign-in: got a token"
+                );
                 return self.finish(token, String::new(), String::new()).await;
             }
             if !self.asked {
@@ -494,9 +498,13 @@ impl Connector for DiscordConnector {
             match result {
                 Ok(()) => failures = 0,
                 Err(gateway::GatewayError::Auth) => {
+                    tracing::warn!(user_id = %self.secret.user_id, build, "discord gateway auth rejected (4004)");
                     return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
                 }
-                Err(gateway::GatewayError::Sink(e)) => return Err(e),
+                Err(gateway::GatewayError::Sink(e)) => {
+                    tracing::warn!(error = %e, "discord dispatch/sink failed");
+                    return Err(e);
+                }
                 Err(gateway::GatewayError::Other(e)) => {
                     tracing::info!(error = %e, resumable = session.id.is_some(), "discord gateway dropped");
                     failures += 1;

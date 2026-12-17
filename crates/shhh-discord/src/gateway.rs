@@ -88,12 +88,23 @@ where
         (Some(_), Some(r)) => with_query(r, url),
         _ => url.to_owned(),
     };
+    tracing::info!(
+        target = %target,
+        resuming = session.id.is_some(),
+        build,
+        token_len = token.len(),
+        "discord gateway connecting"
+    );
     let mut req = target.into_client_request().map_err(|e| GatewayError::Other(e.to_string()))?;
     req.headers_mut().insert("Origin", "https://discord.com".parse().expect("header"));
     req.headers_mut().insert("User-Agent", crate::rest::USER_AGENT.parse().expect("header"));
-    let (ws, _) = tokio_tungstenite::connect_async(req)
+    let (ws, resp) = tokio_tungstenite::connect_async(req)
         .await
-        .map_err(|e| GatewayError::Other(format!("couldn't reach Discord: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "discord gateway handshake failed");
+            GatewayError::Other(format!("couldn't reach Discord: {e}"))
+        })?;
+    tracing::info!(status = resp.status().as_u16(), "discord gateway connected");
     let (mut write, mut read) = ws.split();
     let mut inflater = Inflater::default();
 
@@ -123,6 +134,8 @@ where
             },
             Some(Ok(WsMessage::Close(frame))) => {
                 let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1000);
+                let reason = frame.as_ref().map(|f| f.reason.as_str()).unwrap_or("");
+                tracing::warn!(code, reason, live, seq = ?session.seq, "discord gateway closed");
                 return match code {
                     4004 => Err(GatewayError::Auth),
                     // Bad sequence, session timed out or invalid: identify afresh next time.
@@ -137,9 +150,13 @@ where
             }
             Some(Ok(_)) => continue,
             Some(Err(e)) => {
+                tracing::warn!(error = %e, live, "discord gateway read error");
                 return if live { Ok(()) } else { Err(GatewayError::Other(e.to_string())) };
             }
-            None => return if live { Ok(()) } else { Err(GatewayError::Other("connection ended".into())) },
+            None => {
+                tracing::warn!(live, "discord gateway stream ended");
+                return if live { Ok(()) } else { Err(GatewayError::Other("connection ended".into())) };
+            }
         };
         let v: Value = match serde_json::from_str(&text) {
             Ok(v) => v,
@@ -157,10 +174,11 @@ where
                     tokio::time::Instant::now() + Duration::from_millis(jitter),
                     Duration::from_millis(ms),
                 );
-                let hello = match (&session.id, session.seq) {
-                    (Some(id), Some(seq)) => json!({"op": 6, "d": {"token": token, "session_id": id, "seq": seq}}),
-                    _ => identify(token, build),
+                let (op_sent, hello) = match (&session.id, session.seq) {
+                    (Some(id), Some(seq)) => (6, json!({"op": 6, "d": {"token": token, "session_id": id, "seq": seq}})),
+                    _ => (2, identify(token, build)),
                 };
+                tracing::info!(heartbeat_ms = ms, op_sent, build, "discord gateway hello -> sending auth");
                 write
                     .send(WsMessage::text(hello.to_string()))
                     .await
@@ -171,10 +189,14 @@ where
                 let hb = json!({"op": 1, "d": session.seq});
                 write.send(WsMessage::text(hb.to_string())).await.map_err(|e| GatewayError::Other(e.to_string()))?;
             }
-            7 => return Ok(()),
+            7 => {
+                tracing::info!("discord gateway requested reconnect (op 7)");
+                return Ok(());
+            }
             9 => {
-                // Invalid session. `d: true` means resumable.
-                if !v["d"].as_bool().unwrap_or(false) {
+                let resumable = v["d"].as_bool().unwrap_or(false);
+                tracing::warn!(resumable, "discord gateway invalid session (op 9)");
+                if !resumable {
                     *session = Session::default();
                 }
                 return Ok(());

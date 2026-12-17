@@ -19,8 +19,10 @@ use crate::ops::Ops;
 /// What the window asks of the backend.
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    /// The conversation on screen: load its messages, mark it read, follow its changes.
-    Open(ThreadId),
+    /// The conversation on screen: load its messages and follow its changes. `true` marks it
+    /// read now (opened on purpose); `false` marks it read only if it stays on screen for
+    /// `DWELL` (passed over with J/K, or landed on after archiving).
+    Open(ThreadId, bool),
     Send(ThreadId, String),
     Retry(String),
     Discard(String),
@@ -63,8 +65,13 @@ pub enum Update {
     Started(ThreadId),
     /// A conversation started here now lives under the network's id.
     Moved { from: ThreadId, to: ThreadId },
+    /// The conversation on screen stayed long enough to count as read, and was marked read.
+    Read(ThreadId),
     Error(String),
 }
+
+/// How long a conversation must stay on screen before Shhh marks it read on its network.
+pub const DWELL: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub struct Bridge {
     cmds: Option<UnboundedSender<Cmd>>,
@@ -188,6 +195,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;
     let mut open: Option<ThreadId> = None;
+    // When the open conversation, shown but not opened on purpose, counts as read.
+    let mut dwell: Option<tokio::time::Instant> = None;
     let mut login: Option<tokio::task::JoinHandle<()>> = None;
     let login_input: Arc<tokio::sync::Mutex<Option<UnboundedSender<LoginInput>>>> = Arc::default();
     loop {
@@ -203,9 +212,10 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         }
                         if let Some(t) = &open && (ch.threads.contains(t) || ch.gone.contains(t)) {
                             messages(&engine, t, &out).await;
-                            // The open conversation stays read while new messages arrive.
+                            // The open conversation stays read while new messages arrive, once
+                            // it counts as read.
                             let id = t.clone();
-                            let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                            let unread = dwell.is_none() && engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
                             if unread {
                                 let _ = engine.mark_read(t).await;
                             }
@@ -219,12 +229,33 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Err(_) => return,
                 }
             }
+            _ = async { tokio::time::sleep_until(dwell.unwrap()).await }, if dwell.is_some() => {
+                dwell = None;
+                if let Some(t) = open.clone() {
+                    let id = t.clone();
+                    let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                    let marked = if unread { engine.mark_read(&t).await } else { Ok(()) };
+                    match marked {
+                        Ok(()) => out.send(Update::Read(t)),
+                        Err(x) => out.send(Update::Error(err(x))),
+                    }
+                }
+            }
             c = cmds.recv() => {
                 let Some(c) = c else { engine.shutdown(); return };
                 let e = engine.clone();
                 let o = out.clone();
                 let r: Result<(), String> = match c {
-                    Cmd::Open(t) => {
+                    Cmd::Open(t, read) => {
+                        // Moving on cancels a wait for the last one; reopening the same
+                        // conversation keeps it.
+                        if open.as_ref() != Some(&t) {
+                            dwell = None;
+                        }
+                        let fresh = open.as_ref() != Some(&t) || read;
+                        if fresh && !read {
+                            dwell = Some(tokio::time::Instant::now() + DWELL);
+                        }
                         // A conversation started here and left with nothing written goes away.
                         if let Some(prev) = open.replace(t.clone())
                             && prev != t
@@ -234,7 +265,12 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         }
                         messages(&e, &t, &o).await;
                         let _ = e.backfill(&t, 50).await;
-                        e.mark_read(&t).await.map_err(err)
+                        if read {
+                            dwell = None;
+                            e.mark_read(&t).await.map_err(err)
+                        } else {
+                            Ok(())
+                        }
                     }
                     Cmd::Send(t, body) => e.send(&t, &body, None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")),
                     Cmd::Retry(l) => e.retry(&l).await.map_err(err),

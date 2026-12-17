@@ -196,3 +196,42 @@ fn api_keys_are_told_apart_by_prefix() {
     assert_eq!(key_provider("AIzaSyAbc"), Some(("gemini", "Gemini")));
     assert_eq!(key_provider("hello"), None);
 }
+
+#[test]
+fn passing_over_rows_with_j_and_k_leaves_them_unread() {
+    let mut rt = runtime();
+    let unread: Vec<ThreadId> = rt.state.convos.iter().filter(|c| c.unread > 0).map(|c| c.id.clone()).collect();
+    assert!(!unread.is_empty());
+    for _ in 0..8 {
+        key(&mut rt, Key::Text("j".into()), false, false);
+    }
+    for _ in 0..3 {
+        key(&mut rt, Key::Text("k".into()), false, false);
+    }
+    for id in &unread {
+        assert!(rt.state.convo(id).unwrap().unread > 0, "{} stays unread", id.as_str());
+    }
+    assert_eq!(rt.state.read_here, None);
+    // The backend says it stayed on screen long enough: now it counts as read.
+    let on = rt.state.selected.clone().unwrap();
+    rt.update(|s, tx| s.receive(live::Update::Read(on.clone()), tx));
+    assert_eq!(rt.state.convo(&on).unwrap().unread, 0);
+    assert_eq!(rt.state.read_here, Some(on));
+}
+
+#[test]
+fn archiving_moves_on_without_reading_the_next_one() {
+    let mut rt = runtime();
+    let help = id(&rt, "help");
+    rt.update(|s, _| s.select(help.clone()));
+    settle(&mut rt);
+    let next = {
+        let v = rt.state.visible();
+        let i = v.iter().position(|c| c.id == help).unwrap();
+        v[i + 1].id.clone()
+    };
+    let before = rt.state.convo(&next).unwrap().unread;
+    key(&mut rt, Key::Text("e".into()), false, false);
+    assert_eq!(rt.state.selected, Some(next.clone()));
+    assert_eq!(rt.state.convo(&next).unwrap().unread, before);
+}

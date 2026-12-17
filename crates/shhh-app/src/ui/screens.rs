@@ -404,7 +404,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
             col()
                 .key("conv/scroll")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .scroll(rune::ScrollSpec { stick_bottom: true })
+                .scroll(rune::ScrollSpec { stick_bottom: !email })
                 .child(col().w_full().px(24.0).pt(comp::HEADER_H + 8.0).pb(dock).child(body)),
         )
         .child(

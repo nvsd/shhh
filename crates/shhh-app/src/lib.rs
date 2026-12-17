@@ -169,6 +169,9 @@ pub struct State {
     /// Messages of conversations opened so far (all of them, in the sample inbox).
     pub messages: BTreeMap<ThreadId, Vec<Msg>>,
     pub selected: Option<ThreadId>,
+    /// The selected conversation once it counts as read: opened on purpose, or looked at for a
+    /// moment. Passing over a row with J/K, or landing on one after archiving, doesn't count.
+    pub read_here: Option<ThreadId>,
     /// The first message that came in since you last looked: the "New" marker goes above it.
     pub fresh_from: Option<String>,
     pub scope: Scope,
@@ -223,6 +226,7 @@ impl State {
             convos: Vec::new(),
             messages: BTreeMap::new(),
             selected: None,
+            read_here: None,
             fresh_from: None,
             scope: Scope::Inbox,
             scope_open: false,
@@ -340,8 +344,18 @@ impl State {
 
     // ---- opening ---------------------------------------------------------------------------
 
-    /// Selects a conversation without UI side effects (scenes and tests use it too).
+    /// Selects a conversation and marks it read (scenes and tests use it too).
     pub fn select(&mut self, id: ThreadId) {
+        self.show(id, true);
+    }
+
+    /// Selects a conversation without marking it read yet: the backend marks it read once it
+    /// has stayed on screen for a moment (see `live::DWELL`).
+    pub fn peek(&mut self, id: ThreadId) {
+        self.show(id, false);
+    }
+
+    fn show(&mut self, id: ThreadId, read: bool) {
         self.save_draft();
         let Some(c) = self.convo(&id).cloned() else { return };
         if self.selected.as_ref() != Some(&id) {
@@ -355,22 +369,38 @@ impl State {
             self.draft_ai = false;
             self.email_open = false;
         }
-        if let Some(c) = self.convo_mut(&id) {
-            c.unread = 0;
+        let already = self.read_here.as_ref() == Some(&id);
+        if read || already {
+            if let Some(c) = self.convo_mut(&id) {
+                c.unread = 0;
+            }
+            self.read_here = Some(id.clone());
+        } else {
+            self.read_here = None;
         }
         self.selected = Some(id.clone());
         self.error = None;
         if !matches!(&self.summary, Some((t, _)) if t == &id) {
             self.summary = None;
         }
-        self.cmd(live::Cmd::Open(id));
+        self.cmd(live::Cmd::Open(id, read && !already));
     }
 
     pub fn open(&mut self, id: ThreadId, tx: &mut Tx) {
         self.select(id);
         self.narrow_conv = true;
         self.scope_open = false;
-        tx.scroll_to_bottom_instant("conv/scroll");
+        self.scroll_conv(tx);
+    }
+
+    /// Puts a freshly shown conversation at its start: an email at the top, so it reads from
+    /// the greeting rather than the footer; a chat at its latest message.
+    fn scroll_conv(&self, tx: &mut Tx) {
+        if self.current().is_some_and(|c| c.is_email()) {
+            tx.scroll_to_y("conv/scroll", 0.0);
+        } else {
+            tx.scroll_to_bottom_instant("conv/scroll");
+        }
     }
 
     /// Keeps the composer's text with its conversation when you leave it.
@@ -402,9 +432,9 @@ impl State {
             None => 0,
         };
         let id = ids[next].clone();
-        self.select(id.clone());
+        self.peek(id.clone());
         tx.scroll_into_view_in("rows/scroll", format!("row/{}", id.as_str()));
-        tx.scroll_to_bottom_instant("conv/scroll");
+        self.scroll_conv(tx);
     }
 
     pub fn set_scope(&mut self, scope: Scope, tx: &mut Tx) {
@@ -440,14 +470,15 @@ impl State {
         self.undo.push(Undo { thread: id.clone(), action, before });
         if let Some(next) = next {
             match next {
-                Some(n) => self.select(n),
+                Some(n) => self.peek(n),
                 None => self.selected = None,
             }
-            tx.scroll_to_bottom_instant("conv/scroll");
+            self.scroll_conv(tx);
         }
         if action == Action::MarkUnread && self.selected.as_ref() == Some(id) {
             self.save_draft();
             self.selected = None;
+            self.read_here = None;
         }
     }
 
@@ -1091,8 +1122,8 @@ impl State {
                 self.loading = false;
                 self.now = now_unix();
                 // Keep what this window changed and the backend hasn't seen yet: the open
-                // conversation is read here.
-                let open = self.selected.clone();
+                // conversation is read here, once it counts as read.
+                let open = self.read_here.clone().filter(|r| self.selected.as_ref() == Some(r));
                 self.accounts = accounts;
                 self.convos = convos;
                 if let Some(id) = &open
@@ -1103,7 +1134,7 @@ impl State {
                 if self.selected.is_none()
                     && let Some(id) = self.visible().first().map(|c| c.id.clone())
                 {
-                    self.select(id);
+                    self.peek(id);
                 }
                 if let Some(Overlay::Connect(Connect::Waiting { .. })) = &self.overlay
                     && !self.accounts.is_empty()
@@ -1112,11 +1143,25 @@ impl State {
                 }
             }
             U::Messages { thread, msgs } => {
+                let first = !self.messages.contains_key(&thread);
                 let at_end = self.messages.get(&thread).map(Vec::len) != Some(msgs.len());
                 self.messages.insert(thread.clone(), msgs);
                 self.refresh_failed();
                 if at_end && self.selected.as_ref() == Some(&thread) {
-                    tx.scroll_to_bottom("conv/scroll");
+                    // An email stays where you are reading it; a chat follows what comes in.
+                    if !self.current().is_some_and(|c| c.is_email()) {
+                        tx.scroll_to_bottom("conv/scroll");
+                    } else if first {
+                        tx.scroll_to_y("conv/scroll", 0.0);
+                    }
+                }
+            }
+            U::Read(thread) => {
+                if self.selected.as_ref() == Some(&thread) {
+                    self.read_here = Some(thread.clone());
+                    if let Some(c) = self.convo_mut(&thread) {
+                        c.unread = 0;
+                    }
                 }
             }
             U::Hits { query, hits } => {

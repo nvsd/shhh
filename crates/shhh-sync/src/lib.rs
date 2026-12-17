@@ -250,7 +250,8 @@ fn writer_loop(
         let changes = match next {
             Next::Done => return,
             Next::Job(job) => job(&mut store),
-            Next::Events(batch) => {
+            Next::Events(mut batch) => {
+                drop_repeated_states(&mut batch);
                 for env in &batch {
                     if let Event::Account { state } = &env.event {
                         tracing::info!(account = %env.account, state = state.key(), detail = state.detail().unwrap_or(""), "account state");
@@ -368,7 +369,10 @@ impl EngineHandle {
     pub async fn ingest(&self, account: &AccountId, events: Vec<Event>) -> Result<()> {
         let batch: Vec<Envelope> = events
             .into_iter()
-            .map(|event| Envelope { account: account.clone(), event })
+            .map(|event| Envelope {
+                account: account.clone(),
+                event,
+            })
             .collect();
         self.write(move |s| match s.apply(&batch) {
             Ok(ch) => (Ok(()), ch),
@@ -655,12 +659,14 @@ impl EngineHandle {
     }
 
     pub async fn set_muted(&self, thread: &ThreadId, muted: bool) -> Result<()> {
-        self.thread_write(thread, move |s, t| s.set_muted(t, muted)).await
+        self.thread_write(thread, move |s, t| s.set_muted(t, muted))
+            .await
     }
 
     /// Archive is local to Shhh for now (the UX spec's default for chat channels).
     pub async fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
-        self.thread_write(thread, move |s, t| s.set_archived(t, archived)).await
+        self.thread_write(thread, move |s, t| s.set_archived(t, archived))
+            .await
     }
 
     pub async fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
@@ -723,6 +729,19 @@ impl LoginFlow {
         }
         step
     }
+}
+
+/// Drops an account state that repeats the one just before it for the same account in this
+/// batch: the supervisor and a connector both say "connecting" when it starts, and that read
+/// in the log as the account connecting twice.
+fn drop_repeated_states(batch: &mut Vec<Envelope>) {
+    let mut last: HashMap<AccountId, AccountState> = HashMap::new();
+    batch.retain(|env| match &env.event {
+        Event::Account { state } => {
+            last.insert(env.account.clone(), state.clone()).as_ref() != Some(state)
+        }
+        _ => true,
+    });
 }
 
 /// Keeps one account's connector running.

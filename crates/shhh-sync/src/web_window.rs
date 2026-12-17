@@ -24,7 +24,11 @@ pub fn locate() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SHHH_WEB_BIN") {
         return Some(PathBuf::from(p));
     }
-    let name = if cfg!(windows) { "shhh-web.exe" } else { "shhh-web" };
+    let name = if cfg!(windows) {
+        "shhh-web.exe"
+    } else {
+        "shhh-web"
+    };
     if let Ok(exe) = std::env::current_exe() {
         for dir in exe.ancestors().skip(1).take(2) {
             let p = dir.join(name);
@@ -33,7 +37,11 @@ pub fn locate() -> Option<PathBuf> {
             }
         }
     }
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    })
 }
 
 impl WebWindow {
@@ -51,7 +59,11 @@ impl WebWindow {
             .map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
-        Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines() })
+        Ok(WebWindow {
+            _child: child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+        })
     }
 
     /// Shows `url` until the wanted cookies are set, or, with `extract_js`, runs it in the page
@@ -67,8 +79,14 @@ impl WebWindow {
     ) -> Result<BTreeMap<String, String>, String> {
         let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js, "visible": visible });
         let line = format!("{job}\n");
-        self.stdin.write_all(line.as_bytes()).await.map_err(|_| "the sign-in window closed".to_owned())?;
-        self.stdin.flush().await.map_err(|_| "the sign-in window closed".to_owned())?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|_| "the sign-in window closed".to_owned())?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|_| "the sign-in window closed".to_owned())?;
         let answer = loop {
             match self.lines.next_line().await {
                 Ok(Some(l)) => match serde_json::from_str::<Value>(&l) {
@@ -79,12 +97,27 @@ impl WebWindow {
             }
         };
         if let Some(e) = answer["error"].as_str() {
-            return Err(if e == "closed" { "You closed the sign-in window.".into() } else { e.to_owned() });
+            return Err(if e == "closed" {
+                "You closed the sign-in window.".into()
+            } else {
+                e.to_owned()
+            });
         }
-        let obj = answer["cookies"].as_object().or(answer["values"].as_object()).cloned().unwrap_or_default();
+        let obj = answer["cookies"]
+            .as_object()
+            .or(answer["values"].as_object())
+            .cloned()
+            .unwrap_or_default();
         Ok(obj
             .into_iter()
-            .map(|(k, v)| (k, v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
+            .map(|(k, v)| {
+                (
+                    k,
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
             .collect())
     }
 }

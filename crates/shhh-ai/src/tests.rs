@@ -1,8 +1,8 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use shhh_core::secrets::{MemorySecrets, SecretStore};
 use shhh_core::AccountId;
+use shhh_core::secrets::{MemorySecrets, SecretStore};
 use shhh_sync::{Engine, EngineConfig, Registry};
 
 use super::*;
@@ -13,9 +13,17 @@ struct Echo(Mutex<Vec<(String, Vec<Turn>)>>);
 
 #[async_trait]
 impl Model for Echo {
-    async fn complete(&self, system: &str, turns: &[Turn], _quick: bool) -> Result<String, ConnectorError> {
+    async fn complete(
+        &self,
+        system: &str,
+        turns: &[Turn],
+        _quick: bool,
+    ) -> Result<String, ConnectorError> {
         self.0.lock().unwrap().push((system.into(), turns.to_vec()));
-        Ok(format!("echo: {}", turns.last().map(|t| t.text.as_str()).unwrap_or("")))
+        Ok(format!(
+            "echo: {}",
+            turns.last().map(|t| t.text.as_str()).unwrap_or("")
+        ))
     }
 }
 
@@ -27,7 +35,11 @@ impl ConnectorFactory for EchoFactory {
     }
 
     fn build(&self, init: ConnectorInit) -> Result<Arc<dyn Connector>, ConnectorError> {
-        Ok(Arc::new(AiConnector { provider: Provider::Claude, model: Box::new(Echo::default()), sink: init.sink }))
+        Ok(Arc::new(AiConnector {
+            provider: Provider::Claude,
+            model: Box::new(Echo::default()),
+            sink: init.sink,
+        }))
     }
 
     fn login(&self, v: Option<&str>) -> Box<dyn Login> {
@@ -60,14 +72,26 @@ async fn chat_round_trip_titles_and_layer() {
         })
         .await
         .unwrap();
-    let thread = engine.start_thread(&account, ThreadKind::AiChat, NEW_CHAT_TITLE).await.unwrap();
-    engine.send(&thread, "What rhymes with orange and is not a door hinge?", None).await.unwrap();
+    let thread = engine
+        .start_thread(&account, ThreadKind::AiChat, NEW_CHAT_TITLE)
+        .await
+        .unwrap();
+    engine
+        .send(
+            &thread,
+            "What rhymes with orange and is not a door hinge?",
+            None,
+        )
+        .await
+        .unwrap();
 
     let t = thread.clone();
     let mut got = None;
     for _ in 0..200 {
         let t = t.clone();
-        let msgs = engine.query(move |s| s.messages(&t, None, 10).unwrap()).await;
+        let msgs = engine
+            .query(move |s| s.messages(&t, None, 10).unwrap())
+            .await;
         if msgs.len() == 2 && msgs[0].status == MessageStatus::Sent {
             got = Some(msgs);
             break;
@@ -80,26 +104,41 @@ async fn chat_round_trip_titles_and_layer() {
     assert_eq!(msgs[1].sender_name, "Claude");
     assert!(msgs[1].text.starts_with("echo: What rhymes"));
     let t = thread.clone();
-    let title = engine.query(move |s| s.thread(&t).unwrap().unwrap().title).await;
+    let title = engine
+        .query(move |s| s.thread(&t).unwrap().unwrap().title)
+        .await;
     assert_eq!(title, "What rhymes with orange and is not…");
 
     // The layer reads the store and reports what it used.
     let echo = Echo::default();
-    let d = layer::draft_reply(&echo, &engine, &thread, Some("be brief")).await.unwrap();
+    let d = layer::draft_reply(&echo, &engine, &thread, Some("be brief"))
+        .await
+        .unwrap();
     assert_eq!(d.used.len(), 2);
     let prompt = echo.0.lock().unwrap()[0].1[0].text.clone();
-    assert!(prompt.contains("Me: What rhymes") && prompt.contains("Claude: echo:") && prompt.contains("be brief"));
+    assert!(
+        prompt.contains("Me: What rhymes")
+            && prompt.contains("Claude: echo:")
+            && prompt.contains("be brief")
+    );
 
-    let a = layer::ask_inbox(&echo, &engine, "what rhymes with orange?").await.unwrap();
+    let a = layer::ask_inbox(&echo, &engine, "what rhymes with orange?")
+        .await
+        .unwrap();
     assert!(!a.used.is_empty());
-    let none = layer::ask_inbox(&echo, &engine, "zebra quantum").await.unwrap();
+    let none = layer::ask_inbox(&echo, &engine, "zebra quantum")
+        .await
+        .unwrap();
     assert!(none.used.is_empty());
     engine.shutdown();
 }
 
 #[test]
 fn keywords_skip_filler() {
-    assert_eq!(layer::keywords("When did Ada say the invoice was due?"), vec!["ada", "invoice", "due"]);
+    assert_eq!(
+        layer::keywords("When did Ada say the invoice was due?"),
+        vec!["ada", "invoice", "due"]
+    );
 }
 
 #[tokio::test]
@@ -112,7 +151,10 @@ async fn key_login_rejects_junk_and_offers_the_key_page() {
         }
         s => panic!("{s:?}"),
     }
-    assert!(matches!(l.next(Some(LoginInput::Secret("nope".into()))).await, LoginStep::Failed { .. }));
+    assert!(matches!(
+        l.next(Some(LoginInput::Secret("nope".into()))).await,
+        LoginStep::Failed { .. }
+    ));
 }
 
 struct StaticCreds(claude_projects::ClaudeCodeCreds);
@@ -145,12 +187,20 @@ async fn spawn_mock_projects_server() -> (String, Arc<Mutex<Vec<(String, String)
                 let mut parts = first_line.split_whitespace();
                 let method = parts.next().unwrap_or("").to_owned();
                 let path = parts.next().unwrap_or("").to_owned();
-                seen_req.lock().unwrap().push((method.clone(), path.clone()));
+                seen_req
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone()));
 
-                let has_auth = raw.to_lowercase().contains("authorization: bearer sk-ant-oat-test");
+                let has_auth = raw
+                    .to_lowercase()
+                    .contains("authorization: bearer sk-ant-oat-test");
                 let has_ver = raw.to_lowercase().contains("anthropic-version: 2023-06-01");
                 let (status, body) = if !has_auth || !has_ver {
-                    ("401 Unauthorized", r#"{"error":{"message":"missing auth"}}"#.to_owned())
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":{"message":"missing auth"}}"#.to_owned(),
+                    )
                 } else if method == "GET" && path.starts_with("/v1/code/channels?") {
                     (
                         "200 OK",
@@ -178,7 +228,9 @@ async fn spawn_mock_projects_server() -> (String, Arc<Mutex<Vec<(String, String)
                         })
                         .to_string(),
                     )
-                } else if method == "GET" && path.starts_with("/v1/code/channels/chan_01Alpha/timeline") {
+                } else if method == "GET"
+                    && path.starts_with("/v1/code/channels/chan_01Alpha/timeline")
+                {
                     (
                         "200 OK",
                         serde_json::json!({
@@ -216,7 +268,10 @@ async fn spawn_mock_projects_server() -> (String, Arc<Mutex<Vec<(String, String)
                 } else if method == "POST" && path == "/v1/code/channels/chan_01Alpha/mark_read" {
                     ("200 OK", "{}".to_owned())
                 } else {
-                    ("404 Not Found", r#"{"error":{"message":"not found"}}"#.to_owned())
+                    (
+                        "404 Not Found",
+                        r#"{"error":{"message":"not found"}}"#.to_owned(),
+                    )
                 };
 
                 let resp = format!(
@@ -293,7 +348,9 @@ async fn claude_projects_login_sync_and_send() {
     let mut synced = false;
     for _ in 0..100 {
         let tid = thread_id.clone();
-        let msgs = engine.query(move |s| s.messages(&tid, None, 10).unwrap()).await;
+        let msgs = engine
+            .query(move |s| s.messages(&tid, None, 10).unwrap())
+            .await;
         if msgs.len() >= 2 {
             synced = true;
             assert!(msgs[0].from_me);
@@ -301,7 +358,11 @@ async fn claude_projects_login_sync_and_send() {
             assert!(msgs[1].ai && !msgs[1].from_me);
             assert_eq!(msgs[1].sender_name, "Claude");
             assert!(msgs[1].text.contains("Working on it now."));
-            assert!(msgs[1].text.contains("[Thread: Wire OAuth reader (working)]"));
+            assert!(
+                msgs[1]
+                    .text
+                    .contains("[Thread: Wire OAuth reader (working)]")
+            );
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -309,9 +370,14 @@ async fn claude_projects_login_sync_and_send() {
     assert!(synced, "expected Claude Project timeline messages to sync");
 
     let tid = thread_id.clone();
-    let thread = engine.query(move |s| s.thread(&tid).unwrap().unwrap()).await;
+    let thread = engine
+        .query(move |s| s.thread(&tid).unwrap().unwrap())
+        .await;
     assert_eq!(thread.title, "Shhh Desktop");
-    assert_eq!(thread.subtitle, "Claude Project · working, 2 waiting · Rust inbox");
+    assert_eq!(
+        thread.subtitle,
+        "Claude Project · working, 2 waiting · Rust inbox"
+    );
     assert_eq!(thread.unread, 2);
 
     // Archived project was skipped.
@@ -334,7 +400,10 @@ async fn claude_projects_login_sync_and_send() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(posted, "expected POST to /v1/code/channels/chan_01Alpha/messages");
+    assert!(
+        posted,
+        "expected POST to /v1/code/channels/chan_01Alpha/messages"
+    );
 
     engine.shutdown();
 }
@@ -360,7 +429,11 @@ async fn spawn_mock_gemini_server() -> String {
 
                 let has_cookie = raw.contains("__Secure-1PSID=test-psid-cookie");
                 let (status, content_type, body) = if !has_cookie {
-                    ("401 Unauthorized", "text/plain", "missing cookie".to_owned())
+                    (
+                        "401 Unauthorized",
+                        "text/plain",
+                        "missing cookie".to_owned(),
+                    )
                 } else if method == "GET" && path == "/app" {
                     (
                         "200 OK",
@@ -371,26 +444,42 @@ async fn spawn_mock_gemini_server() -> String {
                     let inner = serde_json::json!([
                         null,
                         null,
-                        [["c_aabbccdd11223344", "Ultra Research", null, null, null, [1792164349, 0]]]
+                        [[
+                            "c_aabbccdd11223344",
+                            "Ultra Research",
+                            null,
+                            null,
+                            null,
+                            [1792164349, 0]
+                        ]]
                     ])
                     .to_string();
                     let frame = serde_json::json!([["wrb.fr", "MaZiqc", inner]]).to_string();
-                    ("200 OK", "text/plain", format!(")]}}'\n\n{}\n{frame}\n", frame.len()))
+                    (
+                        "200 OK",
+                        "text/plain",
+                        format!(")]}}'\n\n{}\n{frame}\n", frame.len()),
+                    )
                 } else if method == "POST" && path.contains("rpcids=hNvQHb") {
-                    let inner = serde_json::json!([
+                    let inner = serde_json::json!([[[
+                        ["c_aabbccdd11223344", "r_turn1"],
+                        null,
+                        [["Explain Rust Pin"]],
                         [
-                            [
-                                ["c_aabbccdd11223344", "r_turn1"],
-                                null,
-                                [["Explain Rust Pin"]],
-                                [[["rc_turn1", ["Pin prevents moving a value in memory."]]], null, null, "rc_turn1"],
-                                [1792164349, 0]
-                            ]
-                        ]
-                    ])
+                            [["rc_turn1", ["Pin prevents moving a value in memory."]]],
+                            null,
+                            null,
+                            "rc_turn1"
+                        ],
+                        [1792164349, 0]
+                    ]]])
                     .to_string();
                     let frame = serde_json::json!([["wrb.fr", "hNvQHb", inner]]).to_string();
-                    ("200 OK", "text/plain", format!(")]}}'\n\n{}\n{frame}\n", frame.len()))
+                    (
+                        "200 OK",
+                        "text/plain",
+                        format!(")]}}'\n\n{}\n{frame}\n", frame.len()),
+                    )
                 } else if method == "POST" && path.contains("StreamGenerate") {
                     let inner = serde_json::json!([
                         null,
@@ -401,7 +490,11 @@ async fn spawn_mock_gemini_server() -> String {
                     ])
                     .to_string();
                     let frame = serde_json::json!([["wrb.fr", null, inner]]).to_string();
-                    ("200 OK", "text/plain", format!(")]}}'\n\n{}\n{frame}\n", frame.len()))
+                    (
+                        "200 OK",
+                        "text/plain",
+                        format!(")]}}'\n\n{}\n{frame}\n", frame.len()),
+                    )
                 } else {
                     ("404 Not Found", "text/plain", "not found".to_owned())
                 };
@@ -427,7 +520,11 @@ async fn gemini_ultra_login_sync_and_send() {
     match login.next(None).await {
         LoginStep::WebSignIn { url, cookies, .. } => {
             assert!(url.ends_with("/app"));
-            assert!(cookies.iter().any(|c| c.name == "__Secure-1PSID" && c.required));
+            assert!(
+                cookies
+                    .iter()
+                    .any(|c| c.name == "__Secure-1PSID" && c.required)
+            );
         }
         other => panic!("expected WebSignIn, got {other:?}"),
     }
@@ -460,7 +557,9 @@ async fn gemini_ultra_login_sync_and_send() {
     let mut synced = false;
     for _ in 0..100 {
         let tid = thread_id.clone();
-        let msgs = engine.query(move |s| s.messages(&tid, None, 10).unwrap()).await;
+        let msgs = engine
+            .query(move |s| s.messages(&tid, None, 10).unwrap())
+            .await;
         if msgs.len() >= 2 {
             synced = true;
             assert!(msgs[0].from_me);
@@ -475,12 +574,20 @@ async fn gemini_ultra_login_sync_and_send() {
     assert!(synced, "expected Gemini Ultra conversation to sync");
 
     // 3. Send a follow-up and verify the Ultra reply arrives.
-    engine.send(&thread_id, "Give an example", None).await.unwrap();
+    engine
+        .send(&thread_id, "Give an example", None)
+        .await
+        .unwrap();
     let mut replied = false;
     for _ in 0..100 {
         let tid = thread_id.clone();
-        let msgs = engine.query(move |s| s.messages(&tid, None, 10).unwrap()).await;
-        if msgs.iter().any(|m| m.text.contains("follow-up from Gemini Ultra")) {
+        let msgs = engine
+            .query(move |s| s.messages(&tid, None, 10).unwrap())
+            .await;
+        if msgs
+            .iter()
+            .any(|m| m.text.contains("follow-up from Gemini Ultra"))
+        {
             replied = true;
             break;
         }

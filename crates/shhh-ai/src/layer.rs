@@ -1,9 +1,9 @@
 //! The AI layer: three actions that run only when the person asks, and report exactly which
 //! messages went to the model.
 
+use shhh_core::ThreadId;
 use shhh_core::connector::ConnectorError;
 use shhh_core::model::{HistoryTurn, MessageId};
-use shhh_core::ThreadId;
 use shhh_index::{HybridIndex, IndexedDoc, SearchFilter, rrf_fuse};
 use shhh_sync::EngineHandle;
 
@@ -36,7 +36,12 @@ async fn thread_context(
     let t = thread.clone();
     engine
         .query(move |s| {
-            let title = s.thread(&t).ok().flatten().map(|t| t.title).unwrap_or_default();
+            let title = s
+                .thread(&t)
+                .ok()
+                .flatten()
+                .map(|t| t.title)
+                .unwrap_or_default();
             let msgs = s.messages(&t, None, CONTEXT_MESSAGES).unwrap_or_default();
             let ids = msgs.iter().map(|m| m.id.clone()).collect();
             let history = s.history(&t, CONTEXT_MESSAGES).unwrap_or_default();
@@ -60,12 +65,27 @@ pub async fn draft_reply(
                   their tone, length and language from the conversation. Write only the reply \
                   text: no greeting line unless they use one, no sign-off unless they use one, \
                   no quotes, no commentary.";
-    let mut ask = format!("Conversation \"{title}\":\n\n{}\nWrite my next message.", transcript(&history));
+    let mut ask = format!(
+        "Conversation \"{title}\":\n\n{}\nWrite my next message.",
+        transcript(&history)
+    );
     if let Some(i) = instruction.filter(|i| !i.trim().is_empty()) {
         ask.push_str(&format!(" It should: {i}"));
     }
-    let text = model.complete(system, &[Turn { user: true, text: ask }], false).await?;
-    Ok(AiResult { text: text.trim().to_owned(), used })
+    let text = model
+        .complete(
+            system,
+            &[Turn {
+                user: true,
+                text: ask,
+            }],
+            false,
+        )
+        .await?;
+    Ok(AiResult {
+        text: text.trim().to_owned(),
+        used,
+    })
 }
 
 /// A few lines that say what a long thread is about and what's waiting on the person.
@@ -81,15 +101,27 @@ pub async fn summarise(
     let system = "Summarise conversations for the person marked \"Me\" in at most four short \
                   lines of plain text. Lead with anything they need to answer or do.";
     let ask = format!("Conversation \"{title}\":\n\n{}", transcript(&history));
-    let text = model.complete(system, &[Turn { user: true, text: ask }], true).await?;
-    Ok(AiResult { text: text.trim().to_owned(), used })
+    let text = model
+        .complete(
+            system,
+            &[Turn {
+                user: true,
+                text: ask,
+            }],
+            true,
+        )
+        .await?;
+    Ok(AiResult {
+        text: text.trim().to_owned(),
+        used,
+    })
 }
 
 const STOPWORDS: &[&str] = &[
     "about", "after", "again", "also", "and", "any", "are", "did", "does", "for", "from", "has",
     "have", "how", "into", "just", "last", "said", "say", "says", "that", "the", "their", "them",
-    "then", "there", "they", "this", "was", "what", "when", "where", "which", "who", "why",
-    "will", "with", "would", "you", "your",
+    "then", "there", "they", "this", "was", "what", "when", "where", "which", "who", "why", "will",
+    "with", "would", "you", "your",
 ];
 
 /// Search words from a question.
@@ -129,15 +161,36 @@ pub async fn ask_inbox(
             // Hybrid vector scan via shhh-index (1-bit Hamming + simsimd i8)
             let mut idx = HybridIndex::with_default_embedder();
             if let Ok(rows) = s.indexable_messages(0, 10_000) {
-                for (seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at, body) in rows {
+                for (
+                    seq,
+                    message_id,
+                    thread_id,
+                    account_id,
+                    channel,
+                    sender_name,
+                    from_me,
+                    sent_at,
+                    body,
+                ) in rows
+                {
                     idx.upsert(
-                        IndexedDoc { seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at },
+                        IndexedDoc {
+                            seq,
+                            message_id,
+                            thread_id,
+                            account_id,
+                            channel,
+                            sender_name,
+                            from_me,
+                            sent_at,
+                        },
                         &body,
                     );
                 }
             }
             let vec_hits = idx.search_vectors(&q, &SearchFilter::default(), 25);
-            let vec_ids: Vec<MessageId> = vec_hits.iter().map(|(_, d)| d.message_id.clone()).collect();
+            let vec_ids: Vec<MessageId> =
+                vec_hits.iter().map(|(_, d)| d.message_id.clone()).collect();
 
             let fused = rrf_fuse(&[(&fts_ids, 1.0), (&vec_ids, 1.0)], 60.0, 30);
             let full: Vec<_> = fused
@@ -145,7 +198,10 @@ pub async fn ask_inbox(
                 .filter_map(|f| {
                     let msg = s.message(&f.id).ok().flatten()?;
                     let thread = s.thread(&msg.thread).ok().flatten();
-                    let channel = thread.as_ref().map(|t| t.channel).unwrap_or(shhh_core::Channel::Other);
+                    let channel = thread
+                        .as_ref()
+                        .map(|t| t.channel)
+                        .unwrap_or(shhh_core::Channel::Other);
                     let title = thread.map(|t| t.title).unwrap_or_default();
                     Some((channel, title, msg))
                 })
@@ -154,11 +210,18 @@ pub async fn ask_inbox(
         })
         .await;
     if hits.is_empty() {
-        return Ok(AiResult { text: "Nothing in your messages matches that.".into(), used: Vec::new() });
+        return Ok(AiResult {
+            text: "Nothing in your messages matches that.".into(),
+            used: Vec::new(),
+        });
     }
     let mut ctx = String::new();
     for (i, (channel, thread_title, m)) in hits.iter().enumerate() {
-        let who = if m.from_me { "Me".to_owned() } else { m.sender_name.clone() };
+        let who = if m.from_me {
+            "Me".to_owned()
+        } else {
+            m.sender_name.clone()
+        };
         let body: String = m.text.chars().take(1500).collect();
         ctx.push_str(&format!(
             "[{}] {} · \"{}\" · {} · {}\n{}\n\n",
@@ -174,7 +237,16 @@ pub async fn ask_inbox(
                   excerpts given. Cite excerpts like [2]. If they don't contain the answer, say \
                   so. Timestamps are Unix seconds.";
     let ask = format!("Excerpts:\n\n{ctx}Question: {question}");
-    let text = model.complete(system, &[Turn { user: true, text: ask }], false).await?;
+    let text = model
+        .complete(
+            system,
+            &[Turn {
+                user: true,
+                text: ask,
+            }],
+            false,
+        )
+        .await?;
     Ok(AiResult {
         text: text.trim().to_owned(),
         used: hits.into_iter().map(|(_, _, m)| m.id).collect(),

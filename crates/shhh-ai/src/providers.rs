@@ -88,7 +88,12 @@ pub enum Auth {
 /// Anything that can complete a conversation.
 #[async_trait]
 pub trait Model: Send + Sync {
-    async fn complete(&self, system: &str, turns: &[Turn], quick: bool) -> Result<String, ConnectorError>;
+    async fn complete(
+        &self,
+        system: &str,
+        turns: &[Turn],
+        quick: bool,
+    ) -> Result<String, ConnectorError>;
 }
 
 pub struct Client {
@@ -142,7 +147,11 @@ fn status_error(status: reqwest::StatusCode, body: &str) -> ConnectorError {
 
 impl Client {
     pub fn new(provider: Provider, auth: Auth, http: reqwest::Client) -> Self {
-        Client { provider, auth, http }
+        Client {
+            provider,
+            auth,
+            http,
+        }
     }
 
     async fn post(&self, req: reqwest::RequestBuilder) -> Result<Value, ConnectorError> {
@@ -155,10 +164,18 @@ impl Client {
         serde_json::from_str(&text).map_err(ConnectorError::fatal)
     }
 
-    async fn claude(&self, key: &str, system: &str, turns: &[Turn], model: &str) -> Result<String, ConnectorError> {
+    async fn claude(
+        &self,
+        key: &str,
+        system: &str,
+        turns: &[Turn],
+        model: &str,
+    ) -> Result<String, ConnectorError> {
         let messages: Vec<Value> = turns
             .iter()
-            .map(|t| json!({ "role": if t.user { "user" } else { "assistant" }, "content": t.text }))
+            .map(
+                |t| json!({ "role": if t.user { "user" } else { "assistant" }, "content": t.text }),
+            )
             .collect();
         let mut body = json!({
             "model": model,
@@ -182,7 +199,9 @@ impl Client {
         }
         let v = self.post(req.json(&body)).await?;
         if v["stop_reason"] == "refusal" {
-            let why = v["stop_details"]["explanation"].as_str().unwrap_or("declined");
+            let why = v["stop_details"]["explanation"]
+                .as_str()
+                .unwrap_or("declined");
             return Err(ConnectorError::Fatal(format!("Claude declined: {why}")));
         }
         let text: Vec<&str> = v["content"]
@@ -195,17 +214,30 @@ impl Client {
         Ok(text.join(""))
     }
 
-    async fn openai(&self, key: &str, system: &str, turns: &[Turn], model: &str) -> Result<String, ConnectorError> {
+    async fn openai(
+        &self,
+        key: &str,
+        system: &str,
+        turns: &[Turn],
+        model: &str,
+    ) -> Result<String, ConnectorError> {
         let input: Vec<Value> = turns
             .iter()
-            .map(|t| json!({ "role": if t.user { "user" } else { "assistant" }, "content": t.text }))
+            .map(
+                |t| json!({ "role": if t.user { "user" } else { "assistant" }, "content": t.text }),
+            )
             .collect();
         let mut body = json!({ "model": model, "input": input, "store": false });
         if !system.is_empty() {
             body["instructions"] = Value::String(system.to_owned());
         }
         let v = self
-            .post(self.http.post("https://api.openai.com/v1/responses").bearer_auth(key).json(&body))
+            .post(
+                self.http
+                    .post("https://api.openai.com/v1/responses")
+                    .bearer_auth(key)
+                    .json(&body),
+            )
             .await?;
         if let Some(t) = v["output_text"].as_str() {
             return Ok(t.to_owned());
@@ -221,7 +253,12 @@ impl Client {
         Ok(out)
     }
 
-    async fn gemini(&self, system: &str, turns: &[Turn], model: &str) -> Result<String, ConnectorError> {
+    async fn gemini(
+        &self,
+        system: &str,
+        turns: &[Turn],
+        model: &str,
+    ) -> Result<String, ConnectorError> {
         let contents: Vec<Value> = turns
             .iter()
             .map(|t| json!({ "role": if t.user { "user" } else { "model" }, "parts": [{ "text": t.text }] }))
@@ -230,7 +267,9 @@ impl Client {
         if !system.is_empty() {
             body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
         }
-        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        );
         let req = match &self.auth {
             Auth::ApiKey(k) => self.http.post(url).header("x-goog-api-key", k),
             Auth::Google(keeper) => {
@@ -267,17 +306,29 @@ pub fn google_project() -> Option<String> {
 
 #[async_trait]
 impl Model for Client {
-    async fn complete(&self, system: &str, turns: &[Turn], quick: bool) -> Result<String, ConnectorError> {
+    async fn complete(
+        &self,
+        system: &str,
+        turns: &[Turn],
+        quick: bool,
+    ) -> Result<String, ConnectorError> {
         let turns = normalise(turns);
         if turns.is_empty() {
             return Err(ConnectorError::Fatal("Nothing to send".into()));
         }
-        let model = if quick { self.provider.quick_model() } else { self.provider.chat_model() };
+        let model = if quick {
+            self.provider.quick_model()
+        } else {
+            self.provider.chat_model()
+        };
         match (&self.auth, self.provider) {
             (Auth::ApiKey(k), Provider::Claude) => self.claude(k, system, &turns, model).await,
             (Auth::ApiKey(k), Provider::OpenAi) => self.openai(k, system, &turns, model).await,
             (_, Provider::Gemini) => self.gemini(system, &turns, model).await,
-            (Auth::Google(_), p) => Err(ConnectorError::Fatal(format!("{} needs an API key", p.name()))),
+            (Auth::Google(_), p) => Err(ConnectorError::Fatal(format!(
+                "{} needs an API key",
+                p.name()
+            ))),
         }
     }
 }
@@ -288,8 +339,17 @@ mod tests {
 
     #[test]
     fn normalise_merges_and_starts_with_the_person() {
-        let t = |user, text: &str| Turn { user, text: text.into() };
-        let out = normalise(&[t(false, "hello"), t(true, "a"), t(true, "b"), t(false, ""), t(false, "c")]);
+        let t = |user, text: &str| Turn {
+            user,
+            text: text.into(),
+        };
+        let out = normalise(&[
+            t(false, "hello"),
+            t(true, "a"),
+            t(true, "b"),
+            t(false, ""),
+            t(false, "c"),
+        ]);
         assert_eq!(out, vec![t(true, "a\n\nb"), t(false, "c")]);
     }
 }

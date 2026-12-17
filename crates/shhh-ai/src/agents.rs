@@ -70,14 +70,23 @@ impl Agent {
 
     /// Agents with transcripts on this computer.
     pub fn present() -> Vec<Agent> {
-        Agent::ALL.into_iter().filter(|a| a.root().is_some_and(|r| r.is_dir())).collect()
+        Agent::ALL
+            .into_iter()
+            .filter(|a| a.root().is_some_and(|r| r.is_dir()))
+            .collect()
     }
 
     /// The command that sends `text` into session `id`.
     fn reply_args(self, id: &str, text: &str) -> (&'static str, Vec<String>) {
         match self {
-            Agent::ClaudeCode => ("claude", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
-            Agent::Codex => ("codex", vec!["exec".into(), "resume".into(), id.into(), text.into()]),
+            Agent::ClaudeCode => (
+                "claude",
+                vec!["-p".into(), "--resume".into(), id.into(), text.into()],
+            ),
+            Agent::Codex => (
+                "codex",
+                vec!["exec".into(), "resume".into(), id.into(), text.into()],
+            ),
         }
     }
 }
@@ -91,18 +100,23 @@ pub struct AgentLogin(pub Agent);
 impl Login for AgentLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         if matches!(input, Some(LoginInput::Cancel)) {
-            return LoginStep::Failed { reason: "Cancelled".into() };
+            return LoginStep::Failed {
+                reason: "Cancelled".into(),
+            };
         }
         let a = self.0;
         if !a.root().is_some_and(|r| r.is_dir()) {
-            return LoginStep::Failed { reason: format!("There are no {} sessions on this computer.", a.name()) };
+            return LoginStep::Failed {
+                reason: format!("There are no {} sessions on this computer.", a.name()),
+            };
         }
         LoginStep::Done(NewAccount {
             channel: Channel::Ai,
             who: a.key().into(),
             label: a.name().into(),
             handle: "sessions on this computer".into(),
-            secret: serde_json::to_vec(&serde_json::json!({ "agent": a.key() })).unwrap_or_default(),
+            secret: serde_json::to_vec(&serde_json::json!({ "agent": a.key() }))
+                .unwrap_or_default(),
         })
     }
 }
@@ -159,7 +173,10 @@ pub struct Session {
 
 impl Session {
     fn new(id: String) -> Session {
-        Session { id, ..Default::default() }
+        Session {
+            id,
+            ..Default::default()
+        }
     }
 
     /// Feeds bytes appended to the transcript; returns the new messages.
@@ -169,7 +186,9 @@ impl Session {
         while let Some(i) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=i).collect();
             self.lines += 1;
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
             let entry = match agent {
                 Agent::ClaudeCode => self.claude_line(&v),
                 Agent::Codex => self.codex_line(&v),
@@ -203,14 +222,22 @@ impl Session {
         if let Some(t) = at {
             self.last_at = self.last_at.max(t);
         }
-        let id = v["uuid"].as_str().map(str::to_owned).unwrap_or_else(|| self.line_id());
+        let id = v["uuid"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.line_id());
         match v["type"].as_str().unwrap_or_default() {
             "summary" => {
-                self.title = v["summary"].as_str().map(str::to_owned).or(self.title.take());
+                self.title = v["summary"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(self.title.take());
                 None
             }
             "custom-title" | "ai-title" => {
-                let t = ["customTitle", "aiTitle", "title"].iter().find_map(|k| v[*k].as_str());
+                let t = ["customTitle", "aiTitle", "title"]
+                    .iter()
+                    .find_map(|k| v[*k].as_str());
                 self.title = t.map(str::to_owned).or(self.title.take());
                 None
             }
@@ -228,7 +255,12 @@ impl Session {
                 if text.is_empty() {
                     return None;
                 }
-                Some(Entry { id, from_me: true, text, at: at.unwrap_or(self.last_at) })
+                Some(Entry {
+                    id,
+                    from_me: true,
+                    text,
+                    at: at.unwrap_or(self.last_at),
+                })
             }
             "assistant" => {
                 let content = &v["message"]["content"];
@@ -242,7 +274,12 @@ impl Session {
                 if text.is_empty() {
                     return None;
                 }
-                Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+                Some(Entry {
+                    id,
+                    from_me: false,
+                    text: text.to_owned(),
+                    at: at.unwrap_or(self.last_at),
+                })
             }
             _ => None,
         }
@@ -255,13 +292,19 @@ impl Session {
             self.last_at = self.last_at.max(t);
         }
         let id = self.line_id();
-        match (v["type"].as_str().unwrap_or_default(), p["type"].as_str().unwrap_or_default()) {
+        match (
+            v["type"].as_str().unwrap_or_default(),
+            p["type"].as_str().unwrap_or_default(),
+        ) {
             ("session_meta", _) => {
                 if let Some(i) = p["id"].as_str() {
                     self.id = i.to_owned();
                 }
                 self.cwd = p["cwd"].as_str().map(str::to_owned).or(self.cwd.take());
-                self.branch = p["git"]["branch"].as_str().map(str::to_owned).or(self.branch.take());
+                self.branch = p["git"]["branch"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(self.branch.take());
                 None
             }
             ("event_msg", "task_started") => {
@@ -282,14 +325,24 @@ impl Session {
                 if text.is_empty() {
                     return None;
                 }
-                Some(Entry { id, from_me: true, text, at: at.unwrap_or(self.last_at) })
+                Some(Entry {
+                    id,
+                    from_me: true,
+                    text,
+                    at: at.unwrap_or(self.last_at),
+                })
             }
             ("event_msg", "agent_message") => {
                 let text = p["message"].as_str().unwrap_or_default().trim();
                 if text.is_empty() {
                     return None;
                 }
-                Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+                Some(Entry {
+                    id,
+                    from_me: false,
+                    text: text.to_owned(),
+                    at: at.unwrap_or(self.last_at),
+                })
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
                 self.mid_turn = true;
@@ -317,7 +370,12 @@ impl Session {
 
     pub fn subtitle(&self, activity: Activity) -> String {
         let mut parts = Vec::new();
-        if let Some(dir) = self.cwd.as_deref().and_then(|c| Path::new(c).file_name()).and_then(|f| f.to_str()) {
+        if let Some(dir) = self
+            .cwd
+            .as_deref()
+            .and_then(|c| Path::new(c).file_name())
+            .and_then(|f| f.to_str())
+        {
             parts.push(dir.to_owned());
         }
         if let Some(b) = &self.branch {
@@ -417,7 +475,13 @@ fn strip_tags(text: &str) -> String {
         .replace("&gt;", ">")
         .replace("&amp;", "&");
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
-    lines.join("\n").split("\n\n\n").collect::<Vec<_>>().join("\n\n").trim().to_owned()
+    lines
+        .join("\n")
+        .split("\n\n\n")
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim()
+        .to_owned()
 }
 
 /// Text the agent or its harness put in the user's turn, not something the person typed.
@@ -441,7 +505,11 @@ pub fn iso_time(s: &str) -> Option<u64> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-').map(|p| p.parse::<i64>());
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let hms: Vec<i64> = time.get(..8)?.split(':').filter_map(|p| p.parse().ok()).collect();
+    let hms: Vec<i64> = time
+        .get(..8)?
+        .split(':')
+        .filter_map(|p| p.parse().ok())
+        .collect();
     if hms.len() != 3 {
         return None;
     }
@@ -450,7 +518,9 @@ pub fn iso_time(s: &str) -> Option<u64> {
         .find(['+', '-'])
         .map(|i| {
             let sign = if tail[i..].starts_with('-') { -1 } else { 1 };
-            let mut p = tail[i + 1..].split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+            let mut p = tail[i + 1..]
+                .split(':')
+                .map(|x| x.parse::<i64>().unwrap_or(0));
             sign * (p.next().unwrap_or(0) * 3600 + p.next().unwrap_or(0) * 60)
         })
         .unwrap_or(0);
@@ -485,16 +555,24 @@ pub struct AgentConnector {
 
 impl AgentConnector {
     pub fn new(agent: Agent, sink: EventSink) -> Result<AgentConnector, ConnectorError> {
-        let root = agent
-            .root()
-            .ok_or_else(|| ConnectorError::Fatal(format!("Couldn't find {}'s sessions", agent.name())))?;
-        Ok(AgentConnector { agent, root, sink, sessions: Mutex::default(), pending: Mutex::default() })
+        let root = agent.root().ok_or_else(|| {
+            ConnectorError::Fatal(format!("Couldn't find {}'s sessions", agent.name()))
+        })?;
+        Ok(AgentConnector {
+            agent,
+            root,
+            sink,
+            sessions: Mutex::default(),
+            pending: Mutex::default(),
+        })
     }
 
     /// Transcript files with their modification time, newest first.
     fn transcripts(&self) -> Vec<(PathBuf, u64)> {
         fn walk(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, u64)>) {
-            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
             for e in rd.flatten() {
                 let p = e.path();
                 let Ok(md) = e.metadata() else { continue };
@@ -531,10 +609,15 @@ impl AgentConnector {
             let mut sessions = self.sessions.lock().unwrap();
             for (i, (path, modified)) in files.into_iter().enumerate() {
                 let known = sessions.contains_key(&path);
-                if !known && first && (i >= MAX_SESSIONS || now.saturating_sub(modified) > RECENT.as_secs()) {
+                if !known
+                    && first
+                    && (i >= MAX_SESSIONS || now.saturating_sub(modified) > RECENT.as_secs())
+                {
                     continue;
                 }
-                let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
+                let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
+                    continue;
+                };
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
                     session: Session::new(stem_id(&path)),
                     path: path.clone(),
@@ -579,12 +662,20 @@ impl AgentConnector {
                     s.shown = Some(shown);
                 }
                 for e in fresh {
-                    let local_id = if e.from_me { self.take_pending(&s.id, &e.text) } else { None };
+                    let local_id = if e.from_me {
+                        self.take_pending(&s.id, &e.text)
+                    } else {
+                        None
+                    };
                     events.push(Event::Message(MessageUpsert {
                         remote_id: e.id,
                         thread: s.id.clone(),
                         sender: (!e.from_me).then(|| self.agent.key().to_owned()),
-                        sender_name: if e.from_me { String::new() } else { self.agent.name().into() },
+                        sender_name: if e.from_me {
+                            String::new()
+                        } else {
+                            self.agent.name().into()
+                        },
                         from_me: e.from_me,
                         sent_at: e.at.max(1),
                         parts: vec![Part::text(e.text)],
@@ -605,7 +696,9 @@ impl AgentConnector {
 
     fn take_pending(&self, thread: &str, text: &str) -> Option<String> {
         let mut p = self.pending.lock().unwrap();
-        let i = p.iter().position(|(t, body, _)| t == thread && body.trim() == text.trim())?;
+        let i = p
+            .iter()
+            .position(|(t, body, _)| t == thread && body.trim() == text.trim())?;
         Some(p.remove(i).2)
     }
 
@@ -620,7 +713,10 @@ impl AgentConnector {
 }
 
 fn stem_id(path: &Path) -> String {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
     // Codex: rollout-2026-12-17T08-55-02-<uuid>; the uuid is the last 36 characters.
     match stem.strip_prefix("rollout-") {
         Some(rest) if rest.len() >= 36 => rest[rest.len() - 36..].to_owned(),
@@ -659,11 +755,21 @@ fn agent_command(program: &str, args: &[String], cwd: Option<&str>) -> tokio::pr
             .stderr(std::process::Stdio::piped());
         return c;
     }
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/sh".into() }
-    });
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".into()
+            } else {
+                "/bin/sh".into()
+            }
+        });
     let mut c = tokio::process::Command::new(shell);
-    c.arg("-lc").arg(format!("exec {program} \"$@\"")).arg(program).args(args);
+    c.arg("-lc")
+        .arg(format!("exec {program} \"$@\""))
+        .arg(program)
+        .args(args);
     if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
         c.current_dir(dir);
     }
@@ -680,7 +786,11 @@ impl Connector for AgentConnector {
     }
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
-        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        self.sink
+            .emit(Event::Account {
+                state: AccountState::Live,
+            })
+            .await?;
         self.scan(true).await?;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -693,8 +803,14 @@ impl Connector for AgentConnector {
         let (program, args) = self.agent.reply_args(&out.thread, &out.body);
         let mut child = agent_command(program, &args, cwd.as_deref())
             .spawn()
-            .map_err(|e| ConnectorError::Fatal(format!("Couldn't start {}: {e}", self.agent.name())))?;
-        self.pending.lock().unwrap().push((out.thread.clone(), out.body.clone(), out.local_id.clone()));
+            .map_err(|e| {
+                ConnectorError::Fatal(format!("Couldn't start {}: {e}", self.agent.name()))
+            })?;
+        self.pending.lock().unwrap().push((
+            out.thread.clone(),
+            out.body.clone(),
+            out.local_id.clone(),
+        ));
         // The answer arrives through the transcript. Only a failure is reported from here.
         let sink = self.sink.clone();
         let (agent, thread, local) = (self.agent, out.thread.clone(), out.local_id.clone());
@@ -704,16 +820,26 @@ impl Connector for AgentConnector {
                 use tokio::io::AsyncReadExt;
                 let _ = e.read_to_string(&mut err).await;
             }
-            let Ok(status) = child.wait().await else { return };
+            let Ok(status) = child.wait().await else {
+                return;
+            };
             if status.success() {
                 return;
             }
             tracing::warn!(agent = agent.key(), code = ?status.code(), "agent reply command failed");
-            let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no details");
+            let first = err
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("no details");
             let first: String = first.chars().take(240).collect();
             let missing = status.code() == Some(127);
             let text = if missing {
-                format!("Couldn't find the `{}` command. Is {} installed?", agent.reply_args("", "").0, agent.name())
+                format!(
+                    "Couldn't find the `{}` command. Is {} installed?",
+                    agent.reply_args("", "").0,
+                    agent.name()
+                )
             } else {
                 format!("{} didn't take that message: {first}", agent.name())
             };
@@ -730,7 +856,10 @@ impl Connector for AgentConnector {
                 }))
                 .await;
         });
-        Ok(SendReceipt { remote_id: None, sent_at: now_unix() })
+        Ok(SendReceipt {
+            remote_id: None,
+            sent_at: now_unix(),
+        })
     }
 
     async fn backfill(
@@ -741,10 +870,15 @@ impl Connector for AgentConnector {
     ) -> Result<shhh_core::connector::Backfill, ConnectorError> {
         let sessions = self.sessions.lock().unwrap();
         let Some(t) = sessions.values().find(|t| t.session.id == thread) else {
-            return Ok(shhh_core::connector::Backfill { messages: Vec::new(), more: false });
+            return Ok(shhh_core::connector::Backfill {
+                messages: Vec::new(),
+                more: false,
+            });
         };
         let all = &t.session.entries;
-        let end = before.and_then(|b| all.iter().position(|e| e.id == b)).unwrap_or(all.len());
+        let end = before
+            .and_then(|b| all.iter().position(|e| e.id == b))
+            .unwrap_or(all.len());
         let start = end.saturating_sub(limit as usize);
         let messages = all[start..end]
             .iter()
@@ -752,7 +886,11 @@ impl Connector for AgentConnector {
                 remote_id: e.id.clone(),
                 thread: thread.to_owned(),
                 sender: (!e.from_me).then(|| self.agent.key().to_owned()),
-                sender_name: if e.from_me { String::new() } else { self.agent.name().into() },
+                sender_name: if e.from_me {
+                    String::new()
+                } else {
+                    self.agent.name().into()
+                },
                 from_me: e.from_me,
                 sent_at: e.at.max(1),
                 parts: vec![Part::text(e.text.clone())],
@@ -762,7 +900,10 @@ impl Connector for AgentConnector {
                 ..Default::default()
             })
             .collect();
-        Ok(shhh_core::connector::Backfill { messages, more: start > 0 })
+        Ok(shhh_core::connector::Backfill {
+            messages,
+            more: start > 0,
+        })
     }
 }
 
@@ -776,10 +917,17 @@ mod tests {
         assert_eq!(spoken(wake), "can you also add a test?");
         let relay = "<coordinator-relay><relay from=\"coordinator\"><note>Build the &quot;mini&quot; mode.</note></relay></coordinator-relay>";
         assert_eq!(spoken(relay), "Build the \"mini\" mode.");
-        assert_eq!(spoken("<foo>hello</foo> world").split_whitespace().collect::<Vec<_>>(), ["hello", "world"]);
+        assert_eq!(
+            spoken("<foo>hello</foo> world")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["hello", "world"]
+        );
         assert_eq!(spoken("fix the build"), "fix the build");
         let mut s = Session::new("s".into());
-        let line = serde_json::json!({"type":"user","uuid":"u","message":{"content": wake}}).to_string() + "\n";
+        let line = serde_json::json!({"type":"user","uuid":"u","message":{"content": wake}})
+            .to_string()
+            + "\n";
         s.feed(Agent::ClaudeCode, &line);
         assert_eq!(s.title(), "can you also add a test?");
     }
@@ -802,12 +950,22 @@ mod tests {
         let mut got = s.feed(Agent::ClaudeCode, a);
         got.extend(s.feed(Agent::ClaudeCode, b));
         let texts: Vec<_> = got.iter().map(|e| (e.from_me, e.text.as_str())).collect();
-        assert_eq!(texts, vec![(true, "fix the discord sign-in"), (false, "Looking at rest.rs."), (false, "Fixed it.")]);
+        assert_eq!(
+            texts,
+            vec![
+                (true, "fix the discord sign-in"),
+                (false, "Looking at rest.rs."),
+                (false, "Fixed it.")
+            ]
+        );
         assert_eq!(got[0].id, "u1");
         assert_eq!(s.title(), "Discord sign-in fix");
         let now = iso_time("2026-12-17T08:01:10Z").unwrap();
         assert_eq!(s.activity(now - 10, now), Activity::Waiting);
-        assert_eq!(s.subtitle(Activity::Waiting), "shhh · main · waiting on you");
+        assert_eq!(
+            s.subtitle(Activity::Waiting),
+            "shhh · main · waiting on you"
+        );
     }
 
     #[test]

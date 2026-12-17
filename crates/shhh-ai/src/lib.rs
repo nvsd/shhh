@@ -24,11 +24,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use shhh_core::connector::{Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
+use shhh_core::Channel;
+use shhh_core::connector::{
+    Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt,
+};
 use shhh_core::event::{Event, MessageUpsert, ThreadUpsert};
 use shhh_core::login::{Login, LoginInput, LoginStep, NewAccount};
 use shhh_core::model::{AccountState, MessageStatus, Part, ThreadKind};
-use shhh_core::Channel;
 use shhh_sync::ConnectorFactory;
 use shhh_sync::oauth::{self, PendingAuth, TokenKeeper, TokenSet};
 
@@ -85,7 +87,11 @@ impl AiSecret {
         let http = providers::http();
         let auth = match (&self.api_key, &self.google) {
             (Some(k), _) => Auth::ApiKey(k.clone()),
-            (None, Some(t)) => Auth::Google(Box::new(TokenKeeper::new(oauth::google(GEMINI_SCOPES)?, http.clone(), t.clone()))),
+            (None, Some(t)) => Auth::Google(Box::new(TokenKeeper::new(
+                oauth::google(GEMINI_SCOPES)?,
+                http.clone(),
+                t.clone(),
+            ))),
             (None, None) => return None,
         };
         Some(Client::new(self.provider, auth, http))
@@ -150,7 +156,9 @@ impl ConnectorFactory for AiFactory {
             return Box::new(GeminiWebLogin::default());
         }
         Box::new(AiLogin {
-            provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
+            provider: variant
+                .and_then(Provider::from_key)
+                .unwrap_or(Provider::Claude),
             pending: None,
             asked: false,
         })
@@ -190,11 +198,17 @@ impl AiLogin {
 impl Login for AiLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         match input {
-            Some(LoginInput::Cancel) => return LoginStep::Failed { reason: "Cancelled".into() },
+            Some(LoginInput::Cancel) => {
+                return LoginStep::Failed {
+                    reason: "Cancelled".into(),
+                };
+            }
             Some(LoginInput::Secret(key)) if self.asked => {
                 let key = key.trim().to_owned();
                 if key.len() < 10 || key.contains(char::is_whitespace) {
-                    return LoginStep::Failed { reason: "That doesn't look like an API key.".into() };
+                    return LoginStep::Failed {
+                        reason: "That doesn't look like an API key.".into(),
+                    };
                 }
                 let secret = AiSecret {
                     provider: self.provider,
@@ -206,7 +220,14 @@ impl Login for AiLogin {
                 // One tiny call proves the key before it's saved.
                 let client = secret.client().expect("key auth");
                 let probe = client
-                    .complete("Reply with one word.", &[Turn { user: true, text: "ping".into() }], true)
+                    .complete(
+                        "Reply with one word.",
+                        &[Turn {
+                            user: true,
+                            text: "ping".into(),
+                        }],
+                        true,
+                    )
                     .await;
                 return match probe {
                     Ok(_) => self.done(secret),
@@ -229,17 +250,23 @@ impl Login for AiLogin {
                         claude_projects: None,
                         gemini_web: None,
                     }),
-                    Ok(_) => LoginStep::Failed { reason: "Google didn't return a refresh token.".into() },
-                    Err(e) => LoginStep::Failed { reason: e.to_string() },
+                    Ok(_) => LoginStep::Failed {
+                        reason: "Google didn't return a refresh token.".into(),
+                    },
+                    Err(e) => LoginStep::Failed {
+                        reason: e.to_string(),
+                    },
                 };
             }
-            if let Some(client) = oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some())
-                && let Ok(p) = PendingAuth::start(client).await {
-                    let url = p.url.clone();
-                    oauth::open_in_browser(&url);
-                    self.pending = Some(p);
-                    return LoginStep::OpenBrowser { url };
-                }
+            if let Some(client) =
+                oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some())
+                && let Ok(p) = PendingAuth::start(client).await
+            {
+                let url = p.url.clone();
+                oauth::open_in_browser(&url);
+                self.pending = Some(p);
+                return LoginStep::OpenBrowser { url };
+            }
         }
         self.ask()
     }
@@ -258,7 +285,11 @@ pub fn title_from(text: &str) -> String {
     if text.split_whitespace().count() > 7 {
         t.push('…');
     }
-    if t.is_empty() { NEW_CHAT_TITLE.into() } else { t }
+    if t.is_empty() {
+        NEW_CHAT_TITLE.into()
+    } else {
+        t
+    }
 }
 
 #[async_trait]
@@ -269,7 +300,11 @@ impl Connector for AiConnector {
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
         // Nothing to stream: conversations start here. Being live means the key is saved.
-        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        self.sink
+            .emit(Event::Account {
+                state: AccountState::Live,
+            })
+            .await?;
         std::future::pending::<()>().await;
         Ok(())
     }
@@ -282,10 +317,16 @@ impl Connector for AiConnector {
         let mut turns: Vec<Turn> = out
             .history
             .iter()
-            .map(|h| Turn { user: h.from_me, text: h.text.clone() })
+            .map(|h| Turn {
+                user: h.from_me,
+                text: h.text.clone(),
+            })
             .collect();
         if !turns.last().is_some_and(|t| t.user && t.text == out.body) {
-            turns.push(Turn { user: true, text: out.body.clone() });
+            turns.push(Turn {
+                user: true,
+                text: out.body.clone(),
+            });
         }
         let system = "You are a helpful assistant inside Shhh, a personal messaging app. Answer \
                       plainly and concisely; use Markdown only when it helps.";
@@ -316,7 +357,10 @@ impl Connector for AiConnector {
                 ..Default::default()
             }))
             .await?;
-        Ok(SendReceipt { remote_id: Some(out.local_id), sent_at: now })
+        Ok(SendReceipt {
+            remote_id: Some(out.local_id),
+            sent_at: now,
+        })
     }
 }
 
@@ -332,7 +376,9 @@ pub async fn client_for(
         .map_err(ConnectorError::fatal)?
         .ok_or_else(|| ConnectorError::NeedsSignIn(format!("Add {} first", provider.name())))?;
     let secret: AiSecret = serde_json::from_slice(&raw).map_err(ConnectorError::fatal)?;
-    secret.client().ok_or_else(|| ConnectorError::NeedsSignIn("Add the key again".into()))
+    secret
+        .client()
+        .ok_or_else(|| ConnectorError::NeedsSignIn("Add the key again".into()))
 }
 
 #[cfg(test)]

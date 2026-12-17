@@ -72,9 +72,15 @@ pub struct ClaudeCodeCreds {
 
 impl ClaudeCodeCreds {
     fn is_expiring(&self, now_ms: u64) -> bool {
-        self.expires_at_ms.is_some_and(|exp| exp <= now_ms.saturating_add(60_000))
+        self.expires_at_ms
+            .is_some_and(|exp| exp <= now_ms.saturating_add(60_000))
     }
 }
+
+/// Tokens this process already refreshed, keyed by the refresh token Claude Code has stored.
+/// Shared by every [`ClaudeProjectsClient`] so one stored token is refreshed only once.
+static REFRESHED: std::sync::LazyLock<Mutex<HashMap<String, ClaudeCodeCreds>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// How credentials are obtained (abstracted so tests can inject static credentials).
 #[async_trait]
@@ -120,7 +126,12 @@ async fn read_raw_credentials_json() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = tokio::process::Command::new("security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .args([
+                "find-generic-password",
+                "-s",
+                "Claude Code-credentials",
+                "-w",
+            ])
             .output()
             .await
             && out.status.success()
@@ -172,7 +183,12 @@ pub fn parse_claude_code_credentials(
     let client_id = std::env::var("CLAUDE_CODE_OAUTH_CLIENT_ID")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| oauth["clientId"].as_str().map(str::to_owned).filter(|s| !s.is_empty()))
+        .or_else(|| {
+            oauth["clientId"]
+                .as_str()
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| DEFAULT_OAUTH_CLIENT_ID.to_owned());
 
     let organization_id = acct_val["oauthAccount"]["organizationUuid"]
@@ -185,7 +201,12 @@ pub fn parse_claude_code_credentials(
     let trusted_device_token = std::env::var("CLAUDE_TRUSTED_DEVICE_TOKEN")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| creds_val["trustedDeviceToken"].as_str().map(str::to_owned).filter(|s| !s.is_empty()));
+        .or_else(|| {
+            creds_val["trustedDeviceToken"]
+                .as_str()
+                .map(str::to_owned)
+                .filter(|s| !s.is_empty())
+        });
 
     Ok(ClaudeCodeCreds {
         access_token,
@@ -197,7 +218,9 @@ pub fn parse_claude_code_credentials(
     })
 }
 
-async fn load_system_credentials(fallback_org_id: Option<&str>) -> Result<ClaudeCodeCreds, ConnectorError> {
+async fn load_system_credentials(
+    fallback_org_id: Option<&str>,
+) -> Result<ClaudeCodeCreds, ConnectorError> {
     let creds_raw = read_raw_credentials_json().await;
     let acct_raw = match claude_account_file() {
         Some(p) => std::fs::read_to_string(p).ok(),
@@ -242,7 +265,11 @@ impl ChannelProject {
         self.channel_session_id
             .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| self.overview_session_id.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.overview_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     pub fn is_archived(&self) -> bool {
@@ -265,7 +292,12 @@ impl ChannelProject {
         if let Some(n) = self.needs_attention_thread_count.filter(|&n| n > 0) {
             status_parts.push(format!("{n} waiting"));
         }
-        if let Some(topic) = self.topic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(topic) = self
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if status_parts.is_empty() {
                 return format!("Claude Project · {topic}");
             }
@@ -392,16 +424,27 @@ impl ClaudeProjectsClient {
         if creds.is_expiring(now_ms)
             && let Some(rt) = creds.refresh_token.clone()
         {
-            match self.refresh_token(&rt, &creds.client_id).await {
-                Ok((new_access, new_refresh, expires_in)) => {
-                    creds.access_token = new_access;
-                    if let Some(r) = new_refresh {
-                        creds.refresh_token = Some(r);
+            // One refresh per stored token for the whole process: the sign-in probe and the
+            // connector (and any restart) each build their own client, and without this each
+            // refreshed the same token again.
+            let mut refreshed = REFRESHED.lock().await;
+            if let Some(r) = refreshed.get(&rt).filter(|r| !r.is_expiring(now_ms)) {
+                creds.access_token = r.access_token.clone();
+                creds.refresh_token = r.refresh_token.clone();
+                creds.expires_at_ms = r.expires_at_ms;
+            } else {
+                match self.refresh_token(&rt, &creds.client_id).await {
+                    Ok((new_access, new_refresh, expires_in)) => {
+                        creds.access_token = new_access;
+                        if let Some(r) = new_refresh {
+                            creds.refresh_token = Some(r);
+                        }
+                        creds.expires_at_ms = expires_in.map(|s| now_ms.saturating_add(s * 1000));
+                        refreshed.insert(rt, creds.clone());
                     }
-                    creds.expires_at_ms = expires_in.map(|s| now_ms.saturating_add(s * 1000));
-                }
-                Err(e) => {
-                    warn!("claude-projects token refresh failed: {e}");
+                    Err(e) => {
+                        warn!("claude-projects token refresh failed: {e}");
+                    }
                 }
             }
         }
@@ -440,7 +483,10 @@ impl ClaudeProjectsClient {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ConnectorError::fatal("OAuth refresh returned no access_token"))?
             .to_owned();
-        let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let refresh = v["refresh_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let expires_in = v["expires_in"].as_u64();
         Ok((access, refresh, expires_in))
     }
@@ -455,7 +501,11 @@ impl ClaudeProjectsClient {
         if let Some(org) = creds.organization_id.as_deref().filter(|s| !s.is_empty()) {
             r = r.header("x-organization-uuid", org);
         }
-        if let Some(dev) = creds.trusted_device_token.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(dev) = creds
+            .trusted_device_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             r = r.header("X-Trusted-Device-Token", dev);
         }
         r
@@ -500,7 +550,9 @@ impl ClaudeProjectsClient {
             let mut path = "/v1/code/channels?scope=joined&include_archived=true&include_needs_attention_thread_count=true&limit=200".to_owned();
             if let Some(c) = cursor.as_deref() {
                 path.push_str("&cursor=");
-                path.push_str(&url::form_urlencoded::byte_serialize(c.as_bytes()).collect::<String>());
+                path.push_str(
+                    &url::form_urlencoded::byte_serialize(c.as_bytes()).collect::<String>(),
+                );
             }
             let page: ChannelsPage = self.send_json(reqwest::Method::GET, &path, None).await?;
             all.extend(page.data);
@@ -562,7 +614,8 @@ impl ClaudeProjectsClient {
             payload["reply_to_message_id"] = Value::String(reply.to_owned());
         }
         let path = format!("/v1/code/channels/{channel_id}/messages");
-        self.send_json(reqwest::Method::POST, &path, Some(&payload)).await
+        self.send_json(reqwest::Method::POST, &path, Some(&payload))
+            .await
     }
 
     /// Marks a project read up to `last_read_message_id` (best-effort).
@@ -577,7 +630,9 @@ impl ClaudeProjectsClient {
         }
         let path = format!("/v1/code/channels/{channel_id}/mark_read");
         let payload = json!({ "last_read_message_id": last_read_message_id });
-        let _: Value = self.send_json(reqwest::Method::POST, &path, Some(&payload)).await?;
+        let _: Value = self
+            .send_json(reqwest::Method::POST, &path, Some(&payload))
+            .await?;
         Ok(())
     }
 }
@@ -585,18 +640,24 @@ impl ClaudeProjectsClient {
 fn validate_channel_id(id: &str) -> Result<(), ConnectorError> {
     if id.starts_with("chan_")
         && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         Ok(())
     } else {
-        Err(ConnectorError::fatal(format!("Invalid Claude Project id: {id}")))
+        Err(ConnectorError::fatal(format!(
+            "Invalid Claude Project id: {id}"
+        )))
     }
 }
 
 fn is_valid_message_id(id: &str) -> bool {
     id.starts_with("cmsg_")
         && id.len() <= 160
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn api_error(status: reqwest::StatusCode, body: &str) -> ConnectorError {
@@ -645,12 +706,20 @@ impl ClaudeProjectsConnector {
     pub fn from_init(init: ConnectorInit, secret: ClaudeProjectsSecret) -> Self {
         let api_base = secret
             .api_base
-            .or_else(|| std::env::var("SHHH_CLAUDE_PROJECTS_API_BASE").ok().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                std::env::var("SHHH_CLAUDE_PROJECTS_API_BASE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
         let creds = Arc::new(SystemCredsProvider {
             fallback_org_id: secret.organization_id,
         });
-        let client = Arc::new(ClaudeProjectsClient::new(crate::providers::http(), api_base, creds));
+        let client = Arc::new(ClaudeProjectsClient::new(
+            crate::providers::http(),
+            api_base,
+            creds,
+        ));
         Self::new(client, init.sink)
     }
 
@@ -772,7 +841,11 @@ fn to_message_upsert(
 ) -> Option<MessageUpsert> {
     let mut text = msg.body.as_deref().unwrap_or("").trim().to_owned();
     if text.is_empty()
-        && let Some(notice) = msg.server_notice.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(notice) = msg
+            .server_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         text = notice.to_owned();
     }
@@ -881,9 +954,13 @@ impl Connector for ClaudeProjectsConnector {
     }
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
-        self.sink.emit(Event::Account { state: AccountState::Connecting }).await?;
+        // The engine reports Connecting before calling run.
         self.sync_once(true).await?;
-        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        self.sink
+            .emit(Event::Account {
+                state: AccountState::Live,
+            })
+            .await?;
 
         loop {
             let interval = self.poll_interval().await;
@@ -906,7 +983,12 @@ impl Connector for ClaudeProjectsConnector {
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
         let res = self
             .client
-            .send_message(&out.thread, &out.body, &out.local_id, out.reply_to.as_deref())
+            .send_message(
+                &out.thread,
+                &out.body,
+                &out.local_id,
+                out.reply_to.as_deref(),
+            )
             .await;
 
         let receipt = match res {
@@ -935,7 +1017,9 @@ impl Connector for ClaudeProjectsConnector {
                     .get(&out.thread)
                     .and_then(|m| m.coordinator_session_id.clone());
                 if let Some(sid) = coord_id {
-                    debug!("claude-projects POST failed ({e}); falling back to `claude --cloud {sid}`");
+                    debug!(
+                        "claude-projects POST failed ({e}); falling back to `claude --cloud {sid}`"
+                    );
                     send_via_claude_cli(&sid, &out.body).await?
                 } else {
                     return Err(e);
@@ -999,7 +1083,10 @@ impl Default for ClaudeProjectsLogin {
 }
 
 impl ClaudeProjectsLogin {
-    pub fn with_provider(api_base: impl Into<String>, creds_provider: Arc<dyn CredsProvider>) -> Self {
+    pub fn with_provider(
+        api_base: impl Into<String>,
+        creds_provider: Arc<dyn CredsProvider>,
+    ) -> Self {
         Self {
             api_base: api_base.into(),
             creds_provider,
@@ -1011,7 +1098,9 @@ impl ClaudeProjectsLogin {
 impl Login for ClaudeProjectsLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         if matches!(input, Some(LoginInput::Cancel)) {
-            return LoginStep::Failed { reason: "Cancelled".into() };
+            return LoginStep::Failed {
+                reason: "Cancelled".into(),
+            };
         }
         let client = ClaudeProjectsClient::new(
             crate::providers::http(),
@@ -1036,7 +1125,9 @@ impl Login for ClaudeProjectsLogin {
                     secret: serde_json::to_vec(&secret).unwrap_or_default(),
                 })
             }
-            Err(e) => LoginStep::Failed { reason: e.to_string() },
+            Err(e) => LoginStep::Failed {
+                reason: e.to_string(),
+            },
         }
     }
 }
@@ -1077,7 +1168,12 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<u64> {
         return None;
     }
     let second: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
 
@@ -1121,8 +1217,14 @@ mod unit_tests {
     #[test]
     fn parses_rfc3339_timestamps() {
         assert_eq!(parse_rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_rfc3339_unix("2026-10-16T15:25:49.307782Z"), Some(1_792_164_349));
-        assert_eq!(parse_rfc3339_unix("2026-10-16T08:25:49-07:00"), Some(1_792_164_349));
+        assert_eq!(
+            parse_rfc3339_unix("2026-10-16T15:25:49.307782Z"),
+            Some(1_792_164_349)
+        );
+        assert_eq!(
+            parse_rfc3339_unix("2026-10-16T08:25:49-07:00"),
+            Some(1_792_164_349)
+        );
         assert_eq!(parse_rfc3339_unix("not-a-date"), None);
     }
 
@@ -1139,7 +1241,10 @@ mod unit_tests {
         let acct = r#"{ "oauthAccount": { "organizationUuid": "org-uuid-123" } }"#;
         let parsed = parse_claude_code_credentials(Some(creds), Some(acct), None).unwrap();
         assert_eq!(parsed.access_token, "sk-ant-oat01-testtoken");
-        assert_eq!(parsed.refresh_token.as_deref(), Some("sk-ant-ort01-refresh"));
+        assert_eq!(
+            parsed.refresh_token.as_deref(),
+            Some("sk-ant-ort01-refresh")
+        );
         assert_eq!(parsed.organization_id.as_deref(), Some("org-uuid-123"));
         assert_eq!(parsed.trusted_device_token.as_deref(), Some("dev_tok_1"));
     }

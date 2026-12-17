@@ -131,11 +131,14 @@ impl GeminiWebClient {
     }
 
     fn with_common_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        req.header("Cookie", self.secret.cookie_header())
+        req.header("User-Agent", Self::BROWSER_UA)
+            .header("Cookie", self.secret.cookie_header())
             .header("Origin", &self.base_url)
             .header("Referer", format!("{}/", self.base_url))
             .header("X-Same-Domain", "1")
     }
+
+    const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
 
     /// Fetches `/app` and extracts `SNlM0e` (`at`), `cfb2h` (`bl`), and `FdrFJe` (`f.sid`).
     async fn session_tokens(&self, force: bool) -> Result<SessionTokens, ConnectorError> {
@@ -151,6 +154,7 @@ impl GeminiWebClient {
         let resp = self
             .http
             .get(&url)
+            .header("User-Agent", Self::BROWSER_UA)
             .header("Cookie", self.secret.cookie_header())
             .send()
             .await
@@ -160,11 +164,13 @@ impl GeminiWebClient {
         let body = resp.text().await.map_err(ConnectorError::transient)?;
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            tracing::warn!(status = status.as_u16(), ?final_host, has_psidts = self.secret.psidts.is_some(), "gemini /app auth rejected");
             return Err(ConnectorError::NeedsSignIn(
                 "Gemini session expired. Sign in to Google again.".into(),
             ));
         }
         if !status.is_success() {
+            tracing::warn!(status = status.as_u16(), ?final_host, "gemini /app non-success");
             return Err(ConnectorError::transient(format!(
                 "gemini.google.com returned HTTP {}",
                 status.as_u16()
@@ -173,12 +179,20 @@ impl GeminiWebClient {
         if let Some(host) = final_host.as_deref()
             && host.contains("accounts.google.")
         {
+            tracing::warn!(?final_host, has_psidts = self.secret.psidts.is_some(), "gemini /app redirected to accounts.google");
             return Err(ConnectorError::NeedsSignIn(
                 "Gemini redirected to Google sign-in. Sign in again.".into(),
             ));
         }
 
         let at = extract_wiz_value(&body, "SNlM0e").ok_or_else(|| {
+            tracing::warn!(
+                ?final_host,
+                body_len = body.len(),
+                has_psidts = self.secret.psidts.is_some(),
+                has_psidcc = self.secret.psidcc.is_some(),
+                "gemini /app response had no SNlM0e token"
+            );
             ConnectorError::NeedsSignIn(
                 "Couldn't find an active Gemini session. Sign in to Google again.".into(),
             )

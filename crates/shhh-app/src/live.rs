@@ -558,6 +558,7 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 match w.ask(&sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
                     Ok(map) => answer = Some(LoginInput::Cookies(map)),
                     Err(reason) => {
+                        tracing::warn!(%url, %reason, "sign-in window failed");
                         out.send(Update::Login(LoginStep::Failed { reason }));
                         return;
                     }
@@ -565,6 +566,9 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 continue;
             }
             _ => {}
+        }
+        if let LoginStep::Failed { reason } = &step {
+            tracing::warn!(%reason, "sign-in flow failed");
         }
         let waits = matches!(step, LoginStep::AskSecret { .. });
         let done = matches!(step, LoginStep::Done(_) | LoginStep::Failed { .. });

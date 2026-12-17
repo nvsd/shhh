@@ -69,7 +69,7 @@ mod real {
 
     enum Ev {
         Job(Value),
-        Loaded,
+        Loaded(String),
         Ipc(String),
         StdinClosed,
     }
@@ -81,8 +81,14 @@ mod real {
     }
 
     enum Job {
-        Cookies(Vec<Wanted>),
+        Cookies { wanted: Vec<Wanted>, target_host: Option<String> },
         Script { js: String, started: Instant, limit: Duration },
+    }
+
+    fn host_of(url: &str) -> Option<String> {
+        let rest = url.split("://").nth(1)?;
+        let host = rest.split(['/', '?', '#']).next()?.split(':').next()?;
+        (!host.is_empty()).then(|| host.to_ascii_lowercase())
     }
 
     fn reply(v: Value) {
@@ -133,9 +139,9 @@ mod real {
             .with_ipc_handler(move |req| {
                 let _ = ipc.send_event(Ev::Ipc(req.into_body()));
             })
-            .with_on_page_load_handler(move |e, _url| {
+            .with_on_page_load_handler(move |e, url| {
                 if matches!(e, PageLoadEvent::Finished) {
-                    let _ = load.send_event(Ev::Loaded);
+                    let _ = load.send_event(Ev::Loaded(url));
                 }
             });
         if let Some(ua) = USER_AGENT {
@@ -150,6 +156,7 @@ mod real {
         };
 
         let mut job: Option<Job> = None;
+        let mut current_host: Option<String> = None;
         event_loop.run(move |event, _, flow| {
             *flow = match &job {
                 Some(_) => ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(800)),
@@ -197,7 +204,8 @@ mod real {
                                 required: c["required"].as_bool().unwrap_or(true),
                             })
                             .collect();
-                        job = Some(Job::Cookies(wanted));
+                        current_host = None;
+                        job = Some(Job::Cookies { wanted, target_host: host_of(&url) });
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
                         window.set_visible(true);
                         window.set_focus();
@@ -207,7 +215,8 @@ mod real {
                         reply(json!({"error": "couldn't open the sign-in page"}));
                     }
                 }
-                Event::UserEvent(Ev::Loaded) => {
+                Event::UserEvent(Ev::Loaded(url)) => {
+                    current_host = host_of(&url);
                     // Run the script on every finished load: it waits itself until it is on the
                     // right page, and only the first answer counts.
                     if let Some(Job::Script { js, .. }) = &job {
@@ -229,7 +238,15 @@ mod real {
                     }
                 }
                 Event::NewEvents(StartCause::ResumeTimeReached { .. }) => match &job {
-                    Some(Job::Cookies(wanted)) => {
+                    Some(Job::Cookies { wanted, target_host }) => {
+                        // Wait until the browser has finished redirecting back to the target site
+                        // (e.g. accounts.google.com -> gemini.google.com) so site-specific
+                        // session cookies like __Secure-1PSIDTS are set before we return.
+                        if let Some(target) = target_host.as_deref()
+                            && current_host.as_deref() != Some(target)
+                        {
+                            return;
+                        }
                         let Ok(all) = webview.cookies() else { return };
                         let mut found = Map::new();
                         for w in wanted {

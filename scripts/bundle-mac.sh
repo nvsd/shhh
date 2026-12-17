@@ -42,11 +42,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <string>shhh</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
+</plist>
 PLIST
 
 codesign --force --deep --sign - "$APP"

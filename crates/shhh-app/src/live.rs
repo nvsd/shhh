@@ -525,14 +525,21 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                         }
                     }
                 } else if !local_storage.is_empty() {
-                    // A local-storage token (Discord). Read the browser once WITHOUT opening a
-                    // tab: Discord erases the token from localStorage while a tab is open, so
-                    // opening discord.com would hide it. When it isn't there (a Discord tab is
-                    // open, or they aren't signed in), fall through to the built-in window.
-                    if let Some(map) = shhh_sync::browser_sign_in::current_storage(&crate::backend::data_dir(), url, local_storage).await {
-                        tracing::info!("picked up a Discord session from the browser");
-                        answer = Some(LoginInput::Cookies(map));
-                        continue;
+                    // A local-storage token (Discord). Read it from the person's own browser
+                    // WITHOUT opening a tab: Discord erases the token from localStorage while a
+                    // tab is open, so they close the tab and Shhh picks the session straight up.
+                    // The built-in window is only a last resort, when no browser can be read.
+                    match shhh_sync::browser_sign_in::pick_up_storage(&crate::backend::data_dir(), url, local_storage).await {
+                        Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
+                            tracing::info!(%browser, "picked up a Discord session from the browser");
+                            answer = Some(LoginInput::Cookies(cookies));
+                            continue;
+                        }
+                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
+                        Err(reason) => {
+                            out.send(Update::Login(LoginStep::Failed { reason }));
+                            return;
+                        }
                     }
                 }
                 if web.is_none() {

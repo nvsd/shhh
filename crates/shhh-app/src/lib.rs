@@ -1237,7 +1237,9 @@ impl State {
                         } else if url.contains("messages.google") {
                             "Google Messages"
                         } else if url.contains("discord.com") {
-                            "Discord"
+                            // Discord hides its token from a logged-in tab; reading the session
+                            // needs the tab closed (live.rs polls the browser, no window).
+                            "you to close your Discord tab"
                         } else {
                             "Google"
                         }

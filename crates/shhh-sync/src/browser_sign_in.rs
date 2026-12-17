@@ -116,35 +116,59 @@ pub async fn sign_in(
     Ok(Outcome::Unavailable)
 }
 
-/// Local-storage `keys` for `url`'s origin from the person's browser right now, without opening
-/// anything. Discord's web client deletes its `token` from localStorage while a tab is open and
-/// writes it back on unload, so this only finds it when no Discord tab is open; the caller falls
-/// back to the built-in window otherwise. `None` when not found or not readable.
+/// Picks up local-storage `keys` for `url`'s origin from the person's browser, polling until they
+/// appear, WITHOUT opening anything. Discord's web client deletes its `token` from localStorage
+/// while a tab is open and writes it back on unload, so Shhh can only read it when no Discord tab
+/// is open — the person closes the tab and Shhh picks the session straight up, no sign-in window.
+/// `Unavailable` means no browser could be read at all (no keeper): the caller uses the window as
+/// a last resort. An `Err` is a clear "couldn't find it, here's what to do".
 #[cfg(target_os = "macos")]
-pub async fn current_storage(data_dir: &Path, url: &str, keys: &[String]) -> Option<BTreeMap<String, String>> {
+pub async fn pick_up_storage(data_dir: &Path, url: &str, keys: &[String]) -> Result<Outcome, String> {
     use shhh_auth::client::{Client, Cookies};
+    use std::time::Instant;
     let dir = data_dir.to_path_buf();
     let origin = origin_of(url);
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
-    let keys = keys.to_vec();
-    let got = tokio::task::spawn_blocking(move || Client::connect(&dir)?.storage(&origin, &keys).ok()).await.ok().flatten()?;
-    match got {
-        Cookies::Found { browser, cookies, diag } => {
-            log_diag(&host, &diag);
-            tracing::info!(%host, %browser, "browser sign-in: read a local-storage token");
-            Some(cookies.0)
+    tracing::info!(%host, ?keys, "browser sign-in: reading a local-storage token from the browser");
+    let Some(client) = tokio::task::spawn_blocking(move || Client::connect(&dir)).await.ok().flatten() else {
+        tracing::warn!("browser sign-in: shhh-auth isn't available; using the built-in window");
+        return Ok(Outcome::Unavailable);
+    };
+
+    let look = |client: Client, origin: String, keys: Vec<String>| async move {
+        tokio::task::spawn_blocking(move || client.storage(&origin, &keys)).await.map_err(|e| e.to_string())?
+    };
+
+    let mut logged = false;
+    let until = Instant::now() + WAIT;
+    loop {
+        match look(client.clone(), origin.clone(), keys.to_vec()).await? {
+            Cookies::Found { browser, cookies, diag } => {
+                log_diag(&host, &diag);
+                tracing::info!(%host, %browser, "browser sign-in: read a local-storage token");
+                return Ok(Outcome::Found { browser, cookies: cookies.0 });
+            }
+            Cookies::Missing { diag, .. } => {
+                if !logged {
+                    log_diag(&host, &diag);
+                    tracing::info!(%host, "browser sign-in: token not in the browser yet (a Discord tab may be open); waiting for it");
+                    logged = true;
+                }
+            }
         }
-        Cookies::Missing { problem, diag, .. } => {
-            log_diag(&host, &diag);
-            tracing::info!(%host, problem = ?problem, "browser sign-in: no local-storage token in the browser (a tab may be open)");
-            None
+        if Instant::now() >= until {
+            tracing::warn!(%host, "browser sign-in: gave up waiting for the token");
+            return Err(format!(
+                "Didn't find your {host} session. Open {host} in your browser and sign in, then close the tab so Shhh can read it."
+            ));
         }
+        tokio::time::sleep(POLL).await;
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub async fn current_storage(_data_dir: &Path, _url: &str, _keys: &[String]) -> Option<BTreeMap<String, String>> {
-    None
+pub async fn pick_up_storage(_data_dir: &Path, _url: &str, _keys: &[String]) -> Result<Outcome, String> {
+    Ok(Outcome::Unavailable)
 }
 
 /// Cookies for `wanted` from the browser right now, without opening anything (for refreshing a

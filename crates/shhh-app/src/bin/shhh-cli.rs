@@ -253,14 +253,20 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
                         continue;
                     }
                 } else if !local_storage.is_empty() {
-                    // Discord's token: read the browser once without opening a tab (Discord hides
-                    // it from localStorage while a tab is open); else the window below.
-                    if let Some(map) = shhh_sync::browser_sign_in::current_storage(&shhh_app::backend::data_dir(), &url, &local_storage).await {
-                        if !json {
-                            println!("Using your Discord browser session.");
+                    // Discord's token: read it from the browser without opening a tab. Discord
+                    // hides it from localStorage while a tab is open, so close the Discord tab.
+                    if !json {
+                        println!("Close your Discord browser tab and Shhh will pick up your session…");
+                    }
+                    match shhh_sync::browser_sign_in::pick_up_storage(&shhh_app::backend::data_dir(), &url, &local_storage).await? {
+                        shhh_sync::browser_sign_in::Outcome::Found { browser, cookies } => {
+                            if !json {
+                                println!("Using your {browser} Discord session.");
+                            }
+                            input = Some(LoginInput::Cookies(cookies));
+                            continue;
                         }
-                        input = Some(LoginInput::Cookies(map));
-                        continue;
+                        shhh_sync::browser_sign_in::Outcome::Unavailable => {}
                     }
                 }
                 if web.is_none() {

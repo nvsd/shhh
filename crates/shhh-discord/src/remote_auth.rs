@@ -71,13 +71,19 @@ impl Keys {
 }
 
 /// Runs one sign-in to the end, reporting each step. `gateway` is [`GATEWAY`] outside tests.
-pub async fn run(gateway: &str, rest: Rest, tx: mpsc::Sender<Progress>) {
-    if let Err(e) = attempt(gateway, &rest, &tx).await {
+pub async fn run(gateway: &str, mut rest: Rest, tx: mpsc::Sender<Progress>) {
+    // Cookies, fingerprint and build number load while the QR code is up.
+    let prep = tokio::spawn(async move {
+        rest.prepare_anon().await;
+        rest
+    });
+    if let Err(e) = attempt(gateway, prep, &tx).await {
         let _ = tx.send(Progress::Failed(e)).await;
     }
 }
 
-async fn attempt(gateway: &str, rest: &Rest, tx: &mpsc::Sender<Progress>) -> Result<(), String> {
+async fn attempt(gateway: &str, prep: tokio::task::JoinHandle<Rest>, tx: &mpsc::Sender<Progress>) -> Result<(), String> {
+    let mut prep = Some(prep);
     let keys = tokio::task::spawn_blocking(Keys::generate)
         .await
         .map_err(|e| e.to_string())??;
@@ -127,14 +133,14 @@ async fn attempt(gateway: &str, rest: &Rest, tx: &mpsc::Sender<Progress>) -> Res
                 write
                     .send(send(json!({"op": "init", "encoded_public_key": keys.encoded_public()})))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("You approved it, but Discord wouldn't hand over the sign-in. {e}"))?;
             }
             "nonce_proof" => {
                 let nonce = keys.decrypt(v["encrypted_nonce"].as_str().unwrap_or_default())?;
                 write
                     .send(send(json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(nonce)})))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("You approved it, but Discord wouldn't hand over the sign-in. {e}"))?;
             }
             "pending_remote_init" => {
                 let fp = v["fingerprint"].as_str().unwrap_or_default();
@@ -155,10 +161,11 @@ async fn attempt(gateway: &str, rest: &Rest, tx: &mpsc::Sender<Progress>) -> Res
             }
             "pending_login" => {
                 let ticket = v["ticket"].as_str().unwrap_or_default();
+                let rest = prep.take().ok_or("Discord sent the sign-in twice.")?.await.map_err(|e| e.to_string())?;
                 let answer = rest
                     .post_anon("/users/@me/remote-auth/login", &json!({ "ticket": ticket }))
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("You approved it, but Discord wouldn't hand over the sign-in. {e}"))?;
                 let token = keys.decrypt(answer["encrypted_token"].as_str().unwrap_or_default())?;
                 let token = String::from_utf8(token).map_err(|e| e.to_string())?;
                 let (id, username) = user.clone().unwrap_or_default();

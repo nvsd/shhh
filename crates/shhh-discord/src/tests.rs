@@ -63,9 +63,16 @@ async fn http_server(routes: Routes, seen: Arc<Mutex<Vec<(String, String, Value)
                 let path = first.next().unwrap_or_default().to_owned();
                 let body: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
                 seen.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
-                let answer = routes(&method, &path, &body).to_string();
+                let v = routes(&method, &path, &body);
+                // `{"__status": 400, "__raw": "..."}` answers with that status and raw body.
+                let status = v["__status"].as_u64().unwrap_or(200);
+                let (kind, answer) = match (v["__raw"].as_str(), v.get("__body")) {
+                    (Some(raw), _) => ("text/html", raw.to_owned()),
+                    (None, Some(b)) => ("application/json", b.to_string()),
+                    (None, None) => ("application/json", v.to_string()),
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     answer.len(),
                     answer
                 );
@@ -240,4 +247,34 @@ async fn gateway_streams_dms_and_sends_with_a_nonce() {
     assert_eq!(posted.2["message_reference"]["message_id"], "400");
     assert!(!conn.retries_sends());
     runner.abort();
+}
+
+#[tokio::test]
+async fn refused_calls_say_why() {
+    let api = http_server(
+        Arc::new(|_, path, _| match path {
+            "/captcha" => json!({"__status": 400, "__body": {"captcha_key": ["captcha-required"], "captcha_sitekey": "x", "captcha_service": "hcaptcha"}}),
+            "/cf" => json!({"__status": 403, "__raw": "<html>Just a moment... cloudflare</html>"}),
+            "/msg" => json!({"__status": 400, "__body": {"message": "Invalid Form Body", "code": 50035, "errors": {"ticket": {"_errors": [{"code": "X", "message": "Ticket expired"}]}}}}),
+            "/bare" => json!({"__status": 400, "__body": {}}),
+            "/down" => json!({"__status": 502, "__raw": "bad gateway"}),
+            _ => json!({}),
+        }),
+        Arc::default(),
+    )
+    .await;
+    let rest = Rest::with_base(&api, None);
+    let err = |p: &'static str| {
+        let rest = rest.clone();
+        async move { rest.post_anon(p, &json!({})).await.unwrap_err() }
+    };
+    let e = err("/captcha").await.to_string();
+    assert!(e.contains("CAPTCHA"), "{e}");
+    let e = err("/cf").await.to_string();
+    assert!(e.contains("firewall") && e.contains("403"), "{e}");
+    let e = err("/msg").await.to_string();
+    assert!(e.contains("Invalid Form Body: Ticket expired") && e.contains("50035"), "{e}");
+    let e = err("/bare").await.to_string();
+    assert!(e.contains("HTTP 400"), "{e}");
+    assert!(matches!(err("/down").await, ConnectorError::Transient(_)));
 }

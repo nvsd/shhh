@@ -48,6 +48,10 @@ pub struct Rest {
     base: String,
     token: Option<String>,
     build: u64,
+    /// Before sign-in, the web client gets a fingerprint from `/experiments` and sends it as
+    /// `X-Fingerprint` on every call until it has a token. Without it Discord is far more
+    /// likely to ask for a CAPTCHA.
+    fingerprint: Option<String>,
 }
 
 impl Rest {
@@ -63,12 +67,30 @@ impl Rest {
         Rest {
             http: reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                // Keeps Discord's and Cloudflare's cookies (__dcfduid, __cfruid...) like a browser.
+                .cookie_store(true)
                 .timeout(Duration::from_secs(30))
                 .build()
                 .expect("http client"),
             base: base.trim_end_matches('/').to_owned(),
             token,
             build,
+            fingerprint: None,
+        }
+    }
+
+    /// Gets ready for calls made before there's a token, the way the web client does on its
+    /// login page: current build number, cookies, and a fingerprint.
+    pub async fn prepare_anon(&mut self) {
+        self.refresh_build_number().await;
+        match self.http.get(format!("{}/experiments", self.base)).headers(self.base_headers("https://discord.com/login")).send().await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let v: Value = r.json().await.unwrap_or_default();
+                self.fingerprint = v["fingerprint"].as_str().map(str::to_owned);
+                tracing::info!(status, fingerprint = self.fingerprint.is_some(), build = self.build, "discord sign-in prepared");
+            }
+            Err(e) => tracing::warn!(error = %e, "discord experiments request failed"),
         }
     }
 
@@ -112,16 +134,30 @@ impl Rest {
         None
     }
 
+    fn base_headers(&self, referer: &str) -> reqwest::header::HeaderMap {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        let mut put = |k: &'static str, v: &str| {
+            if let Ok(v) = HeaderValue::from_str(v) {
+                h.insert(k, v);
+            }
+        };
+        put("X-Super-Properties", &STANDARD.encode(super_properties(self.build).to_string()));
+        put("X-Discord-Locale", "en-US");
+        put("X-Debug-Options", "bugReporterEnabled");
+        put("Accept-Language", "en-US,en;q=0.9");
+        put("Origin", "https://discord.com");
+        put("Referer", referer);
+        h
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut r = self
-            .http
-            .request(method, format!("{}{}", self.base, path))
-            .header("X-Super-Properties", STANDARD.encode(super_properties(self.build).to_string()))
-            .header("X-Discord-Locale", "en-US")
-            .header("Origin", "https://discord.com")
-            .header("Referer", "https://discord.com/channels/@me");
-        if let Some(t) = &self.token {
-            r = r.header("Authorization", t);
+        let referer = if self.token.is_some() { "https://discord.com/channels/@me" } else { "https://discord.com/login" };
+        let mut r = self.http.request(method, format!("{}{}", self.base, path)).headers(self.base_headers(referer));
+        match (&self.token, &self.fingerprint) {
+            (Some(t), _) => r = r.header("Authorization", t),
+            (None, Some(f)) => r = r.header("X-Fingerprint", f),
+            (None, None) => {}
         }
         r
     }
@@ -141,22 +177,17 @@ impl Rest {
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                 continue;
             }
-            if status.as_u16() == 401 {
+            if status.as_u16() == 401 && self.token.is_some() {
                 return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
             }
             if status.as_u16() == 204 {
                 return Ok(Value::Null);
             }
-            let v: Value = resp.json().await.unwrap_or_default();
+            let text = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                return Ok(v);
+                return Ok(serde_json::from_str(&text).unwrap_or_default());
             }
-            let msg = v["message"].as_str().unwrap_or("request failed").to_owned();
-            return Err(if status.is_server_error() {
-                ConnectorError::Transient(format!("Discord: {msg}"))
-            } else {
-                ConnectorError::Fatal(format!("Discord: {msg}"))
-            });
+            return Err(refusal(status.as_u16(), path, &text));
         }
         Err(ConnectorError::Transient("Discord is rate limiting".into()))
     }
@@ -172,5 +203,64 @@ impl Rest {
     /// A call before there's a token (the QR sign-in's ticket exchange).
     pub async fn post_anon(&self, path: &str, body: &Value) -> Result<Value, ConnectorError> {
         self.call(reqwest::Method::POST, path, Some(body)).await
+    }
+}
+
+/// Turns a refused call into something a person can act on, and logs what Discord said
+/// (status, code, captcha service; never the body, which can echo what was sent).
+pub(crate) fn refusal(status: u16, path: &str, body: &str) -> ConnectorError {
+    let v: Option<Value> = serde_json::from_str(body).ok().filter(Value::is_object);
+    let Some(v) = v else {
+        let cloudflare = body.contains("cloudflare") || body.contains("cf-ray") || body.contains("Just a moment");
+        tracing::warn!(status, path, cloudflare, bytes = body.len(), "discord refused with a non-JSON answer");
+        let msg = if cloudflare || status == 403 {
+            format!(
+                "Discord's firewall blocked the request (HTTP {status}). That's usually a VPN, proxy or \
+                 flagged network; try again without one, or in a few minutes."
+            )
+        } else if status >= 500 {
+            format!("Discord is having trouble right now (HTTP {status}). Try again in a minute.")
+        } else {
+            format!("Discord refused the request (HTTP {status}) without saying why.")
+        };
+        return if status >= 500 { ConnectorError::Transient(msg) } else { ConnectorError::Fatal(msg) };
+    };
+    if v.get("captcha_key").is_some() || v.get("captcha_sitekey").is_some() {
+        let service = v["captcha_service"].as_str().unwrap_or("unknown");
+        let reason = v["captcha_key"].get(0).and_then(Value::as_str).unwrap_or("");
+        tracing::warn!(status, path, service, reason, "discord asked for a captcha");
+        return ConnectorError::Fatal(
+            "Discord wants a CAPTCHA before it will finish this sign-in, and Shhh can't show one yet. \
+             Signing in to discord.com once in your browser on this computer, then trying again, \
+             usually gets past it."
+                .into(),
+        );
+    }
+    let code = v["code"].as_u64();
+    let mut msg = v["message"].as_str().unwrap_or("").to_owned();
+    if let Some(detail) = first_error(&v["errors"]) {
+        msg = if msg.is_empty() { detail } else { format!("{msg}: {detail}") };
+    }
+    tracing::warn!(status, path, code, "discord refused the request");
+    let msg = match (msg.is_empty(), code) {
+        (true, _) => format!("Discord refused the request (HTTP {status}) without saying why."),
+        (false, Some(c)) => format!("Discord said \"{msg}\" (HTTP {status}, code {c})."),
+        (false, None) => format!("Discord said \"{msg}\" (HTTP {status})."),
+    };
+    if status >= 500 { ConnectorError::Transient(msg) } else { ConnectorError::Fatal(msg) }
+}
+
+/// The first `message` inside Discord's nested `errors` object.
+fn first_error(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::Array(list)) = m.get("_errors") {
+                if let Some(s) = list.iter().find_map(|e| e["message"].as_str()) {
+                    return Some(s.to_owned());
+                }
+            }
+            m.values().find_map(first_error)
+        }
+        _ => None,
     }
 }

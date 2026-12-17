@@ -89,13 +89,31 @@ impl ConnectorFactory for DiscordFactory {
 
 /// Reads the token discord.com keeps in local storage. Discord deletes `window.localStorage`
 /// on load, but a fresh same-origin iframe still has it, which is where the token lives (a
-/// JSON string). Polls for ~14 minutes while the person signs in, then returns `{token}`.
+/// JSON string). If an old dead token sits in the web view's storage, clears it so the login
+/// form stays usable; otherwise polls for ~14 minutes while the person signs in, then returns
+/// `{token}`.
 const TOKEN_JS: &str = r#"(async () => {
-  const read = () => { try { const f = document.createElement("iframe"); document.documentElement.appendChild(f); const t = f.contentWindow.localStorage.getItem("token"); f.remove(); return t; } catch (e) { return null; } };
-  for (let i = 0; i < 280; i++) {
+  const ls = () => { const f = document.createElement("iframe"); document.documentElement.appendChild(f); return f; };
+  const read = () => { try { const f = ls(); const t = f.contentWindow.localStorage.getItem("token"); f.remove(); return t; } catch (e) { return null; } };
+  const clear = () => { try { const f = ls(); f.contentWindow.localStorage.removeItem("token"); f.contentWindow.localStorage.removeItem("tokens"); f.remove(); } catch (e) {} };
+  for (let i = 0; i < 560; i++) {
     let t = read();
-    if (t) { try { t = JSON.parse(t); } catch (e) {} return { token: t }; }
-    await new Promise(r => setTimeout(r, 3000));
+    if (t) {
+      try { t = JSON.parse(t); } catch (e) {}
+      if (typeof t === "string" && t.length > 0) {
+        try {
+          const r = await fetch("/api/v9/users/@me", { headers: { Authorization: t } });
+          if (r.status === 401) {
+            clear();
+            if (!location.pathname.startsWith("/login")) location.replace("/login");
+            await new Promise(r => setTimeout(r, 1500));
+            continue;
+          }
+        } catch (e) {}
+        return { token: t };
+      }
+    }
+    await new Promise(r => setTimeout(r, 1500));
   }
   return { __error: "Didn't see you sign in to Discord in time." };
 })()"#;
@@ -123,7 +141,9 @@ impl DiscordLogin {
 
     async fn finish(&self, token: String, id: String, username: String) -> LoginStep {
         // Confirm the token works and pick up the display name.
-        let me = Rest::with_base(&self.endpoints.api, Some(token.clone())).get("/users/@me").await;
+        let mut rest = Rest::with_base(&self.endpoints.api, Some(token.clone()));
+        rest.refresh_build_number().await;
+        let me = rest.get("/users/@me").await;
         let (id, username, label) = match me {
             Ok(u) => {
                 let username = u["username"].as_str().unwrap_or(&username).to_owned();
@@ -164,7 +184,8 @@ impl Login for DiscordLogin {
         // so no CAPTCHA on the ticket exchange.
         if !self.qr {
             if let Some(LoginInput::Cookies(found)) = &input {
-                let token = found.get("token").cloned().unwrap_or_default();
+                let raw = found.get("token").cloned().unwrap_or_default();
+                let token = serde_json::from_str::<String>(&raw).unwrap_or(raw).trim().to_owned();
                 if token.is_empty() {
                     tracing::warn!("discord web sign-in returned no token");
                     return LoginStep::Failed {

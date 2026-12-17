@@ -535,7 +535,15 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                             answer = Some(LoginInput::Cookies(cookies));
                             continue;
                         }
-                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
+                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {
+                            out.send(Update::Login(LoginStep::WebSignIn {
+                                url: url.clone(),
+                                cookies: cookies.clone(),
+                                extract_js: extract_js.clone(),
+                                local_storage: Vec::new(),
+                                visible: *visible,
+                            }));
+                        }
                         Err(reason) => {
                             out.send(Update::Login(LoginStep::Failed { reason }));
                             return;
@@ -555,7 +563,7 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                     }
                 }
                 let w = web.as_mut().expect("opened");
-                match w.ask(&sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
+                match w.ask(&shhh_sync::browser_sign_in::sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
                     Ok(map) => answer = Some(LoginInput::Cookies(map)),
                     Err(reason) => {
                         tracing::warn!(%url, %reason, "sign-in window failed");
@@ -583,17 +591,4 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
             }
         }
     }
-}
-
-/// The sign-in window's title, from the site it opens.
-fn sign_in_title(url: &str) -> String {
-    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default();
-    let name = if host.ends_with("google.com") {
-        "Google"
-    } else if host.ends_with("chatgpt.com") || host.ends_with("openai.com") {
-        "ChatGPT"
-    } else {
-        host
-    };
-    format!("Sign in to {name}")
 }

@@ -48,9 +48,11 @@ mod real {
     use serde_json::{Map, Value, json};
     use tao::dpi::LogicalSize;
     use tao::event::{Event, StartCause, WindowEvent};
-    use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tao::window::WindowBuilder;
-    use wry::{PageLoadEvent, WebViewBuilder};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+    #[cfg(target_os = "macos")]
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS, WindowExtMacOS};
+    use tao::window::{Window, WindowBuilder};
+    use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
     /// Safari's own user agent. WKWebView's default leaves out "Version/… Safari/…", which
     /// Google reads as an embedded browser and may refuse to sign in.
@@ -66,6 +68,105 @@ mod real {
     const SCRIPT_TIMEOUT: Duration = Duration::from_secs(90);
     /// How long a visible one (a sign-in the person is doing) may take.
     const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+    const DEFAULT_SIZE: (f64, f64) = (480.0, 700.0);
+    /// Discord hides its login QR code below 830px width.
+    const DISCORD_SIZE: (f64, f64) = (920.0, 700.0);
+
+    #[cfg(target_os = "macos")]
+    fn install_edit_menu() {
+        use objc2::MainThreadMarker;
+        use objc2::sel;
+        use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+        use objc2_foundation::NSString;
+
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        if app.mainMenu().is_some() {
+            return;
+        }
+        let main = NSMenu::new(mtm);
+
+        let app_item = NSMenuItem::new(mtm);
+        let app_menu = NSMenu::new(mtm);
+        unsafe {
+            app_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Close Window"),
+                Some(sel!(performClose:)),
+                &NSString::from_str("w"),
+            );
+            app_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Quit"),
+                Some(sel!(terminate:)),
+                &NSString::from_str("q"),
+            );
+        }
+        app_item.setSubmenu(Some(&app_menu));
+        main.addItem(&app_item);
+
+        let edit_item = NSMenuItem::new(mtm);
+        let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
+        for (title, action, key) in [
+            ("Undo", sel!(undo:), "z"),
+            ("Redo", sel!(redo:), "Z"),
+            ("Cut", sel!(cut:), "x"),
+            ("Copy", sel!(copy:), "c"),
+            ("Paste", sel!(paste:), "v"),
+            ("Select All", sel!(selectAll:), "a"),
+        ] {
+            unsafe {
+                edit_menu.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                );
+            }
+        }
+        edit_item.setSubmenu(Some(&edit_menu));
+        main.addItem(&edit_item);
+
+        app.setMainMenu(Some(&main));
+    }
+
+    fn set_shown(window: &Window, target: &EventLoopWindowTarget<Ev>, visible: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSApplication, NSWindow};
+
+            if visible {
+                target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+                window.set_visible(true);
+                window.set_focus();
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let ns_win = unsafe { &*(window.ns_window() as *const NSWindow) };
+                    ns_win.center();
+                    ns_win.makeKeyAndOrderFront(None);
+                    ns_win.orderFrontRegardless();
+                    let app = NSApplication::sharedApplication(mtm);
+                    app.activate();
+                }
+            } else {
+                window.set_visible(false);
+                target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = target;
+            window.set_visible(visible);
+            if visible {
+                window.set_focus();
+            }
+        }
+    }
+
+    fn size_for(v: &Value, url: &str) -> (f64, f64) {
+        if let (Some(w), Some(h)) = (v["width"].as_f64(), v["height"].as_f64()) {
+            return (w, h);
+        }
+        if url.contains("discord.com") { DISCORD_SIZE } else { DEFAULT_SIZE }
+    }
 
     enum Ev {
         Job(Value),
@@ -113,6 +214,14 @@ mod real {
     }
 
     pub fn run() {
+        #[cfg(target_os = "macos")]
+        let event_loop = {
+            let mut el = EventLoopBuilder::<Ev>::with_user_event().build();
+            el.set_activation_policy(ActivationPolicy::Accessory);
+            el.set_activate_ignoring_other_apps(false);
+            el
+        };
+        #[cfg(not(target_os = "macos"))]
         let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
@@ -129,7 +238,7 @@ mod real {
 
         let window = WindowBuilder::new()
             .with_title("Sign in")
-            .with_inner_size(LogicalSize::new(480.0, 700.0))
+            .with_inner_size(LogicalSize::new(DEFAULT_SIZE.0, DEFAULT_SIZE.1))
             .with_visible(false)
             .build(&event_loop)
             .expect("window");
@@ -144,6 +253,13 @@ mod real {
                 if matches!(e, PageLoadEvent::Finished) {
                     let _ = load.send_event(Ev::Loaded);
                 }
+            })
+            .with_new_window_req_handler(|url, _| {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
             });
         if let Some(ua) = USER_AGENT {
             builder = builder.with_user_agent(ua);
@@ -157,15 +273,23 @@ mod real {
         };
 
         let mut job: Option<Job> = None;
-        event_loop.run(move |event, _, flow| {
+        event_loop.run(move |event, target, flow| {
             *flow = match &job {
                 Some(_) => ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(800)),
                 None => ControlFlow::Wait,
             };
             match event {
+                Event::NewEvents(StartCause::Init) => {
+                    #[cfg(target_os = "macos")]
+                    install_edit_menu();
+                }
                 Event::UserEvent(Ev::Job(v)) => {
                     let url = v["url"].as_str().unwrap_or_default().to_owned();
                     let visible = v["visible"].as_bool().unwrap_or(false);
+                    if !url.is_empty() {
+                        let (w, h) = size_for(&v, &url);
+                        window.set_inner_size(LogicalSize::new(w, h));
+                    }
                     // A session picked up from the person's own browser, put in place first.
                     for c in v["set_cookies"].as_array().into_iter().flatten() {
                         let (Some(name), Some(value), Some(domain)) =
@@ -189,10 +313,7 @@ mod real {
                         }
                         job = Some(Job::Script { js, started: Instant::now(), limit });
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
-                        window.set_visible(visible);
-                        if visible {
-                            window.set_focus();
-                        }
+                        set_shown(&window, target, visible);
                     } else {
                         let wanted = v["cookies"]
                             .as_array()
@@ -211,15 +332,11 @@ mod real {
                         let reveal_at = (!visible).then(|| Instant::now() + Duration::from_millis(2500));
                         job = Some(Job::Cookies { wanted, reveal_at });
                         window.set_title(v["title"].as_str().unwrap_or("Sign in"));
-                        if visible {
-                            window.set_visible(true);
-                            window.set_focus();
-                        } else {
-                            window.set_visible(false);
-                        }
+                        set_shown(&window, target, visible);
                     }
                     if !url.is_empty() && webview.load_url(&url).is_err() {
                         job = None;
+                        set_shown(&window, target, false);
                         reply(json!({"error": "couldn't open the sign-in page"}));
                     }
                 }
@@ -233,7 +350,7 @@ mod real {
                 Event::UserEvent(Ev::Ipc(body)) => {
                     if let Some(Job::Script { .. }) = &job {
                         job = None;
-                        window.set_visible(false);
+                        set_shown(&window, target, false);
                         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                         match v {
                             Value::Object(m) if m.contains_key("__error") => {
@@ -264,25 +381,24 @@ mod real {
                         }
                         if ok {
                             job = None;
-                            window.set_visible(false);
+                            set_shown(&window, target, false);
                             reply(json!({"cookies": found}));
                         } else if let Some(at) = *reveal_at
                             && Instant::now() >= at
                         {
                             *reveal_at = None;
-                            window.set_visible(true);
-                            window.set_focus();
+                            set_shown(&window, target, true);
                         }
                     }
                     Some(Job::Script { started, limit, .. }) if started.elapsed() > *limit => {
                         job = None;
-                        window.set_visible(false);
+                        set_shown(&window, target, false);
                         reply(json!({"error": "the page check timed out"}));
                     }
                     _ => {}
                 },
                 Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                    window.set_visible(false);
+                    set_shown(&window, target, false);
                     if job.take().is_some() {
                         reply(json!({"error": "closed"}));
                     }

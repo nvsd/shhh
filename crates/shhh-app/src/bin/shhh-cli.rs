@@ -253,10 +253,11 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
                         continue;
                     }
                 } else if !local_storage.is_empty() {
-                    // Discord's token: read it from the browser without opening a tab. Discord
-                    // hides it from localStorage while a tab is open, so close the Discord tab.
+                    // Discord's token: read it from a readable browser without opening a tab.
+                    // Discord clears the token while a tab is open, so closing the tab lets
+                    // Shhh pick up an existing session; otherwise we fall back to the window.
                     if !json {
-                        println!("Close your Discord browser tab and Shhh will pick up your session…");
+                        println!("Checking your browser for an existing Discord session…");
                     }
                     match shhh_sync::browser_sign_in::pick_up_storage(&shhh_app::backend::data_dir(), &url, &local_storage).await? {
                         shhh_sync::browser_sign_in::Outcome::Found { browser, cookies } => {
@@ -269,13 +270,14 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
                         shhh_sync::browser_sign_in::Outcome::Unavailable => {}
                     }
                 }
+                let title = shhh_sync::browser_sign_in::sign_in_title(&url);
                 if web.is_none() {
                     web = Some(shhh_app::web_window::WebWindow::open()?);
                     if !json {
-                        println!("Sign in to Google in the window that opened…");
+                        println!("{title} in the window that opened…");
                     }
                 }
-                let map = web.as_mut().expect("opened").ask("Sign in", &url, &cookies, extract_js.as_deref(), visible).await?;
+                let map = web.as_mut().expect("opened").ask(&title, &url, &cookies, extract_js.as_deref(), visible).await?;
                 input = Some(LoginInput::Cookies(map));
                 continue;
             }

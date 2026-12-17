@@ -152,7 +152,11 @@ pub async fn sign_in(
 #[cfg(target_os = "macos")]
 pub async fn pick_up_storage(data_dir: &Path, url: &str, keys: &[String]) -> Result<Outcome, String> {
     use shhh_auth::client::{Client, Cookies};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+    // Only wait briefly if a readable browser already has site data (e.g. an open Discord tab).
+    // If no readable browser has site data, fall back to the built-in window immediately.
+    const STORAGE_TAB_WAIT: Duration = Duration::from_secs(60);
+
     let dir = data_dir.to_path_buf();
     let origin = origin_of(url);
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
@@ -165,9 +169,12 @@ pub async fn pick_up_storage(data_dir: &Path, url: &str, keys: &[String]) -> Res
     let look = |client: Client, origin: String, keys: Vec<String>| async move {
         tokio::task::spawn_blocking(move || client.storage(&origin, &keys)).await.map_err(|e| e.to_string())?
     };
+    let has_site_data = |diag: &[String]| {
+        diag.iter().any(|l| l.contains("token missing") || l.contains("storage read, key not present"))
+    };
 
     let mut logged = false;
-    let until = Instant::now() + WAIT;
+    let until = Instant::now() + STORAGE_TAB_WAIT;
     loop {
         match look(client.clone(), origin.clone(), keys.to_vec()).await? {
             Cookies::Found { browser, cookies, diag } => {
@@ -178,28 +185,49 @@ pub async fn pick_up_storage(data_dir: &Path, url: &str, keys: &[String]) -> Res
             Cookies::Missing { default_browser, problem, diag } => {
                 if !logged {
                     log_diag(&host, &diag);
-                    if default_browser_blocked(default_browser.as_deref(), problem.as_deref()) {
-                        tracing::warn!(
-                            %host,
-                            browser = ?default_browser,
-                            problem = ?problem,
-                            "browser sign-in: default browser can't be read; using the built-in window"
-                        );
-                        return Ok(Outcome::Unavailable);
-                    }
-                    tracing::info!(%host, "browser sign-in: token not in the browser yet (a Discord tab may be open); waiting for it");
+                }
+                if default_browser_blocked(default_browser.as_deref(), problem.as_deref()) {
+                    tracing::warn!(
+                        %host,
+                        browser = ?default_browser,
+                        problem = ?problem,
+                        "browser sign-in: default browser can't be read; using the built-in window"
+                    );
+                    return Ok(Outcome::Unavailable);
+                }
+                if !has_site_data(&diag) {
+                    tracing::info!(%host, "browser sign-in: no site data in readable browsers; using the built-in window");
+                    return Ok(Outcome::Unavailable);
+                }
+                if !logged {
+                    tracing::info!(%host, "browser sign-in: token not in the browser yet (a tab may be open); waiting for it");
                     logged = true;
                 }
             }
         }
         if Instant::now() >= until {
-            tracing::warn!(%host, "browser sign-in: gave up waiting for the token");
-            return Err(format!(
-                "Didn't find your {host} session. Open {host} in your browser and sign in, then close the tab so Shhh can read it."
-            ));
+            tracing::warn!(%host, "browser sign-in: waited for open browser tab; using the built-in window");
+            return Ok(Outcome::Unavailable);
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Human-readable title for the built-in sign-in window from a login URL.
+pub fn sign_in_title(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default();
+    let name = if host.ends_with("google.com") {
+        "Google"
+    } else if host.ends_with("chatgpt.com") || host.ends_with("openai.com") {
+        "ChatGPT"
+    } else if host.ends_with("claude.ai") {
+        "Claude"
+    } else if host.ends_with("discord.com") {
+        "Discord"
+    } else {
+        host
+    };
+    format!("Sign in to {name}")
 }
 
 #[cfg(not(target_os = "macos"))]

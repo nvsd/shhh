@@ -37,7 +37,7 @@ fn answers_over_its_socket() {
 
     let want = |name: &str, required| Wanted { name: name.into(), domain: ".google.com".into(), required };
     match client.cookies(&[want("__Secure-1PSID", true), want("__Secure-1PSIDTS", false)]).unwrap() {
-        Cookies::Found { browser, cookies } => {
+        Cookies::Found { browser, cookies, .. } => {
             assert_eq!(browser, "Firefox");
             assert_eq!(cookies.0["__Secure-1PSID"], "psid");
         }

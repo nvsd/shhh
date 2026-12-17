@@ -879,15 +879,10 @@ impl State {
 
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
-        let step = if c == Channel::Discord {
-            Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c }
-        } else {
-            let who = connectors::by_login(c, variant)
-                .map(|s| s.waiting_who)
-                .unwrap_or("the network");
-            Connect::Waiting { who: who.into() }
-        };
-        self.overlay = Some(Overlay::Connect(step));
+        let who = connectors::by_login(c, variant)
+            .map(|s| s.waiting_who)
+            .unwrap_or("the network");
+        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: who.into() }));
         let channel = if c == Channel::GoogleFi { Channel::GoogleMessages } else { c };
         self.cmd(live::Cmd::Login(channel, variant));
     }
@@ -1554,7 +1549,7 @@ impl State {
                         Some(Connect::Qr { data, channel })
                     }
                     L::Confirming { who } => Some(Connect::Waiting { who }),
-                    L::WebSignIn { url, .. } => Some(Connect::Waiting {
+                    L::WebSignIn { url, local_storage, .. } => Some(Connect::Waiting {
                         who: if url.contains("chatgpt.com") {
                             "ChatGPT"
                         } else if url.contains("claude.ai") {
@@ -1564,9 +1559,9 @@ impl State {
                         } else if url.contains("messages.google") {
                             "Google Messages"
                         } else if url.contains("discord.com") {
-                            // Discord hides its token from a logged-in tab; reading the session
-                            // needs the tab closed (live.rs polls the browser, no window).
-                            "you to close your Discord tab"
+                            // Discord clears its token from localStorage while a tab is open; once
+                            // Shhh falls back to the built-in window, local_storage is cleared.
+                            if local_storage.is_empty() { "Discord" } else { "your Discord tab" }
                         } else {
                             "Google"
                         }

@@ -1116,10 +1116,28 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
     let cancel = || button("connect/cancel", "Cancel", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx));
     match step {
         Connect::Pick => sheet("connect", "Add an account", t).child(channel_list(t, "connect").mt(4.0)),
-        Connect::Waiting { who } => sheet("connect", "Finish in your browser", t)
-            .child(row().gap(10.0).center_y().child(waiting_dots(t)).child(text(format!("Waiting for {who}")).font(ty::SM_500).color(t.ink2)))
-            .child(words(&format!("If you're already signed in to {who} in your browser, this takes a moment. Otherwise finish signing in there; this closes by itself."), t))
-            .child(actions().child(cancel())),
+        Connect::Waiting { who } => {
+            let (title, body) = if who == "your Discord tab" {
+                (
+                    "Finish in your browser",
+                    "If you're already signed in to Discord in your browser, close the Discord tab so Shhh can pick up your session. Otherwise the sign-in window will open shortly.".to_owned(),
+                )
+            } else if who == "Discord" {
+                (
+                    "Sign in to Discord",
+                    "Finish signing in to Discord in the window that opened (with your password or QR code); this closes by itself.".to_owned(),
+                )
+            } else {
+                (
+                    "Finish in your browser",
+                    format!("If you're already signed in to {who} in your browser, this takes a moment. Otherwise finish signing in there; this closes by itself."),
+                )
+            };
+            sheet("connect", title, t)
+                .child(row().gap(10.0).center_y().child(waiting_dots(t)).child(text(format!("Waiting for {who}")).font(ty::SM_500).color(t.ink2)))
+                .child(words(&body, t))
+                .child(actions().child(cancel()))
+        }
         Connect::DiscordRisk => sheet("connect", "Before you connect Discord", t)
             .child(words("Discord does not officially allow third-party apps on personal accounts, and your account could be restricted.", t))
             .child(actions().child(cancel()).child(

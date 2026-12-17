@@ -13,7 +13,7 @@ const BROWSER_VERSION: &str = "143.0.0.0";
 
 /// Used when the live build number can't be read from discord.com. `SHHH_DISCORD_BUILD`
 /// overrides it.
-const FALLBACK_BUILD: u64 = 480_000;
+const FALLBACK_BUILD: u64 = 697_750;
 
 /// The `properties` the web client sends on identify, and base64'd as `X-Super-Properties`.
 pub fn super_properties(build: u64) -> Value {

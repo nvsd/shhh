@@ -720,20 +720,26 @@ pub fn find_storage_logged(origin: &str, keys: &[String], diag: &mut Vec<String>
                 } else {
                     home().map(|h| h.join(".mozilla/firefox"))
                 };
-                root.map(|r| firefox_storage(&r, origin, keys)).transpose()
+                match root {
+                    Some(r) if r.is_dir() => Some(firefox_storage(&r, origin, keys)),
+                    _ => None,
+                }
             }
-            Kind::Chromium { dir, .. } => app_support()
-                .map(|p| p.join(dir))
-                .map(|r| chromium_storage(&r, origin, keys))
-                .transpose(),
-            Kind::Safari => Ok(None),
+            Kind::Chromium { dir, .. } => match app_support().map(|p| p.join(dir)) {
+                Some(r) if r.is_dir() => Some(chromium_storage(&r, origin, keys)),
+                _ => None,
+            },
+            Kind::Safari => Some(Err("Safari's local storage isn't readable".into())),
         };
-        match got {
-            Ok(Some(found)) if !found.is_empty() => {
-                diag.push(format!("{}: found {} storage key(s)", b.name, found.len()));
-                return Ok(Some(Found { browser: b.name.to_owned(), cookies: found }));
+        match got.transpose() {
+            Ok(Some(res)) if !res.found.is_empty() => {
+                diag.push(format!("{}: found {} storage key(s)", b.name, res.found.len()));
+                return Ok(Some(Found { browser: b.name.to_owned(), cookies: res.found }));
             }
-            Ok(Some(_)) => diag.push(format!("{}: storage read, key not present", b.name)),
+            Ok(Some(res)) if res.saw_origin => {
+                diag.push(format!("{}: storage read, token missing (tab may be open)", b.name));
+            }
+            Ok(Some(_)) => diag.push(format!("{}: no site data", b.name)),
             Ok(None) => {}
             Err(e) => {
                 diag.push(format!("{}: storage read failed: {e}", b.name));
@@ -744,19 +750,62 @@ pub fn find_storage_logged(origin: &str, keys: &[String], diag: &mut Vec<String>
     if problems.is_empty() { Ok(None) } else { Err(problems.join("; ")) }
 }
 
-/// Firefox keeps local storage in `webappsstore.sqlite`, keyed by a reversed host.
-fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMap<String, String>, String> {
+struct StorageRead {
+    found: BTreeMap<String, String>,
+    saw_origin: bool,
+}
+
+/// Firefox keeps local storage in `webappsstore.sqlite` (older) or `storage/default/<origin>/ls/data.sqlite` (LSNG).
+fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<StorageRead, String> {
     let host = origin.split("://").nth(1).unwrap_or(origin).trim_end_matches('/');
     // Firefox reverses the whole host string: "discord.com" -> "moc.drocsid".
     let reversed: String = host.chars().rev().collect();
+    let lsng_dir = format!("https+++{host}");
     let mut out = BTreeMap::new();
+    let mut saw_origin = false;
     for profile in profiles(root)? {
+        let lsng = profile.join("storage/default").join(&lsng_dir).join("ls/data.sqlite");
+        if lsng.is_file() {
+            saw_origin = true;
+            if let Ok(snap) = Snapshot::of(&lsng)
+                && let Ok(conn) = snap.open()
+                && !keys.is_empty()
+            {
+                let placeholders = vec!["?"; keys.len()].join(",");
+                let sql = format!("SELECT key, value, compression_type, utf16_length FROM data WHERE key IN ({placeholders})");
+                if let Ok(mut stmt) = conn.prepare(&sql)
+                    && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(keys.iter()), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, rusqlite::types::Value>(1)?,
+                            r.get::<_, i64>(2).unwrap_or(0),
+                            r.get::<_, i64>(3).unwrap_or(0),
+                        ))
+                    })
+                {
+                    for row in rows.flatten() {
+                        if let Some(v) = decode_lsng_value(row.1, row.2, row.3)
+                            && !v.is_empty()
+                        {
+                            out.insert(row.0, v);
+                        }
+                    }
+                }
+            }
+        }
         let db = profile.join("webappsstore.sqlite");
         if !db.is_file() {
             continue;
         }
         let snap = Snapshot::of(&db)?;
         let conn = snap.open()?;
+        let like = format!("{reversed}%");
+        if conn
+            .query_row("SELECT 1 FROM webappsstore2 WHERE originKey LIKE ?1 LIMIT 1", [&like], |_| Ok(true))
+            .unwrap_or(false)
+        {
+            saw_origin = true;
+        }
         let placeholders = vec!["?"; keys.len()].join(",");
         // originKey looks like "moc.elpmaxe.:https:443" — match the reversed host at the start.
         let sql = format!(
@@ -764,7 +813,6 @@ fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMa
             if keys.is_empty() { "''".into() } else { placeholders }
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let like = format!("{reversed}%");
         let mut params: Vec<String> = vec![like];
         params.extend(keys.iter().cloned());
         let rows = stmt
@@ -777,16 +825,33 @@ fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMa
             }
         }
     }
-    Ok(out)
+    Ok(StorageRead { found: out, saw_origin })
 }
 
-/// Chromium keeps local storage in a LevelDB (UTF-16 values, no small reader). Shhh needs only
-/// Discord's token, so its files are scanned for a value shaped like a Discord token.
-fn chromium_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    if !(origin.contains("discord.com") && keys.iter().any(|k| k == "token")) {
-        return Ok(out); // Only Discord's token is supported here.
+fn decode_lsng_value(val: rusqlite::types::Value, compression: i64, utf16_len: i64) -> Option<String> {
+    let raw = match val {
+        rusqlite::types::Value::Text(s) => return Some(s),
+        rusqlite::types::Value::Blob(b) => b,
+        _ => return None,
+    };
+    let bytes = if compression == 1 { snappy_decompress(&raw)? } else { raw };
+    if utf16_len > 0 && bytes.len() == (utf16_len as usize) * 2 {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).ok();
     }
+    String::from_utf8(bytes).ok()
+}
+
+/// Chromium keeps local storage in a LevelDB (`.log` uncompressed, `.ldb` Snappy-compressed
+/// data blocks). Shhh needs only Discord's token, so its files are scanned newest-first for a
+/// value shaped like a Discord token.
+fn chromium_storage(root: &Path, origin: &str, keys: &[String]) -> Result<StorageRead, String> {
+    let mut out = BTreeMap::new();
+    let mut saw_origin = false;
+    if !(origin.contains("discord.com") && keys.iter().any(|k| k == "token")) {
+        return Ok(StorageRead { found: out, saw_origin }); // Only Discord's token is supported here.
+    }
+    let host = origin.split("://").nth(1).unwrap_or(origin).trim_end_matches('/').as_bytes();
     for profile in profiles(root)? {
         let ldb = profile.join("Local Storage/leveldb");
         if !ldb.is_dir() {
@@ -798,18 +863,198 @@ fn chromium_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeM
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "ldb" || x == "log"))
             .collect();
-        files.sort();
+        // Scan newest LevelDB sequence numbers first (`000123.log` before `000010.ldb`).
+        files.sort_by(|a, b| ldb_seq(b).cmp(&ldb_seq(a)).then_with(|| b.cmp(a)));
         for f in files {
             let Ok(bytes) = std::fs::read(&f) else { continue };
-            // Values are UTF-16LE: ASCII bytes interleaved with 0x00. Drop the 0x00 to get the
-            // token text back, then match a Discord token.
-            let ascii: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
-            if let Some(tok) = find_discord_token(&ascii) {
-                out.insert("token".to_owned(), tok);
+            let chunks = if f.extension().is_some_and(|x| x == "ldb") {
+                ldb_data_chunks(&bytes)
+            } else {
+                vec![bytes]
+            };
+            for chunk in chunks {
+                let ascii: Vec<u8> = chunk.iter().copied().filter(|&b| b != 0).collect();
+                if ascii.windows(host.len()).any(|w| w == host) {
+                    saw_origin = true;
+                }
+                if !out.contains_key("token")
+                    && let Some(tok) = find_discord_token(&ascii)
+                {
+                    out.insert("token".to_owned(), tok);
+                }
+            }
+            if out.contains_key("token") {
+                return Ok(StorageRead { found: out, saw_origin: true });
             }
         }
     }
-    Ok(out)
+    Ok(StorageRead { found: out, saw_origin })
+}
+
+fn ldb_seq(p: &Path) -> u64 {
+    p.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| u64::from_str_radix(s, 16).ok().or_else(|| s.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Extracts data blocks from a LevelDB `.ldb` SSTable (decompressing Snappy blocks), falling
+/// back to the raw file when the footer or index isn't readable.
+fn ldb_data_chunks(bytes: &[u8]) -> Vec<Vec<u8>> {
+    const MAGIC: u64 = 0xdb47_7524_8b80_fb57;
+    if bytes.len() < 48 || bytes[bytes.len() - 8..] != MAGIC.to_le_bytes() {
+        return vec![bytes.to_vec()];
+    }
+    let footer = &bytes[bytes.len() - 48..bytes.len() - 8];
+    let mut pos = 0;
+    let Some(_) = read_varint64(footer, &mut pos) else { return vec![bytes.to_vec()] };
+    let Some(_) = read_varint64(footer, &mut pos) else { return vec![bytes.to_vec()] };
+    let Some(idx_off) = read_varint64(footer, &mut pos) else { return vec![bytes.to_vec()] };
+    let Some(idx_size) = read_varint64(footer, &mut pos) else { return vec![bytes.to_vec()] };
+    let Some(index_block) = read_ldb_block(bytes, idx_off as usize, idx_size as usize) else {
+        return vec![bytes.to_vec()];
+    };
+    let handles = parse_index_handles(&index_block);
+    if handles.is_empty() {
+        return vec![bytes.to_vec()];
+    }
+    let mut chunks = Vec::with_capacity(handles.len());
+    for (off, size) in handles {
+        if let Some(block) = read_ldb_block(bytes, off, size) {
+            chunks.push(block);
+        }
+    }
+    if chunks.is_empty() { vec![bytes.to_vec()] } else { chunks }
+}
+
+fn read_ldb_block(file: &[u8], off: usize, size: usize) -> Option<Vec<u8>> {
+    let end = off.checked_add(size)?;
+    let trailer = end.checked_add(5)?;
+    if trailer > file.len() {
+        return None;
+    }
+    let raw = &file[off..end];
+    match file[end] {
+        0 => Some(raw.to_vec()),
+        1 => snappy_decompress(raw),
+        _ => None,
+    }
+}
+
+fn parse_index_handles(block: &[u8]) -> Vec<(usize, usize)> {
+    if block.len() < 4 {
+        return Vec::new();
+    }
+    let restarts = u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
+    let limit = match restarts.checked_mul(4).and_then(|n| block.len().checked_sub(4 + n)) {
+        Some(l) => l,
+        None => return Vec::new(),
+    };
+    let mut pos = 0;
+    let mut handles = Vec::new();
+    while pos < limit {
+        let Some(_) = read_varint64(block, &mut pos) else { break };
+        let Some(unshared) = read_varint64(block, &mut pos) else { break };
+        let Some(val_len) = read_varint64(block, &mut pos) else { break };
+        let Some(val_start) = pos.checked_add(unshared as usize) else { break };
+        let Some(val_end) = val_start.checked_add(val_len as usize) else { break };
+        if val_end > limit {
+            break;
+        }
+        let mut vpos = val_start;
+        if let (Some(off), Some(size)) = (read_varint64(block, &mut vpos), read_varint64(block, &mut vpos)) {
+            handles.push((off as usize, size as usize));
+        }
+        pos = val_end;
+    }
+    handles
+}
+
+fn read_varint64(src: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < src.len() && shift < 64 {
+        let b = src[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Decompresses a Snappy-compressed block (used by Chromium LevelDB `.ldb` and Firefox LSNG).
+pub fn snappy_decompress(src: &[u8]) -> Option<Vec<u8>> {
+    const MAX_OUT: usize = 16 * 1024 * 1024;
+    let mut pos = 0;
+    let out_len = usize::try_from(read_varint64(src, &mut pos)?).ok()?;
+    if out_len > MAX_OUT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    while pos < src.len() {
+        let tag = src[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0 => {
+                let n = (tag >> 2) as usize;
+                let len = if n < 60 {
+                    n + 1
+                } else {
+                    let extra = n - 59;
+                    let end = pos.checked_add(extra)?;
+                    let slice = src.get(pos..end)?;
+                    pos = end;
+                    let mut v = 0usize;
+                    for (k, &b) in slice.iter().enumerate() {
+                        v |= (b as usize) << (k * 8);
+                    }
+                    v + 1
+                };
+                let end = pos.checked_add(len)?;
+                out.extend_from_slice(src.get(pos..end)?);
+                pos = end;
+            }
+            1 => {
+                let len = ((tag >> 2) & 0x07) as usize + 4;
+                let lo = *src.get(pos)? as usize;
+                pos += 1;
+                let off = (((tag >> 5) as usize) << 8) | lo;
+                copy_back(&mut out, off, len)?;
+            }
+            2 => {
+                let len = (tag >> 2) as usize + 1;
+                let b = src.get(pos..pos + 2)?;
+                pos += 2;
+                let off = u16::from_le_bytes([b[0], b[1]]) as usize;
+                copy_back(&mut out, off, len)?;
+            }
+            _ => {
+                let len = (tag >> 2) as usize + 1;
+                let b = src.get(pos..pos + 4)?;
+                pos += 4;
+                let off = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                copy_back(&mut out, off, len)?;
+            }
+        }
+        if out.len() > out_len {
+            return None;
+        }
+    }
+    (out.len() == out_len).then_some(out)
+}
+
+fn copy_back(out: &mut Vec<u8>, off: usize, len: usize) -> Option<()> {
+    if off == 0 || off > out.len() {
+        return None;
+    }
+    for _ in 0..len {
+        let b = out[out.len() - off];
+        out.push(b);
+    }
+    Some(())
 }
 
 /// A Discord user token: three dot-separated base64url parts (`id.ts.hmac`), or an `mfa.` token.
@@ -888,7 +1133,55 @@ mod storage_tests {
         .unwrap();
         drop(conn);
         let got = firefox_storage(dir.path(), "https://discord.com", &["token".to_string()]).unwrap();
-        assert_eq!(got.get("token").map(String::as_str), Some("tok-abc"));
-        assert!(!got.contains_key("other"));
+        assert_eq!(got.found.get("token").map(String::as_str), Some("tok-abc"));
+        assert!(!got.found.contains_key("other"));
+        assert!(got.saw_origin);
+    }
+
+    #[test]
+    fn decompresses_snappy_and_reads_ldb_blocks() {
+        // Snappy stream containing a synthetic Discord localStorage entry.
+        let tok = format!("{}.{}.{}", "MTk4NjIyNDgzNDcxOTI1MjQ4", "Cq4gTg", "aBcDeFgHiJkLmNoPqRsTuVwXyZ0");
+        let plain = format!("_https://discord.com\x01token\x01\"{tok}\"");
+        // Encode as one Snappy uncompressed-length + literal chunk (len > 60 uses 1-byte extra length).
+        let mut snappy = vec![plain.len() as u8, 60 << 2, (plain.len() - 1) as u8];
+        snappy.extend_from_slice(plain.as_bytes());
+        assert_eq!(snappy_decompress(&snappy).as_deref(), Some(plain.as_bytes()));
+
+        // Also verify copy_back RLE (repeat "ab" 4 times => "abababab").
+        let rle = [8u8, 1 << 2, b'a', b'b', (2 << 2) | 1, 2]; // literal 2 ("ab"), 1-byte copy len=6 off=2
+        assert_eq!(snappy_decompress(&rle).as_deref(), Some(b"abababab".as_slice()));
+
+        // Build a minimal valid LevelDB .ldb with one Snappy-compressed data block + index block.
+        let mut file = snappy.clone();
+        let data_size = snappy.len() as u64;
+        file.extend_from_slice(&[1, 0, 0, 0, 0]); // compression=1 (snappy) + crc
+
+        // Index block: shared=0, unshared=1, val_len=2, key='z', val=BlockHandle(0, data_size), 0 restarts.
+        let idx_off = file.len() as u64;
+        let mut idx = vec![0u8, 1, 2, b'z', 0, data_size as u8];
+        idx.extend_from_slice(&0u32.to_le_bytes());
+        let idx_size = idx.len() as u64;
+        file.extend_from_slice(&idx);
+        file.extend_from_slice(&[0, 0, 0, 0, 0]); // uncompressed index
+
+        // 48-byte footer: metaindex(0,0), index(idx_off, idx_size), padded to 40, then magic.
+        let mut footer = vec![0u8, 0];
+        fn put_varint(v: &mut Vec<u8>, mut n: u64) {
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 { v.push(b); break; } else { v.push(b | 0x80); }
+            }
+        }
+        put_varint(&mut footer, idx_off);
+        put_varint(&mut footer, idx_size);
+        footer.resize(40, 0);
+        footer.extend_from_slice(&0xdb47_7524_8b80_fb57u64.to_le_bytes());
+        file.extend_from_slice(&footer);
+
+        let chunks = ldb_data_chunks(&file);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(find_discord_token(&chunks[0]).as_deref(), Some(tok.as_str()));
     }
 }

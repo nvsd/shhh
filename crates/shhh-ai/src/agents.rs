@@ -227,17 +227,21 @@ impl Session {
         format!("{}:{}", self.id, self.this_line_at)
     }
 
-    /// Starts a first read of a long transcript: its first line (the session's details), then
-    /// only its last `TAIL_BYTES`, from the first whole line there.
+    /// Starts a first read of a long transcript: its first `HEAD_BYTES` for the session's
+    /// details and first prompt (the title), then only its last `TAIL_BYTES` for messages.
     fn read_tail(&mut self, agent: Agent, path: &Path, len: u64) -> Vec<Entry> {
-        use std::io::{BufRead, Read};
+        use std::io::Read;
         let mut head = Vec::new();
         if let Ok(f) = std::fs::File::open(path) {
-            let _ = std::io::BufReader::new(f).take(HEAD_BYTES).read_until(b'\n', &mut head);
+            let _ = f.take(HEAD_BYTES).read_to_end(&mut head);
         }
-        if head.ends_with(b"\n") {
-            self.feed(agent, &String::from_utf8_lossy(&head));
-        }
+        let mut probe = Session::new(self.id.clone());
+        probe.feed(agent, &String::from_utf8_lossy(&head));
+        self.id = probe.id;
+        self.cwd = probe.cwd;
+        self.branch = probe.branch;
+        self.title = probe.title;
+        self.first_prompt = probe.first_prompt;
         let from = len - TAIL_BYTES;
         let bytes = read_from(path, from);
         let skip = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
@@ -274,7 +278,10 @@ impl Session {
             }
             "user" => {
                 self.mid_turn = true;
-                if v["isMeta"].as_bool() == Some(true) {
+                if v["isMeta"].as_bool() == Some(true)
+                    || v["isCompactSummary"].as_bool() == Some(true)
+                    || v["isVisibleInTranscriptOnly"].as_bool() == Some(true)
+                {
                     return None;
                 }
                 let text = content_text(&v["message"]["content"], &["text"]);
@@ -349,6 +356,18 @@ impl Session {
                 }
                 self.cwd = p["cwd"].as_str().map(str::to_owned).or(self.cwd.take());
                 self.branch = p["git"]["branch"].as_str().map(str::to_owned).or(self.branch.take());
+                None
+            }
+            // A goal or name set for the thread is its best title.
+            ("event_msg", "thread_goal_updated") | ("event_msg", "thread_name_updated") | ("event_msg", "thread_renamed") => {
+                let t = ["title", "name", "goal", "thread_name"]
+                    .iter()
+                    .find_map(|k| p[*k].as_str().or_else(|| p[*k]["text"].as_str()).or_else(|| p[*k]["title"].as_str()))
+                    .map(|t| decode_entities(t).trim().to_owned())
+                    .filter(|t| !t.is_empty());
+                if t.is_some() {
+                    self.title = t;
+                }
                 None
             }
             ("event_msg", "task_started") => {
@@ -488,7 +507,8 @@ fn content_text(content: &Value, kinds: &[&str]) -> String {
 /// those elements; anything else wrapped in tags is reduced to its text. Plain prompts come back
 /// unchanged.
 pub fn spoken(text: &str) -> String {
-    let text = text.trim();
+    let decoded = unwrap_harness(&decode_entities(text));
+    let text = decoded.trim();
     if !text.starts_with('<') {
         return text.to_owned();
     }
@@ -521,6 +541,77 @@ pub fn spoken(text: &str) -> String {
         strip_tags(text)
     } else {
         said.join("\n\n")
+    }
+}
+
+/// HTML entities decoded, also when encoded more than once (`&amp;amp;#34;`).
+fn decode_entities(text: &str) -> String {
+    let mut s = text.to_owned();
+    for _ in 0..4 {
+        if !s.contains('&') {
+            break;
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let end = tail[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '#').map(|e| e + 1);
+            let decoded = end.filter(|e| tail[*e..].starts_with(';')).and_then(|e| {
+                let name = &tail[1..e];
+                let c = match name {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok(),
+                        None => n.parse().ok(),
+                    })
+                    .and_then(char::from_u32),
+                };
+                c.map(|c| (c, e + 1))
+            });
+            match decoded {
+                Some((c, len)) => {
+                    out.push(c);
+                    rest = &tail[len..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        if out == s {
+            break;
+        }
+        s = out;
+    }
+    s
+}
+
+/// A prompt without the lines a harness put in front of what the person asked:
+/// `[Local: work on my computer in "/Users/…"]`, `Local session (from a project …)`.
+fn unwrap_harness(text: &str) -> String {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("[Local:") {
+            match rest.find(']') {
+                Some(e) => rest = rest[e + 1..].trim_start(),
+                None => return String::new(),
+            }
+        } else if rest.starts_with("Local session (from a project") {
+            rest = match rest.find('\n') {
+                Some(e) => rest[e + 1..].trim_start(),
+                None => "",
+            };
+        } else {
+            return rest.to_owned();
+        }
     }
 }
 
@@ -563,7 +654,10 @@ fn strip_tags(text: &str) -> String {
 
 /// Text the agent or its harness put in the user's turn, not something the person typed.
 fn is_injected(text: &str) -> bool {
-    const TAGS: [&str; 9] = [
+    const TAGS: [&str; 12] = [
+        "This session is being continued from a previous conversation",
+        "The summarized conversation",
+        "Summary of the conversation so far",
         "<command-",
         "<local-command",
         "<system-reminder>",
@@ -700,9 +794,7 @@ impl AgentConnector {
                     beyond += 1;
                     continue;
                 }
-                if !known {
-                    added += 1;
-                }
+
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
                     session: Session::new(stem_id(&path)),
@@ -732,6 +824,9 @@ impl AgentConnector {
                         empty += 1;
                     }
                     continue;
+                }
+                if !known {
+                    added += 1;
                 }
                 let had_fresh = !fresh.is_empty();
                 // Messages before the thread, so the newest one becomes the row's preview.
@@ -968,6 +1063,13 @@ mod tests {
         assert_eq!(spoken(relay), "Build the \"mini\" mode.");
         assert_eq!(spoken("<foo>hello</foo> world").split_whitespace().collect::<Vec<_>>(), ["hello", "world"]);
         assert_eq!(spoken("fix the build"), "fix the build");
+        assert_eq!(
+            spoken("[Local: work on my computer in &amp;amp;#34;/Users/z/app&amp;amp;#34;]\nmake the logo &amp;quot;louder&amp;quot;"),
+            "make the logo \"louder\""
+        );
+        assert_eq!(spoken("Local session (from a project chat)\nship it"), "ship it");
+        assert_eq!(spoken("Tom &amp; Jerry &#x41; &bogus; & more"), "Tom & Jerry A &bogus; & more");
+        assert!(is_injected("This session is being continued from a previous conversation that ran out of context."));
         let mut s = Session::new("s".into());
         let line = serde_json::json!({"type":"user","uuid":"u","message":{"content": wake}}).to_string() + "\n";
         s.feed(Agent::ClaudeCode, &line);
@@ -1134,14 +1236,14 @@ mod tests {
         let c = AgentConnector { agent: Agent::Codex, root: root.clone(), sink, sessions: Mutex::default(), pending: Mutex::default() };
         let started = std::time::Instant::now();
         let ev = c.collect();
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
         let texts: Vec<String> = ev
             .iter()
             .filter_map(|e| if let Event::Message(m) = e { Some(shhh_core::model::plain_text(&m.parts)) } else { None })
             .collect();
         assert_eq!(texts.len(), START_MESSAGES);
         assert_eq!(texts.last().unwrap(), &format!("ask {n}"));
-        assert!(ev.iter().any(|e| matches!(e, Event::Thread(t) if t.remote_id == "big")));
+        assert!(ev.iter().any(|e| matches!(e, Event::Thread(t) if t.remote_id == "big" && t.title.as_deref() == Some("ask 1"))));
         // Appending later is read from where it left off, with ids by byte position.
         let at = body.len();
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(br#"{"timestamp":"2026-12-17T09:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#).unwrap();

@@ -301,6 +301,8 @@ pub struct RowItem {
     pub selected: bool,
     /// A coding session's state, shown as a chip after the name.
     pub status: Option<crate::model::Activity>,
+    /// Project/repo name for an AI coding session or Claude Project.
+    pub project: String,
 }
 
 impl RowItem {
@@ -330,6 +332,7 @@ impl RowItem {
             dot: c.is_email() && c.unread > 0,
             selected,
             status: c.agent,
+            project: c.project().unwrap_or_default().to_owned(),
         }
     }
 
@@ -400,6 +403,16 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     );
     if !it.account.is_empty() {
         line1 = line1.child(text(it.account.clone()).font(ty::META).color(t.ink3));
+    }
+    if !it.project.is_empty() {
+        line1 = line1.child(
+            el().h(16.0)
+                .px(5.0)
+                .radius(4.0)
+                .fill(t.hov)
+                .center()
+                .child(text(it.project.clone()).font(ty::META).color(t.ink3)),
+        );
     }
     if let Some(st) = it.status {
         line1 = line1.children(status_chip(st, t));

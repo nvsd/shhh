@@ -1093,12 +1093,30 @@ impl AgentConnector {
     fn collect(&self) -> Vec<Event> {
         let now = now_unix();
         let files = self.transcripts();
+        let ag_meta = if self.agent == Agent::Antigravity {
+            self.load_antigravity_meta()
+        } else {
+            HashMap::new()
+        };
         let mut events = Vec::new();
         let (found, mut old, mut beyond, mut added, mut empty) = (files.len(), 0, 0, 0, 0);
         let first_look = self.sessions.lock().unwrap().is_empty();
+        if first_look && self.agent == Agent::Antigravity {
+            // Remove any previously ingested subagent threads from the inbox.
+            for (cid, m) in &ag_meta {
+                if m.is_subagent {
+                    events.push(Event::ThreadGone { thread: cid.clone() });
+                }
+            }
+        }
         {
             let mut sessions = self.sessions.lock().unwrap();
-            for (i, (path, modified)) in files.into_iter().enumerate() {
+            let mut kept = 0usize;
+            for (path, modified) in files {
+                let sid = session_id_for(self.agent, &path);
+                if ag_meta.get(&sid).is_some_and(|m| m.is_subagent) {
+                    continue;
+                }
                 let known = sessions.contains_key(&path);
                 // Only the newest sessions, on every look: an old transcript is never taken in
                 // later just because it wasn't read at the start.
@@ -1106,13 +1124,13 @@ impl AgentConnector {
                     old += 1;
                     continue;
                 }
-                if !known && i >= MAX_SESSIONS {
+                if !known && kept >= MAX_SESSIONS {
                     beyond += 1;
                     continue;
                 }
+                kept += 1;
 
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
-                let sid = session_id_for(self.agent, &path);
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
                     session: Session::new(sid.clone()),
                     path: path.clone(),
@@ -1136,6 +1154,17 @@ impl AgentConnector {
                     fresh.drain(..fresh.len() - START_MESSAGES);
                 }
                 let s = &mut t.session;
+                if let Some(meta) = ag_meta.get(&s.id) {
+                    if !meta.title.is_empty() {
+                        s.title = Some(meta.title.clone());
+                    }
+                    if meta.project.is_some() {
+                        s.cwd = meta.project.clone();
+                    }
+                    if meta.branch.is_some() {
+                        s.branch = meta.branch.clone();
+                    }
+                }
                 if s.entries.is_empty() {
                     if !known {
                         empty += 1;
@@ -1214,6 +1243,90 @@ impl AgentConnector {
             .find(|t| t.session.id == thread)
             .and_then(|t| t.session.cwd.clone())
     }
+
+    /// Reads Antigravity's `conversation_summaries.db` (read-only) for real titles, project/repo
+    /// workspace names, and subagent nesting depth.
+    fn load_antigravity_meta(&self) -> HashMap<String, AgMeta> {
+        use rusqlite::{Connection, OpenFlags};
+        let mut out = HashMap::new();
+        for root in self.agent.roots() {
+            let Some(parent) = root.parent() else { continue };
+            let db_path = parent.join("conversation_summaries.db");
+            if !db_path.is_file() {
+                continue;
+            }
+            let Ok(conn) = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                continue;
+            };
+            let _ = conn.busy_timeout(Duration::from_millis(100));
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id, title, workspace_uris, nesting_depth, parent_conversation_id \
+                 FROM conversation_summaries",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (cid, title, uris, depth, parent_id) = row;
+                let (project, branch) = parse_workspace_uris(&uris);
+                let is_subagent = depth > 0 || !parent_id.trim().is_empty();
+                out.insert(
+                    cid,
+                    AgMeta {
+                        title: title.trim().to_owned(),
+                        project,
+                        branch,
+                        is_subagent,
+                    },
+                );
+            }
+        }
+        out
+    }
+}
+
+struct AgMeta {
+    title: String,
+    project: Option<String>,
+    branch: Option<String>,
+    is_subagent: bool,
+}
+
+/// Extracts `(project_path_or_name, optional_branch)` from Antigravity's JSON `workspace_uris`.
+fn parse_workspace_uris(raw: &str) -> (Option<String>, Option<String>) {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
+        return (None, None);
+    };
+    let Some(first) = arr.first().and_then(Value::as_str) else {
+        return (None, None);
+    };
+    let path = first.strip_prefix("file://").unwrap_or(first).trim_end_matches('/');
+    if path.is_empty() {
+        return (None, None);
+    }
+    // Worktrees look like `.../.gemini/antigravity/worktrees/<project>/<branch>`.
+    if let Some((_, tail)) = path.split_once("/worktrees/") {
+        let mut parts = tail.split('/');
+        if let (Some(proj), Some(br)) = (parts.next(), parts.next())
+            && !proj.is_empty()
+        {
+            return (Some(proj.to_owned()), (!br.is_empty()).then(|| br.to_owned()));
+        }
+    }
+    (Some(path.to_owned()), None)
 }
 
 fn session_id_for(agent: Agent, path: &Path) -> String {

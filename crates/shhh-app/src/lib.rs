@@ -340,6 +340,33 @@ impl State {
 
     // ---- reading ---------------------------------------------------------------------------
 
+    /// Count of conversations needing your attention (unread human threads + Waiting agent sessions).
+    pub fn needs_you_count(&self) -> u32 {
+        self.convos.iter().filter(|c| c.needs_you()).count() as u32
+    }
+
+    /// Active projects across all AI coding agents and Claude Projects:
+    /// `(project_name, total_threads, waiting_threads)`, sorted by most recently active.
+    pub fn projects(&self) -> Vec<(String, u32, u32)> {
+        let mut by_key: BTreeMap<String, (String, u32, u32, u64)> = BTreeMap::new();
+        for c in &self.convos {
+            if c.archived {
+                continue;
+            }
+            let Some(proj) = c.project() else { continue };
+            let key = proj.to_ascii_lowercase();
+            let entry = by_key.entry(key).or_insert_with(|| (proj.to_owned(), 0, 0, 0));
+            entry.1 += 1;
+            if c.agent == Some(model::Activity::Waiting) || c.unread > 0 {
+                entry.2 += 1;
+            }
+            entry.3 = entry.3.max(c.last_activity);
+        }
+        let mut out: Vec<(String, u32, u32, u64)> = by_key.into_values().collect();
+        out.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.1.cmp(&a.1)));
+        out.into_iter().take(12).map(|(name, total, wait, _)| (name, total, wait)).collect()
+    }
+
     /// The conversations the list shows: pinned first, then newest.
     pub fn visible(&self) -> Vec<&Convo> {
         let mut v: Vec<&Convo> = self.convos.iter().filter(|c| self.scope.admits(c)).collect();
@@ -1258,8 +1285,10 @@ impl State {
         }
 
         // Views / Scopes (previously in the Scope dropdown and View submenu).
-        push(0.2, "scope:inbox".into(), "Show Inbox".into(), "Switch to Inbox".into(), "⌘1", Some(Glyph::Inbox), None, Slash::Scope(Scope::Inbox));
+        push(0.25, "scope:inbox".into(), "Show Inbox".into(), "Switch to Inbox".into(), "⌘1", Some(Glyph::Inbox), None, Slash::Scope(Scope::Inbox));
+        push(0.25, "scope:needs-you".into(), "Show Needs you".into(), "Unread messages and agents waiting on you".into(), "", Some(Glyph::Alert), None, Slash::Scope(Scope::NeedsYou));
         push(0.2, "scope:unread".into(), "Show Unread".into(), "Switch to Unread".into(), "⌘2", Some(Glyph::Dot), None, Slash::Scope(Scope::Unread));
+        push(0.2, "scope:people".into(), "Show People".into(), "Human conversations (Fi, Discord, Email)".into(), "", Some(Glyph::Inbox), None, Slash::Scope(Scope::People));
         for (i, ch) in model::CHANNELS.iter().enumerate() {
             let accounts: Vec<_> = self
                 .accounts
@@ -1328,6 +1357,23 @@ impl State {
                     );
                 }
             }
+        }
+        for (proj, total, waiting) in self.projects() {
+            let sub = if waiting > 0 {
+                format!("{total} sessions · {waiting} waiting")
+            } else {
+                format!("{total} sessions")
+            };
+            push(
+                0.2,
+                format!("scope:project:{}", proj.to_ascii_lowercase()),
+                format!("Project: {proj}"),
+                sub,
+                "",
+                Some(Glyph::File),
+                None,
+                Slash::Scope(Scope::Project(proj)),
+            );
         }
         push(0.15, "scope:archived".into(), "Show Archived".into(), "Switch to Archived".into(), "⌘6", Some(Glyph::Archive), None, Slash::Scope(Scope::Archived));
 

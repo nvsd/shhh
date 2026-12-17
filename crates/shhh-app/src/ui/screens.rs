@@ -134,6 +134,8 @@ fn list(s: &State, lead: f32, t: &Theme) -> El {
     let title = s.scope.title(&s.accounts);
     let count = match s.scope {
         Scope::Inbox | Scope::Unread => s.unread_total(),
+        Scope::NeedsYou => s.needs_you_count(),
+        Scope::Project(_) => s.visible().len() as u32,
         _ => s.visible().iter().filter(|c| c.hot()).map(|c| c.unread.min(99)).sum(),
     };
     let q = s.search.text.trim().to_owned();
@@ -178,7 +180,10 @@ fn list(s: &State, lead: f32, t: &Theme) -> El {
         if v.is_empty() {
             empty = Some(match &s.scope {
                 Scope::Inbox => Empty { big: "Inbox is clear.".into(), sub: String::new(), action: None },
+                Scope::NeedsYou => Empty { big: "Nothing needs you.".into(), sub: "No unread messages or agents waiting on you.".into(), action: None },
                 Scope::Unread => Empty { big: "You're caught up.".into(), sub: "Nothing unread anywhere.".into(), action: None },
+                Scope::People => Empty { big: "No people conversations.".into(), sub: String::new(), action: Some("New message") },
+                Scope::Project(p) => Empty { big: format!("No sessions in {p}."), sub: String::new(), action: None },
                 Scope::Archived => Empty { big: "Nothing archived.".into(), sub: String::new(), action: None },
                 _ => Empty { big: "Nothing here yet.".into(), sub: String::new(), action: Some("New message") },
             });
@@ -216,7 +221,9 @@ fn scope_menu(s: &State, t: &Theme) -> El {
         s.convos.iter().filter(|c| !c.archived && c.hot() && f(c)).map(|c| c.unread.min(99)).sum()
     };
     opts = add(opts, "scope/inbox".into(), item("Inbox", Some(Glyph::Inbox), None, "⌘1", &Scope::Inbox, s.unread_total()), Scope::Inbox);
+    opts = add(opts, "scope/needs-you".into(), item("Needs you", Some(Glyph::Alert), None, "", &Scope::NeedsYou, s.needs_you_count()), Scope::NeedsYou);
     opts = add(opts, "scope/unread".into(), item("Unread", Some(Glyph::Dot), None, "⌘2", &Scope::Unread, 0), Scope::Unread);
+    opts = add(opts, "scope/people".into(), item("People", Some(Glyph::Inbox), None, "", &Scope::People, unread_in(&|c| c.channel != Channel::Ai)), Scope::People);
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     for (i, ch) in model::CHANNELS.iter().enumerate() {
         let accounts: Vec<_> = s
@@ -267,6 +274,26 @@ fn scope_menu(s: &State, t: &Theme) -> El {
                 it.indent = true;
                 opts = add(opts, format!("scope/{}", a.id.as_str()), it, sc);
             }
+        }
+    }
+    let projects = s.projects();
+    if !projects.is_empty() {
+        opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
+        opts = opts.child(
+            el().w_full()
+                .px(10.0)
+                .pt(4.0)
+                .pb(2.0)
+                .child(text("Projects").font(ty::META_500).color(t.ink3)),
+        );
+        for (proj, _total, waiting) in projects.into_iter().take(8) {
+            let sc = Scope::Project(proj.clone());
+            opts = add(
+                opts,
+                format!("scope/project/{}", proj.to_ascii_lowercase()),
+                item(&proj, Some(Glyph::File), None, "", &sc, waiting),
+                sc,
+            );
         }
     }
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));

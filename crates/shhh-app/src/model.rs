@@ -440,9 +440,12 @@ impl From<shhh_core::Account> for AccountView {
 pub enum Scope {
     #[default]
     Inbox,
+    NeedsYou,
     Unread,
+    People,
     Channel(Channel),
     Account(AccountId),
+    Project(String),
     Archived,
 }
 
@@ -450,12 +453,15 @@ impl Scope {
     pub fn title(&self, accounts: &[AccountView]) -> String {
         match self {
             Scope::Inbox => "Inbox".into(),
+            Scope::NeedsYou => "Needs you".into(),
             Scope::Unread => "Unread".into(),
+            Scope::People => "People".into(),
             Scope::Channel(c) => short(*c).into(),
             Scope::Account(a) => accounts
                 .iter()
                 .find(|x| &x.id == a)
                 .map_or_else(|| a.who().to_owned(), |x| x.label.clone()),
+            Scope::Project(p) => p.clone(),
             Scope::Archived => "Archived".into(),
         }
     }
@@ -463,14 +469,55 @@ impl Scope {
     pub fn admits(&self, c: &Convo) -> bool {
         match self {
             Scope::Inbox => c.in_inbox(),
+            Scope::NeedsYou => c.needs_you(),
             Scope::Unread => c.in_inbox() && c.unread > 0,
+            Scope::People => c.in_inbox() && c.channel != Channel::Ai,
             Scope::Channel(Channel::GoogleFi) => {
                 !c.archived && matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
             }
             Scope::Channel(ch) => !c.archived && c.channel == *ch,
             Scope::Account(a) => !c.archived && &c.account == a,
+            Scope::Project(p) => !c.archived && c.project().is_some_and(|x| x.eq_ignore_ascii_case(p)),
             Scope::Archived => c.archived,
         }
+    }
+}
+
+impl Convo {
+    /// The project/repo name for an AI coding session or Claude Project, if known.
+    pub fn project(&self) -> Option<&str> {
+        if self.channel != Channel::Ai || self.subtitle.is_empty() {
+            return None;
+        }
+        let first = self.subtitle.split(" · ").next()?.trim();
+        if first.is_empty()
+            || matches!(
+                first,
+                "working"
+                    | "waiting on you"
+                    | "idle"
+                    | "Gemini Ultra"
+                    | "gemini.google.com"
+                    | "claude.ai"
+                    | "chatgpt.com"
+            )
+        {
+            return None;
+        }
+        if shhh_ai::agents::Agent::from_account(&self.account).is_some()
+            || self.account.who() == "claude-projects"
+        {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    /// Needs your attention: an unread human conversation or an agent waiting on your reply.
+    pub fn needs_you(&self) -> bool {
+        self.in_inbox()
+            && ((self.channel != Channel::Ai && self.unread > 0 && !self.muted)
+                || self.agent == Some(Activity::Waiting))
     }
 }
 

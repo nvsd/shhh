@@ -24,6 +24,7 @@ pub mod ops;
 pub mod sample;
 pub mod sandbox;
 pub mod ui;
+pub mod web_window;
 
 use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
 

@@ -254,10 +254,10 @@ pub(crate) fn refusal(status: u16, path: &str, body: &str) -> ConnectorError {
 fn first_error(v: &Value) -> Option<String> {
     match v {
         Value::Object(m) => {
-            if let Some(Value::Array(list)) = m.get("_errors") {
-                if let Some(s) = list.iter().find_map(|e| e["message"].as_str()) {
-                    return Some(s.to_owned());
-                }
+            if let Some(Value::Array(list)) = m.get("_errors")
+                && let Some(s) = list.iter().find_map(|e| e["message"].as_str())
+            {
+                return Some(s.to_owned());
             }
             m.values().find_map(first_error)
         }

@@ -302,6 +302,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
 /// answers the first secret the sign-in asks for.
 async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
     let mut answer: Option<LoginInput> = None;
+    // Opened by the first step that needs a web page; kept for the rest of this sign-in.
+    let mut web: Option<crate::web_window::WebWindow> = None;
     loop {
         let step = flow.next(answer.take()).await;
         match &step {
@@ -309,11 +311,26 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 answer = key.take().map(LoginInput::Secret);
                 continue;
             }
-            LoginStep::WebSignIn { .. } => {
-                out.send(Update::Login(LoginStep::Failed {
-                    reason: "This sign-in needs a Google window inside Shhh, which isn't built yet. For now, add it with shhh-cli add messages.".into(),
-                }));
-                return;
+            LoginStep::WebSignIn { url, cookies, extract_js } => {
+                out.send(Update::Login(step.clone()));
+                if web.is_none() {
+                    match crate::web_window::WebWindow::open() {
+                        Ok(w) => web = Some(w),
+                        Err(reason) => {
+                            out.send(Update::Login(LoginStep::Failed { reason }));
+                            return;
+                        }
+                    }
+                }
+                let w = web.as_mut().expect("opened");
+                match w.ask("Sign in to Google", url, cookies, extract_js.as_deref()).await {
+                    Ok(map) => answer = Some(LoginInput::Cookies(map)),
+                    Err(reason) => {
+                        out.send(Update::Login(LoginStep::Failed { reason }));
+                        return;
+                    }
+                }
+                continue;
             }
             _ => {}
         }

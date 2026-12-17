@@ -169,6 +169,10 @@ impl Login for GmLogin {
             }
             None if !self.started => {
                 self.started = true;
+                // Say so now, not after the person has signed in to Google.
+                if helper::locate().is_none() {
+                    return LoginStep::Failed { reason: helper::SpawnError::NotFound.to_string() };
+                }
                 LoginStep::WebSignIn { url: SIGN_IN_URL.into(), cookies: wanted_cookies(), extract_js: None }
             }
             None => LoginStep::Failed { reason: "Waiting for the sign-in window".into() },

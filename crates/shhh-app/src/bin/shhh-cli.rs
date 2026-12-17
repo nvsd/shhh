@@ -142,6 +142,7 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
     let (channel, variant) = ops::network(network)?;
     let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
     let mut input = None;
+    let mut web: Option<shhh_app::web_window::WebWindow> = None;
     loop {
         let step = flow.next(input.take()).await;
         if json {
@@ -161,6 +162,19 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             }
             LoginStep::Confirming { who } if !json => println!("Scanned by {who}. Confirm on your phone…"),
             LoginStep::ConfirmEmoji { emoji } if !json => println!("On your phone, tap {emoji}"),
+            LoginStep::WebSignIn { url, cookies, extract_js }
+                if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
+            {
+                if web.is_none() {
+                    web = Some(shhh_app::web_window::WebWindow::open()?);
+                    if !json {
+                        println!("Sign in to Google in the window that opened…");
+                    }
+                }
+                let map = web.as_mut().expect("opened").ask("Sign in to Google", &url, &cookies, extract_js.as_deref()).await?;
+                input = Some(LoginInput::Cookies(map));
+                continue;
+            }
             LoginStep::WebSignIn { url, cookies, extract_js } => {
                 // The app opens a sign-in window and reads these itself. Here, sign in with a
                 // browser and paste them.

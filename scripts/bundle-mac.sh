@@ -8,9 +8,14 @@ CLI="$ROOT/target/release/shhh-cli"
 GM="$ROOT/target/release/shhh-gm"
 ICNS="$ROOT/crates/shhh-app/assets/icon/AppIcon.icns"
 
-if [[ ! -x "$BIN" ]]; then
-  echo "Building release binaries..."
-  (cd "$ROOT" && cargo build --release --workspace)
+WEB="$ROOT/target/release/shhh-web"
+
+# Always rebuild, so the bundle never ships stale binaries (cargo skips what's up to date).
+echo "Building release binaries..."
+(cd "$ROOT" && cargo build --release --workspace)
+
+if [[ ! -x "$GM" ]]; then
+  echo "warning: the Google Messages helper (shhh-gm) wasn't built. Install Go (brew install go) and run this again." >&2
 fi
 
 rm -rf "$APP"
@@ -19,6 +24,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/shhh"
 [[ -x "$CLI" ]] && cp "$CLI" "$APP/Contents/MacOS/shhh-cli"
 [[ -x "$GM" ]] && cp "$GM" "$APP/Contents/MacOS/shhh-gm"
+cp "$WEB" "$APP/Contents/MacOS/shhh-web"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

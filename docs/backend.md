@@ -16,6 +16,7 @@ approved. Until then `shhh-cli` drives the backend from a terminal.
 | `shhh-gm` | Google Messages and Google Fi texts, through the `shhh-gm` Go helper in `bridge/gm`. |
 | `shhh-ai` | Claude, ChatGPT and Gemini as channels, plus draft reply, summarise and ask-your-inbox. |
 | `shhh-app` | The window, `backend.rs` (keychain, data folder, registry of connectors) and `shhh-cli`. |
+| `shhh-web` | The sign-in window: a small web view (wry) that a sign-in opens when a network only lets people in through its own web page (Google Messages). JSON lines on stdin/stdout; driven by `shhh-app/src/web_window.rs`. macOS and Windows only. |
 
 Ids: an account is `{channel}:{who}` (`email:ada@example.com`, `discord:4242`,
 `ai:claude`); threads and messages are `{account}/{network id}`. Several Gmail addresses are
@@ -50,6 +51,8 @@ cargo test --workspace
 - **Go** (1.26, or any Go that can download its toolchain) builds `shhh-gm`. Without Go the build
   still works and Google Messages says the helper is missing. `SHHH_SKIP_GO=1` skips it on purpose;
   `SHHH_GM_BIN` points at a helper built elsewhere.
+- `scripts/bundle-mac.sh` always rebuilds, then copies `shhh`, `shhh-cli`, `shhh-gm` and
+  `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle.
 - **Google sign-in** needs a Desktop OAuth client, baked in at build time. Put it in
   `.env.google` at the repo root (git ignores it) and every `cargo build`/`cargo run` picks it
   up; exported variables of the same names win:

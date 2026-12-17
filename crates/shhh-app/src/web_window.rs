@@ -1,0 +1,86 @@
+//! Drives `shhh-web`, the sign-in window (see crates/shhh-web). One window process lives for
+//! one sign-in, so a later step sees the cookies an earlier step signed in with.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use serde_json::{Value, json};
+use shhh_core::login::CookieWanted;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+pub struct WebWindow {
+    _child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+/// `SHHH_WEB_BIN`, next to the running executable (or one level up, for test binaries), or on
+/// `PATH`.
+pub fn locate() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SHHH_WEB_BIN") {
+        return Some(PathBuf::from(p));
+    }
+    let name = if cfg!(windows) { "shhh-web.exe" } else { "shhh-web" };
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(2) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+}
+
+impl WebWindow {
+    pub fn open() -> Result<WebWindow, String> {
+        let bin = locate().ok_or(
+            "Shhh's sign-in window (shhh-web) isn't installed next to Shhh. Rebuild with \
+             `cargo build --release --workspace` and bundle again.",
+        )?;
+        let mut child = Command::new(bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines() })
+    }
+
+    /// Shows `url` until the wanted cookies are set (or, with `extract_js`, runs it in the page
+    /// out of sight), and returns what came back as one map.
+    pub async fn ask(
+        &mut self,
+        title: &str,
+        url: &str,
+        cookies: &[CookieWanted],
+        extract_js: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js });
+        let line = format!("{job}\n");
+        self.stdin.write_all(line.as_bytes()).await.map_err(|_| "the sign-in window closed".to_owned())?;
+        self.stdin.flush().await.map_err(|_| "the sign-in window closed".to_owned())?;
+        let answer = loop {
+            match self.lines.next_line().await {
+                Ok(Some(l)) => match serde_json::from_str::<Value>(&l) {
+                    Ok(v) => break v,
+                    Err(_) => continue,
+                },
+                _ => return Err("the sign-in window quit".into()),
+            }
+        };
+        if let Some(e) = answer["error"].as_str() {
+            return Err(if e == "closed" { "You closed the sign-in window.".into() } else { e.to_owned() });
+        }
+        let obj = answer["cookies"].as_object().or(answer["values"].as_object()).cloned().unwrap_or_default();
+        Ok(obj
+            .into_iter()
+            .map(|(k, v)| (k, v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
+            .collect())
+    }
+}

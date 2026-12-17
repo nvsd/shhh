@@ -87,15 +87,38 @@ impl ConnectorFactory for DiscordFactory {
 
 // ---- sign-in -------------------------------------------------------------------------------
 
+/// Reads the token discord.com keeps in local storage. Discord deletes `window.localStorage`
+/// on load, but a fresh same-origin iframe still has it, which is where the token lives (a
+/// JSON string). Polls for ~14 minutes while the person signs in, then returns `{token}`.
+const TOKEN_JS: &str = r#"(async () => {
+  const read = () => { try { const f = document.createElement("iframe"); document.documentElement.appendChild(f); const t = f.contentWindow.localStorage.getItem("token"); f.remove(); return t; } catch (e) { return null; } };
+  for (let i = 0; i < 280; i++) {
+    let t = read();
+    if (t) { try { t = JSON.parse(t); } catch (e) {} return { token: t }; }
+    await new Promise(r => setTimeout(r, 3000));
+  }
+  return { __error: "Didn't see you sign in to Discord in time." };
+})()"#;
+
 pub struct DiscordLogin {
     endpoints: Endpoints,
     progress: Option<mpsc::Receiver<Progress>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Signing in with the phone QR instead of the browser window.
+    qr: bool,
+    /// Already shown the sign-in window (web flow).
+    asked: bool,
 }
 
 impl DiscordLogin {
     pub fn new(endpoints: Endpoints) -> Self {
-        DiscordLogin { endpoints, progress: None, task: None }
+        // The browser window is the default; the QR flow hits Discord's CAPTCHA.
+        Self::with_mode(endpoints, std::env::var("SHHH_DISCORD_QR").is_ok_and(|v| v == "1"))
+    }
+
+    /// `qr`: sign in with the phone QR instead of the browser window.
+    pub fn with_mode(endpoints: Endpoints, qr: bool) -> Self {
+        DiscordLogin { endpoints, progress: None, task: None, qr, asked: false }
     }
 
     async fn finish(&self, token: String, id: String, username: String) -> LoginStep {
@@ -136,6 +159,31 @@ impl Login for DiscordLogin {
                 t.abort();
             }
             return LoginStep::Failed { reason: "Cancelled".into() };
+        }
+        // Browser window: sign in on discord.com, then read the token it stores there. No QR,
+        // so no CAPTCHA on the ticket exchange.
+        if !self.qr {
+            if let Some(LoginInput::Cookies(found)) = &input {
+                let token = found.get("token").cloned().unwrap_or_default();
+                if token.is_empty() {
+                    tracing::warn!("discord web sign-in returned no token");
+                    return LoginStep::Failed {
+                        reason: "Discord didn't hand over the sign-in. Open discord.com in your browser, sign in, then try again.".into(),
+                    };
+                }
+                tracing::info!("discord web sign-in: got a token");
+                return self.finish(token, String::new(), String::new()).await;
+            }
+            if !self.asked {
+                self.asked = true;
+                return LoginStep::WebSignIn {
+                    url: "https://discord.com/login".into(),
+                    cookies: Vec::new(),
+                    extract_js: Some(TOKEN_JS.into()),
+                    visible: true,
+                };
+            }
+            return LoginStep::Failed { reason: "Waiting for the sign-in window".into() };
         }
         if self.progress.is_none() {
             let (tx, rx) = mpsc::channel(8);

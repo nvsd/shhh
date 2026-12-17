@@ -132,7 +132,7 @@ async fn qr_sign_in_end_to_end() {
     )
     .await;
 
-    let mut login = DiscordLogin::new(Endpoints { api, gateway: String::new(), remote_auth: format!("ws://{ws_addr}") });
+    let mut login = DiscordLogin::with_mode(Endpoints { api, gateway: String::new(), remote_auth: format!("ws://{ws_addr}") }, true);
     let step = tokio::time::timeout(Duration::from_secs(60), login.next(None)).await.unwrap();
     match step {
         LoginStep::ShowQr { data, .. } => assert!(data.starts_with("https://discord.com/ra/")),
@@ -150,6 +150,39 @@ async fn qr_sign_in_end_to_end() {
         }
         s => panic!("{s:?}"),
     }
+}
+
+#[tokio::test]
+async fn web_sign_in_reads_the_token_from_the_window() {
+    let api = http_server(
+        Arc::new(|_method, path, _body| match path {
+            "/users/@me" => json!({"id": "42", "username": "ada", "global_name": "Ada"}),
+            _ => json!({}),
+        }),
+        Arc::default(),
+    )
+    .await;
+    let mut login = DiscordLogin::with_mode(Endpoints { api, gateway: String::new(), remote_auth: String::new() }, false);
+    match login.next(None).await {
+        LoginStep::WebSignIn { url, extract_js, visible, .. } => {
+            assert_eq!(url, "https://discord.com/login");
+            assert!(extract_js.unwrap().contains("localStorage"));
+            assert!(visible);
+        }
+        s => panic!("{s:?}"),
+    }
+    let found = std::collections::BTreeMap::from([("token".to_string(), "tok-abc".to_string())]);
+    match login.next(Some(LoginInput::Cookies(found))).await {
+        LoginStep::Done(acct) => {
+            assert_eq!(acct.who, "42");
+            let secret: DiscordSecret = serde_json::from_slice(&acct.secret).unwrap();
+            assert_eq!(secret.token, "tok-abc");
+        }
+        s => panic!("{s:?}"),
+    }
+    let mut empty = DiscordLogin::with_mode(Endpoints { api: String::new(), gateway: String::new(), remote_auth: String::new() }, false);
+    let _ = empty.next(None).await;
+    assert!(matches!(empty.next(Some(LoginInput::Cookies(std::collections::BTreeMap::new()))).await, LoginStep::Failed { .. }));
 }
 
 #[tokio::test]

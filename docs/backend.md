@@ -30,7 +30,7 @@ No forms beyond what each network forces.
 | Network | How you sign in | What's kept in the keychain |
 | --- | --- | --- |
 | Gmail | **Sign in with Google** in the browser (OAuth, `https://mail.google.com/`). Repeat to add more addresses. | Refresh + access token |
-| Discord | **Scan a QR code** with the Discord phone app (Settings, Scan QR Code). | User token |
+| Discord | Sign in at discord.com in the sign-in window; Shhh reads the token it stores there. (`SHHH_DISCORD_QR=1` uses the old phone-QR flow, which Discord often blocks with a CAPTCHA.) | User token |
 | Google Messages / Fi | Your Google session from your own browser (opens messages.google.com there if you're not signed in), then **tap the matching emoji** on the phone. | libgm session |
 | Gemini (your chats) | Your Google session from your own browser. | Google cookies |
 | ChatGPT (your chats) | Your chatgpt.com session from your own browser; read in a hidden web view. | Session cookie |

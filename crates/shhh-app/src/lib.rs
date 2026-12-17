@@ -1228,6 +1228,8 @@ impl State {
                             "Gemini"
                         } else if url.contains("messages.google") {
                             "Google Messages"
+                        } else if url.contains("discord.com") {
+                            "Discord"
                         } else {
                             "Google"
                         }

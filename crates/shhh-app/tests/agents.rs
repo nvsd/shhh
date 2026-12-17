@@ -55,9 +55,15 @@ async fn sessions_show_up_and_a_reply_goes_through_the_cli() {
     let o = Ops::new(engine);
     let mut flow = o.engine.login(Channel::Ai, Some("claude-code")).unwrap();
     assert!(matches!(flow.next(None).await, LoginStep::Done(_)));
-    o.events(2, 1000).await.unwrap();
-
-    let inbox = o.inbox(false, None, "", 50).await.unwrap();
+    // Agents wait a moment after start before their first read.
+    let mut inbox = serde_json::Value::Null;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        inbox = o.inbox(false, None, "", 50).await.unwrap();
+        if inbox.as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+    }
     let t = &inbox.as_array().unwrap()[0];
     assert_eq!(t["title"], "fix the build", "{inbox}");
     assert!(t["subtitle"].as_str().unwrap_or_default().contains("waiting on you"), "{inbox}");

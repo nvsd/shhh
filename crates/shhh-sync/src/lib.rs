@@ -198,9 +198,7 @@ impl Engine {
         }
         if cfg.autostart {
             for a in accounts {
-                if !matches!(a.state, AccountState::NeedsSignIn(_)) {
-                    handle.start_account(&a.id);
-                }
+                handle.start_account(&a.id);
             }
         }
         Ok(handle)

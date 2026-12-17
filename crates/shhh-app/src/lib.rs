@@ -33,26 +33,43 @@ pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
 
-/// A command `/` runs from the composer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A command surfaced in the flat command prompt (`⌘K` and `/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Slash {
     Summarize,
     Draft,
     CatchUp,
     Hold,
     Archive,
+    Pin,
+    Mute,
+    MarkUnread,
+    OpenOriginal,
+    Undo,
+    Scope(Scope),
+    Search,
     New,
+    Chat(AccountId),
+    Theme(ThemePref),
+    Notify(u8),
+    ToggleShowText,
+    ToggleCatchUp,
+    ToggleOpenAtLogin,
+    Connect(Channel, Option<&'static str>),
+    FixAccount(AccountId),
+    RemoveAccount(AccountId),
     Settings,
 }
 
-/// One row of the `/` list.
+/// One row of the flat command prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlashItem {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub sub: &'static str,
+    pub id: String,
+    pub label: String,
+    pub sub: String,
     pub key: &'static str,
-    pub glyph: ui::icons::Glyph,
+    pub glyph: Option<ui::icons::Glyph>,
+    pub brand: Option<ui::icons::Brand>,
     pub cmd: Slash,
 }
 
@@ -547,7 +564,7 @@ impl State {
         if self.slash_query().is_some() {
             let items = self.slash_items();
             if !items.is_empty() {
-                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd.clone();
                 self.run_slash(cmd, tx);
                 return;
             }
@@ -1123,46 +1140,236 @@ impl State {
         (t.starts_with('/') && !t.contains(char::is_whitespace)).then(|| t[1..].to_lowercase())
     }
 
-    /// The commands `/` offers here, filtered by what was typed after it.
-    pub fn slash_items(&self) -> Vec<SlashItem> {
-        let Some(q) = self.slash_query() else { return Vec::new() };
+    /// Every command in the app as one flat ranked list, filtered by `q`.
+    /// Surfaces actions from every submenu (conversation toolbar, scope/view menu, settings,
+    /// and account connection sheets) directly in the prompt.
+    pub fn ranked_commands(&self, q: &str) -> Vec<(f32, SlashItem)> {
+        use ui::icons::{Brand, Glyph};
+
         let ai = self.has_ai();
-        let conv = self.selected.is_some();
+        let current = self.current();
+        let conv = current.is_some();
         let held = self.hold.is_some();
-        let all = [
-            ("summarize", "Summarize", "AI sums up this conversation", "", ui::icons::Glyph::Ai, Slash::Summarize, ai && conv),
-            ("draft", "Draft a reply", "AI writes, you send", "⌘J", ui::icons::Glyph::Ai, Slash::Draft, ai && conv),
-            ("catchup", "Catch up", "AI sums up what you missed", "", ui::icons::Glyph::Ai, Slash::CatchUp, ai),
-            ("hold", if held { "Stop holding" } else { "Hold" }, if held { "Notifications come through again" } else { "Hold notifications; everything still arrives" }, "⌘⇧H", ui::icons::Glyph::Hold, Slash::Hold, true),
-            ("archive", "Archive", "Put this conversation away until something new arrives", "", ui::icons::Glyph::Archive, Slash::Archive, conv),
-            ("new", "New message", "Pick who it goes to", "⌘N", ui::icons::Glyph::Plus, Slash::New, true),
-            ("settings", "Settings", "Accounts and settings", "⌘,", ui::icons::Glyph::More, Slash::Settings, true),
-        ];
+        let pinned = current.is_some_and(|c| c.pinned);
+        let muted = current.is_some_and(|c| c.muted);
+        let archived = current.is_some_and(|c| c.archived);
+
+        let mut all: Vec<(f32, SlashItem)> = Vec::new();
+        let mut push = |ctx: f32,
+                        id: String,
+                        label: String,
+                        sub: String,
+                        key: &'static str,
+                        glyph: Option<Glyph>,
+                        brand: Option<Brand>,
+                        cmd: Slash| {
+            all.push((ctx, SlashItem { id, label, sub, key, glyph, brand, cmd }));
+        };
+
+        // Conversation actions (previously in header / hover bar / shortcuts).
+        if ai && conv {
+            push(0.6, "summarize".into(), "Summarize".into(), "AI sums up this conversation".into(), "", Some(Glyph::Ai), None, Slash::Summarize);
+            push(0.6, "draft".into(), "Draft a reply".into(), "AI writes, you send".into(), "⌘J", Some(Glyph::Ai), None, Slash::Draft);
+        }
+        if conv {
+            push(
+                0.55,
+                "archive".into(),
+                if archived { "Move to Inbox" } else { "Archive" }.into(),
+                if archived { "Put this conversation back in Inbox" } else { "Put this conversation away until something new arrives" }.into(),
+                "E",
+                Some(Glyph::Archive),
+                None,
+                Slash::Archive,
+            );
+            push(
+                0.45,
+                "pin".into(),
+                if pinned { "Unpin" } else { "Pin" }.into(),
+                if pinned { "Remove this conversation from the top" } else { "Keep this conversation at the top" }.into(),
+                "P",
+                Some(Glyph::Pin),
+                None,
+                Slash::Pin,
+            );
+            push(
+                0.45,
+                "mute".into(),
+                if muted { "Unmute" } else { "Mute" }.into(),
+                if muted { "Resume notifications for this conversation" } else { "Mute notifications for this conversation" }.into(),
+                "M",
+                Some(Glyph::Mute),
+                None,
+                Slash::Mute,
+            );
+            push(0.45, "unread".into(), "Mark unread".into(), "Mark this conversation as unread".into(), "U", Some(Glyph::Unread), None, Slash::MarkUnread);
+            push(0.35, "open-original".into(), "Open in original app".into(), "Open this conversation in its source app".into(), "", Some(Glyph::Open), None, Slash::OpenOriginal);
+        }
+        if !self.undo.is_empty() {
+            push(0.6, "undo".into(), "Undo".into(), "Undo the last conversation action".into(), "⌘Z", Some(Glyph::Back), None, Slash::Undo);
+        }
+
+        // Everyday messaging, search & AI commands.
+        push(0.35, "new".into(), "New message".into(), "Pick who it goes to".into(), "⌘N", Some(Glyph::Plus), None, Slash::New);
+        push(0.35, "search".into(), "Search".into(), "Search conversations and messages".into(), "⌘F", Some(Glyph::Search), None, Slash::Search);
+        push(0.35, "catchup".into(), "Catch up".into(), "AI sums up what you missed".into(), "", Some(Glyph::Ai), None, Slash::CatchUp);
+        push(
+            0.35,
+            "hold".into(),
+            if held { "Stop holding notifications" } else { "Hold notifications" }.into(),
+            if held { "Notifications come through again" } else { "Hold notifications; everything still arrives" }.into(),
+            "⌘⇧H",
+            Some(Glyph::Hold),
+            None,
+            Slash::Hold,
+        );
+
+        // New AI chats (previously only in the New Message sub-palette).
+        for a in self.accounts.iter().filter(|a| a.channel == Channel::Ai) {
+            let Some(name) = model::chat_name(&a.id) else { continue };
+            push(
+                0.25,
+                format!("chat:{}", a.id.as_str()),
+                format!("New chat with {name}"),
+                "Start a new AI conversation".into(),
+                "",
+                None,
+                Some(Brand::of(Channel::Ai, a.id.as_str())),
+                Slash::Chat(a.id.clone()),
+            );
+        }
+
+        // Views / Scopes (previously in the Scope dropdown and View submenu).
+        push(0.2, "scope:inbox".into(), "Show Inbox".into(), "Switch to Inbox".into(), "⌘1", Some(Glyph::Inbox), None, Slash::Scope(Scope::Inbox));
+        push(0.2, "scope:unread".into(), "Show Unread".into(), "Switch to Unread".into(), "⌘2", Some(Glyph::Dot), None, Slash::Scope(Scope::Unread));
+        for (i, ch) in model::CHANNELS.iter().enumerate() {
+            let accounts: Vec<_> = self.accounts.iter().filter(|a| a.channel == *ch).collect();
+            if accounts.is_empty() && !self.convos.iter().any(|c| c.channel == *ch) {
+                continue;
+            }
+            let key: &'static str = match i {
+                0 => "⌘3",
+                1 => "⌘4",
+                2 => "⌘5",
+                3 => "⌘6",
+                4 => "⌘7",
+                _ => "",
+            };
+            let short = model::short(*ch);
+            push(
+                0.15,
+                format!("scope:{}", ch.key()),
+                format!("Show {short}"),
+                format!("Filter list to {short}"),
+                key,
+                None,
+                Some((*ch).into()),
+                Slash::Scope(Scope::Channel(*ch)),
+            );
+            if accounts.len() > 1 {
+                for a in accounts {
+                    push(
+                        0.1,
+                        format!("scope:{}", a.id.as_str()),
+                        format!("Show {}", a.label),
+                        format!("Filter list to {}", if a.handle.is_empty() { &a.label } else { &a.handle }),
+                        "",
+                        None,
+                        Some(Brand::of(a.channel, a.id.as_str())),
+                        Slash::Scope(Scope::Account(a.id.clone())),
+                    );
+                }
+            }
+        }
+        push(0.15, "scope:archived".into(), "Show Archived".into(), "Switch to Archived".into(), "⌘8", Some(Glyph::Archive), None, Slash::Scope(Scope::Archived));
+
+        // Connect accounts (previously nested under Settings → Add account → Pick → Connect AI).
+        push(0.1, "connect:gmail".into(), "Connect Gmail".into(), "Add a Gmail account".into(), "", None, Some(Brand::Gmail), Slash::Connect(Channel::Email, None));
+        push(0.1, "connect:messages".into(), "Connect Google Messages".into(), "Pair your phone for texts and Fi".into(), "", None, Some(Brand::Messages), Slash::Connect(Channel::GoogleMessages, None));
+        push(0.1, "connect:discord".into(), "Connect Discord".into(), "Add your Discord account".into(), "", None, Some(Brand::Discord), Slash::Connect(Channel::Discord, None));
+        push(0.1, "connect:claude-projects".into(), "Connect Claude Projects".into(), "Bring in your claude.ai chats".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-projects")));
+        push(0.1, "connect:gemini-ultra".into(), "Connect Gemini Ultra".into(), "Bring in your gemini.google.com chats".into(), "", None, Some(Brand::Gemini), Slash::Connect(Channel::Ai, Some("gemini-ultra")));
+        push(0.1, "connect:chatgpt".into(), "Connect ChatGPT".into(), "Bring in your chatgpt.com chats".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("chatgpt-web")));
+        push(0.1, "connect:claude-code".into(), "Connect Claude Code".into(), "Local Claude Code sessions on this Mac".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-code")));
+        push(0.1, "connect:codex".into(), "Connect Codex".into(), "Local Codex sessions on this Mac".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("codex")));
+        push(0.1, "connect:ai-key".into(), "Connect AI with API key".into(), "Paste a Claude, OpenAI or Gemini API key".into(), "", Some(Glyph::Plus), None, Slash::Connect(Channel::Ai, None));
+
+        // Per-account actions (previously unfolded inside Settings → Accounts).
+        for a in &self.accounts {
+            let brand = Brand::of(a.channel, a.id.as_str());
+            match &a.state {
+                AccountState::NeedsSignIn(_) => {
+                    push(0.5, format!("fix:{}", a.id.as_str()), format!("Sign in again: {}", a.label), a.handle.clone(), "", None, Some(brand), Slash::FixAccount(a.id.clone()));
+                }
+                AccountState::Degraded(_) => {
+                    push(0.5, format!("fix:{}", a.id.as_str()), format!("Retry {}", a.label), a.handle.clone(), "", None, Some(brand), Slash::FixAccount(a.id.clone()));
+                }
+                _ => {}
+            }
+            push(0.05, format!("remove:{}", a.id.as_str()), format!("Remove {}", a.label), format!("Disconnect {}", if a.handle.is_empty() { &a.label } else { &a.handle }), "", None, Some(brand), Slash::RemoveAccount(a.id.clone()));
+        }
+
+        // Settings & Preferences (previously inside Settings modal subsections).
+        push(0.1, "theme:system".into(), "Theme: System".into(), if self.theme == ThemePref::System { "Current · Match macOS appearance" } else { "Match macOS appearance" }.into(), "", Some(Glyph::More), None, Slash::Theme(ThemePref::System));
+        push(0.1, "theme:light".into(), "Theme: Light".into(), if self.theme == ThemePref::Light { "Current · Light appearance" } else { "Switch to light appearance" }.into(), "", Some(Glyph::More), None, Slash::Theme(ThemePref::Light));
+        push(0.1, "theme:dark".into(), "Theme: Dark".into(), if self.theme == ThemePref::Dark { "Current · Dark appearance" } else { "Switch to dark appearance" }.into(), "", Some(Glyph::More), None, Slash::Theme(ThemePref::Dark));
+
+        push(0.08, "notify:people".into(), "Notify: People only".into(), if self.prefs.notify == 0 { "Current · Only direct messages" } else { "Only notify for direct messages" }.into(), "", Some(Glyph::Hold), None, Slash::Notify(0));
+        push(0.08, "notify:mentions".into(), "Notify: Mentions and people".into(), if self.prefs.notify == 1 { "Current · Direct messages and mentions" } else { "Notify for direct messages and mentions" }.into(), "", Some(Glyph::Hold), None, Slash::Notify(1));
+        push(0.08, "notify:nothing".into(), "Notify: Nothing".into(), if self.prefs.notify == 2 { "Current · Notifications off" } else { "Turn off notifications" }.into(), "", Some(Glyph::Mute), None, Slash::Notify(2));
+
+        push(
+            0.05,
+            "toggle:show-text".into(),
+            if self.prefs.show_text { "Hide message text in notifications" } else { "Show message text in notifications" }.into(),
+            "Notification preview".into(),
+            "",
+            Some(Glyph::More),
+            None,
+            Slash::ToggleShowText,
+        );
+        push(
+            0.05,
+            "toggle:catch-up".into(),
+            if self.prefs.catch_up { "Disable catch up on launch" } else { "Enable catch up on launch" }.into(),
+            "AI summary when Shhh opens".into(),
+            "",
+            Some(Glyph::Ai),
+            None,
+            Slash::ToggleCatchUp,
+        );
+        push(
+            0.05,
+            "toggle:open-at-login".into(),
+            if self.prefs.open_at_login { "Don't open at login" } else { "Open at login" }.into(),
+            "Launch Shhh when you log in".into(),
+            "",
+            Some(Glyph::More),
+            None,
+            Slash::ToggleOpenAtLogin,
+        );
+        push(0.25, "settings".into(), "Settings".into(), "Accounts and settings".into(), "⌘,", Some(Glyph::More), None, Slash::Settings);
+
         let now = self.now;
         let mut ranked: Vec<(f32, SlashItem)> = all
             .into_iter()
-            .filter(|(.., on)| *on)
-            .filter_map(|(id, label, sub, key, glyph, cmd, _)| {
-                // Context: what acts on the open conversation leads while one is open.
-                let context = match cmd {
-                    Slash::Summarize | Slash::Draft | Slash::Archive => 0.5,
-                    _ => 0.0,
-                };
-                let score = self.usage.score(id, &q, &[label, id, sub], context, now)?;
-                Some((score, SlashItem { id, label, sub, key, glyph, cmd }))
+            .filter_map(|(context, it)| {
+                let score = self.usage.score(&it.id, q, &[&it.label, &it.id, &it.sub], context, now)?;
+                Some((score, it))
             })
             .collect();
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        ranked.into_iter().map(|(_, it)| it).collect()
+        ranked
     }
 
-    pub fn run_slash(&mut self, cmd: Slash, tx: &mut Tx) {
-        let q = self.slash_query().unwrap_or_default();
-        if let Some(it) = self.slash_items().into_iter().find(|it| it.cmd == cmd) {
-            self.usage.record(it.id, &q, now_unix());
-        }
-        self.draft.clear();
-        self.slash_sel = 0;
+    /// The commands `/` offers here, filtered by what was typed after it.
+    pub fn slash_items(&self) -> Vec<SlashItem> {
+        let Some(q) = self.slash_query() else { return Vec::new() };
+        self.ranked_commands(&q).into_iter().map(|(_, it)| it).collect()
+    }
+
+    /// Executes any flat command (used by both `/` and `⌘K`).
+    pub fn run_command(&mut self, cmd: Slash, tx: &mut Tx) {
         match cmd {
             Slash::Summarize => self.summarize(tx),
             Slash::Draft => self.ai_draft(tx),
@@ -1173,9 +1380,57 @@ impl State {
                     self.act(&id, Action::Archive, tx);
                 }
             }
+            Slash::Pin => {
+                if let Some(id) = self.selected.clone() {
+                    self.act(&id, Action::Pin, tx);
+                }
+            }
+            Slash::Mute => {
+                if let Some(id) = self.selected.clone() {
+                    self.act(&id, Action::Mute, tx);
+                }
+            }
+            Slash::MarkUnread => {
+                if let Some(id) = self.selected.clone() {
+                    self.act(&id, Action::MarkUnread, tx);
+                }
+            }
+            Slash::OpenOriginal => self.open_original(tx),
+            Slash::Undo => self.undo(tx),
+            Slash::Scope(scope) => self.set_scope(scope, tx),
+            Slash::Search => self.open_search(tx),
             Slash::New => self.open_palette(true, tx),
+            Slash::Chat(account) => self.new_chat(account, String::new(), tx),
+            Slash::Theme(pref) => self.theme = pref,
+            Slash::Notify(level) => self.prefs.notify = level,
+            Slash::ToggleShowText => self.prefs.show_text = !self.prefs.show_text,
+            Slash::ToggleCatchUp => self.prefs.catch_up = !self.prefs.catch_up,
+            Slash::ToggleOpenAtLogin => self.prefs.open_at_login = !self.prefs.open_at_login,
+            Slash::Connect(Channel::Email, None) => self.continue_google(true, false, false, tx),
+            Slash::Connect(Channel::GoogleMessages, None) => self.continue_google(false, true, false, tx),
+            Slash::Connect(Channel::Discord, None) => self.pick(Channel::Discord, tx),
+            Slash::Connect(Channel::Ai, None) => self.pick(Channel::Ai, tx),
+            Slash::Connect(ch, variant) => self.begin_login(ch, variant, tx),
+            Slash::FixAccount(id) => {
+                if matches!(self.account(&id).map(|a| &a.state), Some(AccountState::NeedsSignIn(_))) {
+                    self.sign_in_account(&id, tx);
+                } else {
+                    self.notice_action(id.as_str(), tx);
+                }
+            }
+            Slash::RemoveAccount(id) => self.overlay = Some(Overlay::Remove(id)),
             Slash::Settings => self.open_settings(),
         }
+    }
+
+    pub fn run_slash(&mut self, cmd: Slash, tx: &mut Tx) {
+        let q = self.slash_query().unwrap_or_default();
+        if let Some(it) = self.slash_items().into_iter().find(|it| it.cmd == cmd) {
+            self.usage.record(&it.id, &q, now_unix());
+        }
+        self.draft.clear();
+        self.slash_sel = 0;
+        self.run_command(cmd, tx);
     }
 
     /// Arrows move through the `/` list, Enter or Tab runs the highlighted command.
@@ -1188,7 +1443,7 @@ impl State {
             Key::Down => self.slash_sel = (self.slash_sel + 1).min(items.len().saturating_sub(1)),
             Key::Up => self.slash_sel = self.slash_sel.saturating_sub(1),
             Key::Enter | Key::Tab if !items.is_empty() => {
-                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd.clone();
                 self.run_slash(cmd, tx);
             }
             _ => return false,

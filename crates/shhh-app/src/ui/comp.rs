@@ -1782,17 +1782,31 @@ fn slash_drawer(s: &State, t: &Theme) -> El {
     let items = if open { s.slash_items() } else { Vec::new() };
     let count = items.len();
     let sel = s.slash_sel.min(count.saturating_sub(1));
-    let mut list = col().key("slash").role("listbox").label("Commands").w_full().px(4.0).pt(4.0);
+    let mut list = col()
+        .key("slash")
+        .role("listbox")
+        .label("Commands")
+        .w_full()
+        .px(4.0)
+        .pt(4.0)
+        .max_h(320.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false });
     if open && items.is_empty() {
         list = list.child(row().key("slash/none").h(40.0).pl(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::UI).color(t.ink3)));
     }
     for (i, it) in items.into_iter().enumerate() {
         let cmd = it.cmd;
         let active = i == sel;
+        let lead = if let Some(b) = it.brand {
+            channel(b, Tone::Color, 16.0, t)
+        } else {
+            let g = it.glyph.unwrap_or(Glyph::More);
+            icon(g, 16.0, if g == Glyph::Ai { t.ai } else { t.ink2 })
+        };
         let mut r = row()
             .key(format!("slash/{}", it.id))
             .role("option")
-            .label(it.label)
+            .label(it.label.clone())
             .checked(active)
             .cursor(Cursor::Pointer)
             .w_full()
@@ -1803,10 +1817,10 @@ fn slash_drawer(s: &State, t: &Theme) -> El {
             .center_y()
             .radius(12.0)
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.run_slash(cmd, tx);
+                s.run_slash(cmd.clone(), tx);
                 tx.focus("composer", false);
             })
-            .child(icon(it.glyph, 16.0, if it.glyph == Glyph::Ai { t.ai } else { t.ink2 }))
+            .child(lead)
             .child(text(it.label).font(ty::UI_500).color(t.ink))
             .child(text(it.sub).font(ty::META).color(t.ink3).truncate().grow(1.0).shrink());
         r = if active { r.fill(t.osel) } else { r.hover_fill(t.hov) };

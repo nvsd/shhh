@@ -7,7 +7,7 @@ use shhh_core::{AccountState, Channel, ThreadKind};
 
 use super::comp::{
     self, ComposerItem, Empty, HeadItem, Kind, ListEntry, MsgView, NoticeItem, OptionItem, RowItem, ThreadItem, Tone,
-    button, card, channel, conv_header, menu_card, tag, group_label, icon, icon_button, inbox_list, key_chip, link, option,
+    button, card, channel, conv_header, menu_card, tag, icon, icon_button, inbox_list, key_chip, link, option,
     switch, waiting_dots,
 };
 use super::icons::{Brand, Glyph};
@@ -578,7 +578,7 @@ pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
     }
 }
 
-/// A row in the palette: what it opens or does.
+/// A row in the flat command prompt: what it opens or does.
 #[derive(Clone)]
 enum Pal {
     Open(shhh_core::ThreadId),
@@ -586,11 +586,8 @@ enum Pal {
     Start(shhh_core::AccountId, String),
     /// A new AI chat, asking this when it isn't empty.
     Chat(shhh_core::AccountId, String),
-    New,
-    CatchUp,
-    Hold,
-    Draft,
-    Settings,
+    /// Any flat app command (shared with `/`).
+    Cmd(String, crate::Slash),
     /// No account can reach what was typed: add one.
     Connect,
 }
@@ -600,11 +597,9 @@ pub(crate) fn palette_len(s: &State, new: bool) -> usize {
     palette_items(s, new).len()
 }
 
-fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
+fn palette_items(s: &State, new: bool) -> Vec<(OptionItem, Pal)> {
     let q = s.palette.text.trim().to_lowercase();
-    let mut out = Vec::new();
-    // One score per row of `out`, in step with it.
-    let mut scores: Vec<f32> = Vec::new();
+    let mut rows: Vec<(f32, OptionItem, Pal)> = Vec::new();
     let convo = |c: &model::Convo| OptionItem {
         label: c.title.clone(),
         channel: Some(c.brand()),
@@ -635,9 +630,8 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
             .collect();
         let shown = if *email { addr.clone() } else { raw.to_owned() };
         for a in &from {
-            scores.push(100.0);
-            out.push((
-                "New".to_owned(),
+            rows.push((
+                100.0,
                 OptionItem {
                     label: format!("{} {shown}", if *email { "Email" } else { "Text" }),
                     channel: Some(Brand::of(a.channel, a.id.as_str())),
@@ -650,9 +644,8 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
         }
         if from.is_empty() {
             let what = if *email { "Connect Gmail to email" } else { "Connect Google Messages to text" };
-            scores.push(100.0);
-            out.push((
-                "New".to_owned(),
+            rows.push((
+                100.0,
                 OptionItem { label: format!("{what} {shown}"), glyph: Some(Glyph::Plus), tall: true, ..OptionItem::default() },
                 Pal::Connect,
             ));
@@ -682,10 +675,8 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
         })
         .collect();
     convos.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.last_activity.cmp(&a.1.last_activity)));
-    let group = if new { "Conversations" } else if q.is_empty() { "Recent" } else { "Conversations" };
     for (score, c) in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
-        scores.push(score);
-        out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
+        rows.push((score, convo(c), Pal::Open(c.id.clone())));
     }
     // New AI chats: plain, or asking what was typed.
     if new && to.is_none() {
@@ -698,57 +689,34 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
                 (format!("Ask {name}"), raw.to_owned(), raw.to_owned())
             };
             let id = format!("chat:{}", a.id.as_str());
-            scores.push(s.usage.score(&id, &q, &[&label, name], 0.0, s.now).unwrap_or(5.0));
-            out.push((
-                "AI".to_owned(),
+            let score = s.usage.score(&id, &q, &[&label, name], 0.0, s.now).unwrap_or(5.0);
+            rows.push((
+                score,
                 OptionItem { label, channel: Some(Brand::of(Channel::Ai, a.id.as_str())), sub, tall: true, ..OptionItem::default() },
                 Pal::Chat(a.id.clone(), ask),
             ));
         }
     }
+    // Flat command list: every command from every submenu, scored alongside conversations.
     if !new {
-        // Catch up always shows: without an AI it opens "Connect AI" instead.
-        let ai = s.has_model();
-        let acts: [(&str, Glyph, &str, Pal, bool); 5] = [
-            ("New message", Glyph::Plus, "⌘N", Pal::New, true),
-            ("Catch up", Glyph::Ai, "", Pal::CatchUp, true),
-            (if s.hold.is_some() { "Stop holding notifications" } else { "Hold notifications" }, Glyph::Hold, "⌘⇧H", Pal::Hold, true),
-            ("Draft a reply with AI", Glyph::Ai, "⌘J", Pal::Draft, ai && s.selected.is_some()),
-            ("Settings", Glyph::More, "⌘,", Pal::Settings, true),
-        ];
-        for (label, g, key, act, show) in acts {
-            let Some(id) = pal_id(&act) else { continue };
-            if let Some(score) = show.then(|| s.usage.score(&id, &q, &[label, &id], 0.0, s.now)).flatten() {
-                scores.push(score);
-                out.push(("Actions".into(), OptionItem { label: label.into(), glyph: Some(g), key: key.into(), tall: true, ..OptionItem::default() }, act));
-            }
+        for (score, it) in s.ranked_commands(&q) {
+            rows.push((
+                score,
+                OptionItem {
+                    label: it.label,
+                    sub: it.sub,
+                    glyph: it.glyph,
+                    channel: it.brand,
+                    key: it.key.into(),
+                    tall: true,
+                    ..OptionItem::default()
+                },
+                Pal::Cmd(it.id, it.cmd),
+            ));
         }
     }
-    // Best first inside each group. With a query, the group holding the best match leads
-    // ("hold" puts Actions on top); a typed address's "New" rows always lead.
-    let mut rows: Vec<(f32, (String, OptionItem, Pal))> = scores.into_iter().zip(out).collect();
-    let mut best: Vec<(String, f32, usize)> = Vec::new();
-    for (i, (sc, (g, ..))) in rows.iter().enumerate() {
-        match best.iter_mut().find(|b| &b.0 == g) {
-            Some(b) => b.1 = b.1.max(*sc),
-            None => best.push((g.clone(), *sc, i)),
-        }
-    }
-    let rank_of = |g: &str| {
-        let b = best.iter().find(|b| b.0 == g).unwrap();
-        if g == "New" {
-            (0, 0.0, 0)
-        } else if q.is_empty() {
-            (1, 0.0, b.2)
-        } else {
-            (1, -b.1, b.2)
-        }
-    };
-    rows.sort_by(|a, b| {
-        let (ra, rb) = (rank_of(&a.1.0), rank_of(&b.1.0));
-        ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1)).then(ra.2.cmp(&rb.2)).then(b.0.total_cmp(&a.0))
-    });
-    rows.into_iter().map(|(_, r)| r).collect()
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.into_iter().map(|(_, it, p)| (it, p)).collect()
 }
 
 /// The id a palette row's uses are counted under; commands share theirs with `/`.
@@ -756,11 +724,7 @@ fn pal_id(p: &Pal) -> Option<String> {
     Some(match p {
         Pal::Open(id) => format!("open:{}", id.as_str()),
         Pal::Chat(a, _) => format!("chat:{}", a.as_str()),
-        Pal::New => "new".into(),
-        Pal::CatchUp => "catchup".into(),
-        Pal::Hold => "hold".into(),
-        Pal::Draft => "draft".into(),
-        Pal::Settings => "settings".into(),
+        Pal::Cmd(id, _) => id.clone(),
         Pal::Start(..) | Pal::Connect => return None,
     })
 }
@@ -776,14 +740,10 @@ fn run_pal(s: &mut State, p: Pal, tx: &mut Tx) {
             s.open(id, tx);
             tx.focus("composer", false);
         }
-        Pal::New => s.open_palette(true, tx),
         Pal::Start(account, to) => s.start_conversation(account, to, tx),
         Pal::Chat(account, text) => s.new_chat(account, text, tx),
+        Pal::Cmd(_, cmd) => s.run_command(cmd, tx),
         Pal::Connect => s.connect(tx),
-        Pal::CatchUp => s.catch_up(tx),
-        Pal::Hold => s.toggle_hold(),
-        Pal::Draft => s.ai_draft(tx),
-        Pal::Settings => s.open_settings(),
     }
 }
 
@@ -792,8 +752,8 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
     let sel = s.palette_sel.min(items.len().saturating_sub(1));
     let field = text_input(&s.palette, ty::HEAD_400)
         .key("palette/input")
-        .label(if new { "Who to message" } else { "Jump to a conversation, or run a command" })
-        .placeholder(if new { "A name, email or phone number" } else { "Jump to a conversation, or run a command" }, t.ink3)
+        .label(if new { "Who to message" } else { "Run a command or jump to a conversation" })
+        .placeholder(if new { "A name, email or phone number" } else { "Run a command or jump to a conversation" }, t.ink3)
         .color(t.ink)
         .caret_color(t.ink)
         .single_line()
@@ -809,7 +769,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
                 Key::Down => s.palette_sel = (s.palette_sel + 1).min(items.len().saturating_sub(1)),
                 Key::Up => s.palette_sel = s.palette_sel.saturating_sub(1),
                 Key::Enter => {
-                    if let Some((_, _, p)) = items.into_iter().nth(s.palette_sel) {
+                    if let Some((_, p)) = items.into_iter().nth(s.palette_sel) {
                         run_pal(s, p, tx);
                     }
                 }
@@ -825,12 +785,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
     }
     input = input.child(field);
     let mut list = col().key("palette/list").role("listbox").w_full().padding(4.0).max_h(420.0).scroll(rune::ScrollSpec { stick_bottom: false });
-    let mut last = String::new();
-    for (i, (g, mut it, p)) in items.into_iter().enumerate() {
-        if g != last {
-            list = list.child(group_label(&g, t));
-            last = g;
-        }
+    for (i, (mut it, p)) in items.into_iter().enumerate() {
         it.selected = i == sel;
         list = list.child(option(format!("palette/{i}"), &it, t).on_press(move |s: &mut State, tx: &mut Tx| run_pal(s, p.clone(), tx)));
     }

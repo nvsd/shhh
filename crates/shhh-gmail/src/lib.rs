@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod doc;
 pub mod html;
 pub mod mime;
 

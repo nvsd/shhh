@@ -133,6 +133,32 @@ fn m(id: &str, sender: &str, mine: bool, at: u64, text: &str) -> Msg {
 
 /// The messages of a sample conversation, by its remote id.
 pub fn messages(remote: &str, now: u64) -> Vec<Msg> {
+    let mut v = raw_messages(remote, now);
+    // Mail is set from its structure, as the live window does.
+    if matches!(remote, "priya" | "northwind" | "digest") {
+        for m in &mut v {
+            let doc = match (remote, m.id.as_str()) {
+                ("northwind", _) => shhh_gmail::doc::from_html(NORTHWIND_HTML),
+                ("digest", _) => shhh_gmail::doc::from_html(DIGEST_HTML),
+                ("priya", "p2") => shhh_gmail::doc::from_html(PRIYA_HTML),
+                _ => shhh_gmail::doc::from_plain(&m.text),
+            };
+            m.doc = Some(std::sync::Arc::new(doc));
+            if !m.from_me {
+                m.addr = Some(format!("{}@{}.example", m.sender.split(' ').next().unwrap_or("hi").to_lowercase(), if remote == "priya" { "work" } else { remote }));
+            }
+        }
+    }
+    v
+}
+
+const PRIYA_HTML: &str = r#"<div dir="ltr"><div>I can do the <b>14th</b> or the <b>21st</b>. The cabin is free both weekends, but the 21st is forty dollars cheaper a night and the road should be clear by then.</div><div><br></div><div>What I still need from each of you:</div><ul><li>Leo: whether you can drive up Friday night</li><li>Ana: the <i>final</i> headcount, kids included</li><li>Zack: a yes on the <a href="https://cabins.example/listing/21">21st listing</a></li></ul><div>If we take the 21st I will book tonight. I have attached the two listings so you can compare.</div><div><br></div><div class="gmail_signature">Priya Raman<br>Raman Studio · Design lead</div><div class="gmail_quote"><div class="gmail_attr">On Mon, Dec 14, 2026 at 9:02 AM Leo Marsh &lt;leo@work.example&gt; wrote:</div><blockquote class="gmail_quote">Any weekend in January works for me. Prefer one with snow.</blockquote></div></div>"#;
+
+const NORTHWIND_HTML: &str = r#"<html><head><title>Invoice</title><style>.x{}</style></head><body><div class="preheader" style="display:none">Invoice #2041 is ready&#847; &#847; &#847;</div><table width="100%"><tr><td align="center"><table width="600"><tr><td><a href="https://northwind.example"><img src="https://northwind.example/logo.png" alt="Northwind Studio logo" width="120"></a></td></tr><tr><td><h1>Invoice #2041</h1><p>Hi Zack,</p><p>Attached is the invoice for November. Payment is due within <strong>30 days</strong>, by January 16.</p><table><tr><th>Item</th><th>Amount</th></tr><tr><td>Brand refresh, phase 2</td><td>$3,200.00</td></tr><tr><td>Illustration, 6 spots</td><td>$1,140.00</td></tr><tr><td>Tax</td><td>$0.00</td></tr><tr><td><b>Total due</b></td><td><b>$4,340.00</b></td></tr></table><p><a href="https://pay.northwind.example/i/2041" style="background:#111;color:#fff;padding:12px 20px;border-radius:6px">Pay invoice</a></p><p>Questions? Reply to this email or write to billing@northwind.example.</p><p>Thanks,<br>Northwind Studio</p></td></tr><tr><td style="font-size:12px;color:#888">Northwind Studio · 1614 E 6th St · <a href="https://northwind.example/u">Unsubscribe</a></td></tr></table></td></tr></table><img src="https://t.example/p.gif" width="1" height="1"></body></html>"#;
+
+const DIGEST_HTML: &str = r#"<html><body><div style="display:none">Five reads for your weekend</div><table><tr><td><h1>Five reads for your weekend</h1><p>Hand-picked, as always. Grab a coffee.</p><h2>1. The comeback of the paper map</h2><p>Why hikers are printing again, and what GPS still gets wrong. <em>8 min read.</em></p><h2>2. Inside a type foundry</h2><p>A week with the people who draw the letters you are reading right now. Includes a <a href="https://digest.example/r/2">tour of the punch room</a>.</p><h2>3. Small software</h2><blockquote>Software that does one thing for a few people can be the best software there is.</blockquote><p>An essay on tools made for one household.</p><h2>4. Bread, slowly</h2><ol><li>Mix flour and water, rest an hour</li><li>Add salt and starter</li><li>Fold four times, two hours apart</li></ol><h2>5. The night sky in December</h2><p>Geminids peak on the 14th; look north-east after ten.</p><p><a class="button" href="https://digest.example/all">Read all five</a></p><hr><p style="font-size:11px">You get this because you signed up at digest.example. <a href="https://digest.example/unsub">Unsubscribe</a>.</p></td></tr></table></body></html>"#;
+
+fn raw_messages(remote: &str, now: u64) -> Vec<Msg> {
     let ago = |s: u64| now.saturating_sub(s);
     match remote {
         "jordan" => {

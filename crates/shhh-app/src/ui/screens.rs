@@ -325,7 +325,8 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         let _ = group;
         let name = email || (first && !m.from_me);
         let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
-        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra }));
+        let quotes_open = s.quotes_open.contains(&m.id);
+        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open }));
     }
 
     let mut body = col().w_full().max_w(712.0).self_center().pt(8.0).pb(16.0).gap(16.0);

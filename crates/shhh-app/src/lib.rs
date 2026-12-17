@@ -188,6 +188,8 @@ pub struct State {
     pub slash_sel: usize,
     /// The email reply's From, To, Cc, Bcc and Subject are unfolded.
     pub email_open: bool,
+    /// Emails whose quoted history is unfolded, by message id.
+    pub quotes_open: BTreeSet<String>,
     pub overlay: Option<Overlay>,
     pub palette: TextEdit,
     pub palette_sel: usize,
@@ -243,6 +245,7 @@ impl State {
             draft_ai: false,
             slash_sel: 0,
             email_open: false,
+            quotes_open: BTreeSet::new(),
             overlay: None,
             palette: TextEdit::default(),
             palette_sel: 0,
@@ -1305,6 +1308,12 @@ pub fn app_spec() -> AppSpec<State> {
             ("dark", |s| s.theme = ThemePref::Dark),
             ("group", |s| select_remote(s, "family")),
             ("email", |s| select_remote(s, "priya")),
+            ("email-receipt", |s| select_remote(s, "northwind")),
+            ("email-digest", |s| select_remote(s, "digest")),
+            ("email-quoted", |s| {
+                select_remote(s, "priya");
+                s.quotes_open.insert("p2".into());
+            }),
             ("email-open", |s| {
                 select_remote(s, "priya");
                 s.email_open = true;

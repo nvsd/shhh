@@ -233,7 +233,12 @@ pub fn to_message(m: &GmailMessage, me: &str) -> MessageUpsert {
     let mut parts = vec![Part::text(strip_quoted(&body))];
     if let Some(h) = html.first() {
         parts.push(Part::Html {
+            // Class, id and style stay: the reader needs them to find quoted history,
+            // signatures, buttons and content the sender hid.
             html: ammonia::Builder::default()
+                .add_generic_attributes(["class", "id", "style"])
+                .add_tag_attributes("blockquote", ["type"])
+                .add_clean_content_tags(["title"])
                 .link_rel(Some("noopener noreferrer"))
                 .clean(h)
                 .to_string(),

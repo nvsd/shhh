@@ -180,6 +180,36 @@ fn reread_html(m: &shhh_store::StoredMessage) -> Option<String> {
     (!fresh.is_empty()).then_some(fresh)
 }
 
+/// An email's body as structure: from its HTML part when it has one, else from its text.
+fn mail_doc(m: &shhh_store::StoredMessage, text: &str) -> Option<shhh_gmail::doc::Doc> {
+    use shhh_core::model::Part;
+    use shhh_gmail::doc::{Block, from_html, from_plain};
+    let html = m.parts.iter().find_map(|p| match p {
+        Part::Html { html } => Some(html.as_str()),
+        _ => None,
+    });
+    if let Some(h) = html {
+        let mut d = from_html(h);
+        // Mail stored before styles were kept lost what hid its preheader. A short first
+        // paragraph that the text part (read with the styles) doesn't have is that preheader.
+        if !h.contains("style=")
+            && d.body.len() > 1
+            && let Some(Block::Para(p)) = d.body.first()
+            && p.text.len() < 200
+        {
+            let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !norm(text).contains(&norm(&p.text)) {
+                d.body.remove(0);
+            }
+        }
+        if !d.body.is_empty() {
+            return Some(d);
+        }
+    }
+    let d = from_plain(text);
+    (!d.is_empty()).then_some(d)
+}
+
 async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
     let id = thread.clone();
     let (stored, email) = engine
@@ -195,11 +225,13 @@ async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
             // Mail synced before the HTML reader improved kept link soup or raw entities; read
             // its stored HTML again.
             let html = if email { reread_html(&m) } else { None };
+            let raw = m.clone();
             let mut m = Msg::from_stored(m, &stored);
             if email {
                 if let Some(text) = html {
                     m.text = text;
                 }
+                m.doc = mail_doc(&raw, &m.text).map(std::sync::Arc::new);
                 m.text = crate::model::clean_mail(&m.text);
             }
             m

@@ -224,6 +224,10 @@ pub struct Msg {
     pub files: Vec<File>,
     pub ai: bool,
     pub kind: MsgKind,
+    /// An email's body as structure (paragraphs, lists, quotes, links), when it is mail.
+    pub doc: Option<std::sync::Arc<shhh_gmail::doc::Doc>>,
+    /// The sender's address (email).
+    pub addr: Option<String>,
 }
 
 impl Msg {
@@ -242,6 +246,8 @@ impl Msg {
             files: Vec::new(),
             ai: false,
             kind: MsgKind::Text,
+            doc: None,
+            addr: None,
         }
     }
 
@@ -279,6 +285,7 @@ impl Msg {
             .collect::<Vec<_>>()
             .join("\n");
         let text = if text.is_empty() && files.is_empty() { m.text.clone() } else { text };
+        let addr = m.sender.clone().filter(|a| a.contains('@'));
         Msg {
             id: m.id.0,
             local_id: m.local_id,
@@ -293,6 +300,8 @@ impl Msg {
             files,
             ai: m.ai,
             kind: MsgKind::Text,
+            doc: None,
+            addr,
         }
     }
 }

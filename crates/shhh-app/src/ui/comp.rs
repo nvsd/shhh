@@ -29,7 +29,7 @@ pub enum Tone {
     Color,
     /// Muted rows: ink3.
     Muted,
-    Ink,
+    Tone,
 }
 
 /// A source's mark (channel, or the AI provider) in its colour (or muted), with its name for
@@ -39,7 +39,7 @@ pub fn channel(b: impl Into<Brand>, tone: Tone, size: f32, t: &Theme) -> El {
     let color = match tone {
         Tone::Color => t.brand(b),
         Tone::Muted => t.ink3,
-        Tone::Ink => t.ink,
+        Tone::Tone => t.ink,
     };
     rune_icon(b.mark(), size).color(color).role("img").label(b.name())
 }
@@ -882,6 +882,8 @@ pub struct MsgView<'a> {
     pub channel: Channel,
     /// Earlier text messages of the same run, drawn as lines above this one's.
     pub extra: Vec<&'a Msg>,
+    /// An email's quoted history is unfolded.
+    pub quotes_open: bool,
 }
 
 /// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
@@ -892,7 +894,10 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     let mut c = col().key(key).w_full().gap(if mine { 4.0 } else { 8.0 });
     c = if mine { c.items_end() } else { c.items_start() };
 
-    if (v.name || m.ai) && !mine {
+    let doc = m.doc.as_deref().filter(|_| v.channel == Channel::Email);
+    if doc.is_some() {
+        c = c.items_start().gap(12.0).child(mail_head(m, t));
+    } else if (v.name || m.ai) && !mine {
         let mut head = row().gap(8.0).center_y();
         if v.name || m.ai {
             head = head.child(text(m.sender.clone()).font(ty::UI_600).color(t.ink));
@@ -962,6 +967,9 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                     .child(text(what.clone()).font(ty::UI_500).color(t.ink2))
                     .child(link("unsupported/open", &format!("Open in {}", v.channel.name()), ty::SM_500, t.sig, t)),
             );
+        }
+        MsgKind::Text if doc.is_some() => {
+            c = c.child(mail_body(doc.unwrap(), &m.id, v.quotes_open, t));
         }
         MsgKind::Text => {
             let lines: Vec<String> = v.extra.iter().chain(std::iter::once(&m)).flat_map(|x| split_lines(x)).collect();
@@ -1045,6 +1053,211 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
         c = c.child(line);
     }
     c
+}
+
+// ── Mail ────────────────────────────────────────────────────────────────────────────────────
+
+/// An email's head: who sent it, from which address, and when. Mine reads "You".
+fn mail_head(m: &Msg, t: &Theme) -> El {
+    let who = if m.from_me { "You".to_owned() } else { m.sender.clone() };
+    let mut head = row().w_full().gap(8.0).center_y().child(text(who.clone()).font(ty::UI_600).color(t.ink).truncate().shrink());
+    if let Some(a) = &m.addr
+        && !m.from_me
+        && !a.eq_ignore_ascii_case(&who)
+    {
+        head = head.child(text(a.clone()).font(ty::SM).color(t.ink3).truncate().shrink().min_w(0.0));
+    }
+    head.child(spacer()).child(text(time::clock(m.sent_at)).font(ty::META_NUM).color(t.ink3))
+}
+
+/// How a run of mail text is set: its type and ink.
+#[derive(Clone, Copy)]
+struct MailInk {
+    font: rune::tok::TextStyle,
+    color: Color,
+    link: Color,
+}
+
+/// The body of an email set like a page: paragraphs, headings, lists, quotes, tables and
+/// buttons, the signature muted under it and quoted history folded behind one line.
+fn mail_body(doc: &shhh_gmail::doc::Doc, id: &str, open: bool, t: &Theme) -> El {
+    let body = MailInk { font: ty::READ, color: t.ink, link: t.sig };
+    let muted = MailInk { font: ty::SM, color: t.ink3, link: t.ink2 };
+    let mut c = col().key(format!("mail/{id}")).w_full().max_w(640.0).gap(12.0);
+    c = c.children(blocks(&doc.body, "b", body, t));
+    if !doc.signature.is_empty() {
+        c = c.child(col().w_full().gap(4.0).pt(4.0).children(blocks(&doc.signature, "s", muted, t)));
+    }
+    if !doc.quoted.is_empty() {
+        let key = id.to_owned();
+        c = c.child(row().w_full().child(
+            row()
+                .key(format!("quoted/{id}"))
+                .role("button")
+                .label(if open { "Hide quoted text" } else { "Show quoted text" })
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(20.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(10.0)
+                .fill(t.hov)
+                .hover_fill(t.rise)
+                .focus_ring(1.5, 1.0, t.focus)
+                .on_press(move |s: &mut State| {
+                    if !s.quotes_open.remove(&key) {
+                        s.quotes_open.insert(key.clone());
+                    }
+                })
+                .child(icon(Glyph::More, 12.0, t.ink3))
+                .child(text(if open { "Hide quoted text" } else { "Show quoted text" }).font(ty::META_500).color(t.ink3)),
+        ));
+        if open {
+            let quoted = MailInk { font: ty::UI, color: t.ink2, link: t.ink2 };
+            c = c.child(col().w_full().gap(10.0).pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.line).children(blocks(&doc.quoted, "q", quoted, t)));
+        }
+    }
+    c
+}
+
+fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) -> Vec<El> {
+    use shhh_gmail::doc::Block;
+    let mut out = Vec::with_capacity(bs.len());
+    for (i, b) in bs.iter().enumerate() {
+        let k = format!("{key}{i}");
+        let prev_item = i > 0 && matches!(bs[i - 1], Block::Item { .. });
+        out.push(match b {
+            Block::Para(p) => prose(p, tone, t).key(k),
+            Block::Heading(level, p) => {
+                let font = match level {
+                    1 => rune::tok::TextStyle::new(22.0, 650.0).lh(28.0),
+                    2 => rune::tok::TextStyle::new(18.0, 600.0).lh(26.0),
+                    _ => ty::TITLE,
+                };
+                let font = if tone.font == ty::READ { font } else { ty::UI_600 };
+                col().key(k).w_full().pt(if i == 0 { 0.0 } else { 8.0 }).child(prose(p, MailInk { font, ..tone }, t))
+            }
+            Block::Item { depth, marker, body } => row()
+                .key(k)
+                .w_full()
+                .mt(if prev_item { -6.0 } else { 0.0 })
+                .pl(4.0 + 20.0 * f32::from(*depth))
+                .gap(8.0)
+                .child(
+                    el().w(if marker.chars().count() > 2 { 24.0 } else { 14.0 })
+                        .child(text(marker.clone()).font(tone.font.features("'tnum' 1")).color(t.ink3)),
+                )
+                .child(prose(body, tone, t).shrink().min_w(0.0)),
+            Block::Quote(inner) => col()
+                .key(k)
+                .w_full()
+                .gap(8.0)
+                .pl(12.0)
+                .border_sides([0.0, 0.0, 0.0, 2.0], t.line)
+                .children(blocks(inner, &format!("{key}{i}q"), MailInk { color: t.ink2, ..tone }, t)),
+            Block::Table { rows, header } => table(rows, *header, &k, tone, t),
+            Block::Fine(p) => prose(p, MailInk { font: ty::META, color: t.ink3, link: t.ink2 }, t).key(k),
+            Block::Button(label) => {
+                let url = label.link().unwrap_or("").to_owned();
+                let b = row()
+                    .role("link")
+                    .label(label.text.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(32.0)
+                    .px(14.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(16.0)
+                    .fill(t.rise)
+                    .border(0.5, t.line2)
+                    .hover_fill(t.hov)
+                    .press_fill(t.rise)
+                    .focus_ring(1.5, 1.0, t.focus)
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                        let _ = tx.open_url(&url);
+                    })
+                    .child(text(label.text.clone()).font(ty::SM_600).color(t.ink))
+                    .child(icon(Glyph::Open, 12.0, t.ink3));
+                row().key(k).w_full().child(b)
+            }
+            Block::Image { alt } => row()
+                .key(k)
+                .gap(8.0)
+                .center_y()
+                .child(icon(Glyph::Image, 12.0, t.ink3))
+                .child(text(alt.clone()).font(ty::SM).color(t.ink3).wrap().shrink().min_w(0.0)),
+            Block::Rule => el().key(k).w_full().h(0.5).my(4.0).fill(t.line).a11y_hidden(),
+            Block::Pre(p) => el()
+                .key(k)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(t.hov)
+                .child(text(p.clone()).font(ty::CODE).color(tone.color).wrap().selectable(true)),
+        });
+    }
+    out
+}
+
+/// A run of mail text with its bold, italic, code and links.
+fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
+    use shhh_gmail::doc::MarkKind;
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    for m in &p.marks {
+        let s = Span::new(m.start, m.end);
+        spans.push(match &m.kind {
+            MarkKind::Bold => s.bold(),
+            MarkKind::Italic => s.italic(),
+            MarkKind::Code => s.mono().size(13.0).bg(t.hov, 2.0),
+            MarkKind::Link(url) => {
+                links.push((m.start..m.end, url.clone()));
+                s.color(tone.link)
+            }
+        });
+    }
+    let mut e = rich(p.text.clone(), spans).font(tone.font).color(tone.color).wrap().shrink().min_w(0.0).selectable(true);
+    if !links.is_empty() {
+        for (r, url) in links {
+            e = e.link(rune::Link::new(r, url).hover(rune::LinkPaint::default().underline(tone.link)));
+        }
+        e = e.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+            let _ = tx.open_url(url);
+        });
+    }
+    e
+}
+
+/// A data table from a mail (a receipt's lines): a quiet grid, figures to the right.
+fn table(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: MailInk, t: &Theme) -> El {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+    let font = if tone.font == ty::READ { ty::UI } else { tone.font };
+    let mut g = col().key(key.to_owned()).w_full().max_w(520.0);
+    for (r, cells) in rows.iter().enumerate() {
+        let head = header && r == 0;
+        let last = r + 1 == rows.len();
+        let mut line = row().key(format!("{key}r{r}")).w_full().py(6.0).gap(16.0);
+        if !last {
+            line = line.border_sides([0.0, 0.0, 0.5, 0.0], t.line);
+        }
+        for (i, cell) in cells.iter().enumerate() {
+            // The last column of several holds figures: right-aligned, tabular.
+            let figure = cols > 1 && i + 1 == cells.len() && i > 0;
+            let mut f = if head { ty::SM_600 } else { font };
+            if figure {
+                f = f.features("'tnum' 1");
+            }
+            let ink = if head { t.ink2 } else if i == 0 && cols > 1 { t.ink2 } else { tone.color };
+            let p = prose(cell, MailInk { font: f, color: ink, ..tone }, t);
+            let cellbox = if figure { el().shrink().items_end().child(p) } else { el().grow(1.0).shrink().min_w(0.0).child(p) };
+            line = line.child(cellbox.key(format!("c{i}")));
+        }
+        g = g.child(line);
+    }
+    g
 }
 
 /// Paragraphs of an email or AI answer stay one block; chat lines split at newlines.

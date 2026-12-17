@@ -190,17 +190,22 @@ impl TokenSink for Sink {
 
 /// Content the sender hid from people: preheaders, Outlook-only blocks, zero-size text.
 fn hidden(attrs: &[html5ever::Attribute]) -> bool {
-    attrs.iter().any(|a| match a.name.local.as_ref() {
+    hidden_pairs(attrs.iter().map(|a| (a.name.local.as_ref(), a.value.as_ref())))
+}
+
+/// [`hidden`] over plain (name, value) pairs.
+pub(crate) fn hidden_pairs<'a>(mut attrs: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    attrs.any(|(name, value)| match name {
         "hidden" => true,
-        "aria-hidden" => a.value.trim().eq_ignore_ascii_case("true"),
+        "aria-hidden" => value.trim().eq_ignore_ascii_case("true"),
         // The usual names for preheaders and the copy of a block shown only on phones.
-        "class" => a.value.split_whitespace().any(|c| {
+        "class" => value.split_whitespace().any(|c| {
             matches!(c.to_ascii_lowercase().as_str(), "preheader" | "desktop_hide" | "desktop-hide" | "hide-desktop" | "show-mobile" | "mobile-only")
         }),
         "style" => {
             // font-size:0 and friends are left alone: layouts set them on cells to close gaps
             // between columns, and the columns set their own size again.
-            let s: String = a.value.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+            let s: String = value.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
             let decls: Vec<&str> = s.split(';').map(|d| d.trim_end_matches("!important")).collect();
             let has = |d: &str| decls.contains(&d);
             has("display:none")
@@ -214,7 +219,7 @@ fn hidden(attrs: &[html5ever::Attribute]) -> bool {
 }
 
 /// Characters senders use as invisible padding after a preheader.
-fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{034F}' | '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'

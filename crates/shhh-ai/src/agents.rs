@@ -1441,6 +1441,78 @@ impl Connector for AgentConnector {
                 prompt.push_str(&format!("\n- {}", a.path));
             }
         }
+        let is_new = out.thread_title.is_empty()
+            || out.thread_title == crate::NEW_CHAT_TITLE
+            || out.thread.bytes().all(|b| b.is_ascii_digit());
+        if self.agent == Agent::Antigravity && is_new {
+            let args = vec![
+                "-p".into(),
+                prompt,
+                "--output-format".into(),
+                "json".into(),
+            ];
+            let mut cmd = agent_command("agy", &args, cwd.as_deref());
+            cmd.stdout(std::process::Stdio::piped());
+            let output = cmd
+                .output()
+                .await
+                .map_err(|e| ConnectorError::Fatal(format!("Couldn't start Antigravity: {e}")))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let first = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no details");
+                return Err(ConnectorError::Fatal(format!("Antigravity failed: {first}")));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let parsed: Value = stdout
+                .lines()
+                .rev()
+                .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+                .unwrap_or(Value::Null);
+            let cid = parsed["conversation_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let reply = parsed["response"].as_str().unwrap_or_default().trim().to_owned();
+            let now = now_unix();
+            let target = cid.clone().unwrap_or_else(|| out.thread.clone());
+            self.sink
+                .emit(Event::Thread(ThreadUpsert {
+                    remote_id: target.clone(),
+                    kind: ThreadKind::AiChat,
+                    title: Some(crate::title_from(&out.body)),
+                    subtitle: Some("waiting on you".into()),
+                    participants: vec![Participant {
+                        remote_id: self.agent.key().into(),
+                        name: self.agent.name().into(),
+                        handle: None,
+                        is_me: false,
+                    }],
+                    last_activity: Some(now.max(1)),
+                    ..Default::default()
+                }))
+                .await?;
+            if !reply.is_empty() {
+                self.sink
+                    .emit(Event::Message(MessageUpsert {
+                        remote_id: format!("{}-reply", out.local_id),
+                        thread: target,
+                        sender: Some(self.agent.key().into()),
+                        sender_name: self.agent.name().into(),
+                        from_me: false,
+                        sent_at: now.max(1),
+                        parts: vec![Part::text(reply)],
+                        status: MessageStatus::Sent,
+                        ai: true,
+                        ..Default::default()
+                    }))
+                    .await?;
+            }
+            return Ok(SendReceipt {
+                thread: cid,
+                remote_id: Some(out.local_id),
+                sent_at: now,
+            });
+        }
         let (program, args) = self.agent.reply_args(&out.thread, &prompt);
         let mut child = agent_command(program, &args, cwd.as_deref())
             .spawn()

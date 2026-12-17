@@ -596,9 +596,10 @@ pub struct NoticeItem {
 }
 
 pub fn notice(it: &NoticeItem, t: &Theme) -> El {
-    let mut body = row().grow(1.0).shrink().min_w(0.0).gap(4.0).flex_wrap();
+    // The text wraps onto as many lines as it needs; a banner cut off mid-word explains nothing.
+    let mut body = row().grow(1.0).shrink().min_w(0.0);
     if !it.text.is_empty() {
-        body = body.child(text(it.text.clone()).font(ty::SM).color(t.ink).wrap());
+        body = body.child(text(it.text.clone()).font(ty::SM).color(t.ink).wrap().grow(1.0).shrink().min_w(0.0));
     }
     // Banner: radius 12, the muted fill or a red tint, icon, text, a Primary action, Dismiss.
     let mut r = row()
@@ -1040,7 +1041,7 @@ pub fn delivery(m: &Msg) -> String {
         MessageStatus::Delivered => format!("Delivered {at}"),
         MessageStatus::Read => format!("Read {at}"),
         MessageStatus::Failed(why) if why.is_empty() => "Not sent.".into(),
-        MessageStatus::Failed(why) => format!("Not sent. {why}"),
+        MessageStatus::Failed(why) => format!("Not sent. {}", crate::plain::plain(None, why, crate::plain::Context::Send)),
     }
 }
 

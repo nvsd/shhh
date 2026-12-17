@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod mini;
 pub mod model;
 pub mod ops;
+pub mod plain;
 pub mod presence;
 pub mod sample;
 pub mod sandbox;
@@ -1250,7 +1251,9 @@ impl State {
                 self.catch_up = None;
                 self.pick(Channel::Ai, tx);
             }
-            U::CatchUp(r) => self.catch_up = Some(r.unwrap_or_else(|e| e)),
+            U::CatchUp(r) => {
+                self.catch_up = Some(r.unwrap_or_else(|e| plain::plain(None, &e, plain::Context::App)))
+            }
             U::Error(e) => self.error = Some(e),
             U::Started(id) => self.started(id, tx),
             U::Moved { from, to } => {
@@ -1366,6 +1369,11 @@ pub fn app_spec() -> AppSpec<State> {
                 }
                 select_remote(s, "priya");
             }),
+            ("errors", raw_errors),
+            ("errors-settings", |s| {
+                raw_errors_more(s);
+                s.overlay = Some(Overlay::Settings);
+            }),
             ("attention", |s| {
                 for a in &mut s.accounts {
                     match a.channel {
@@ -1414,6 +1422,36 @@ impl State {
             .collect();
         self.hits.sort_by_key(|h| std::cmp::Reverse(h.at));
     }
+}
+
+/// Scene state: accounts failing the way the real networks do, with their raw words.
+fn raw_errors(s: &mut State) {
+    for a in &mut s.accounts {
+        match (a.channel, a.label.as_str()) {
+            (Channel::Email, "home") => {
+                a.state = AccountState::Degraded(
+                    "Quota exceeded for quota metric 'Total Query Cost' and limit 'Total Query Cost per minute per user' \
+                     of service 'gmail.googleapis.com' for consumer 'project_number:1234567890'."
+                        .into(),
+                )
+            }
+            (Channel::Ai, _) => {
+                a.label = "Claude Projects".into();
+                a.state = AccountState::NeedsSignIn("Claude Projects session expired".into());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`raw_errors`] plus a third failing account, for the Settings list.
+fn raw_errors_more(s: &mut State) {
+    raw_errors(s);
+    let mut gemini = s.accounts.iter().find(|a| a.channel == Channel::Ai).cloned().expect("an AI account");
+    gemini.id = AccountId("ai:gemini".into());
+    gemini.label = "Gemini".into();
+    gemini.state = AccountState::Degraded("gemini.google.com returned HTTP 503".into());
+    s.accounts.push(gemini);
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
 use crate::model::{self, Scope};
+use crate::plain::{self, Context};
 use crate::{Connect, LIST_W, NARROW, Overlay, State, Summary, ThemePref};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -86,11 +87,12 @@ fn notices(s: &State) -> Vec<NoticeItem> {
         });
     } else {
         for a in troubled {
-            let name = if s.account_label(&a.id).is_empty() { a.label.clone() } else { format!("{} mail", a.label) };
+            let name = plain::account_name(a, !s.account_label(&a.id).is_empty());
+            let why = |w: &str| plain::plain(Some(plain::network(a)), w, Context::Account);
             let (text, action) = match &a.state {
-                AccountState::NeedsSignIn(_) => (format!("{} is signed out.", capital(&name)), "Sign in again"),
-                AccountState::Degraded(why) if a.channel == Channel::Discord => (why.clone(), "Open in Discord"),
-                AccountState::Degraded(why) => (why.clone(), "Try again"),
+                AccountState::NeedsSignIn(_) => (format!("{name} is signed out."), "Sign in again"),
+                AccountState::Degraded(w) if a.channel == Channel::Discord => (why(w), "Open in Discord"),
+                AccountState::Degraded(w) => (why(w), "Try again"),
                 _ => continue,
             };
             out.push(NoticeItem { key: a.id.as_str().to_owned(), alert: true, text, action: Some(action.into()), dismiss: false });
@@ -126,11 +128,6 @@ fn notices(s: &State) -> Vec<NoticeItem> {
         });
     }
     out
-}
-
-fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn list(s: &State, lead: f32, t: &Theme) -> El {
@@ -378,13 +375,13 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         it.note = Some(("Edit it, or press Enter to send. Esc clears.".into(), t.ink3));
     }
     if let Some(e) = &s.error {
-        it.note = Some((e.clone(), t.bad));
+        it.note = Some((plain::plain(None, e, Context::App), t.bad));
     }
     if let Some(a) = account
         && let AccountState::NeedsSignIn(_) = a.state
     {
-        let name = if label.is_empty() { a.label.clone() } else { format!("{} mail", label) };
-        it.locked = Some((format!("{} is signed out. Your draft is kept.", capital(&name)), Some("Sign in again".into())));
+        let name = plain::account_name(a, !label.is_empty());
+        it.locked = Some((format!("{name} is signed out. Your draft is kept."), Some("Sign in again".into())));
     } else if c.no_reply() {
         it.note = None;
         it.note_key = None;
@@ -458,7 +455,7 @@ fn summary_block(sum: &Summary, t: &Theme) -> El {
                 icon_button("summary/x", "Close summary", Glyph::X, t.ink3, t).my(-6.0).on_press(|s: &mut State| s.summary = None),
             ))
             .child(text(text_.clone()).font(ty::READ).color(t.ink).wrap().selectable(true)),
-        Summary::Failed(why) => c.child(tag).child(text(format!("Couldn't summarize. {why}")).font(ty::SM).color(t.bad).wrap()),
+        Summary::Failed(why) => c.child(tag).child(text(format!("Couldn't summarize. {}", plain::plain(None, why, Context::App))).font(ty::SM).color(t.bad).wrap()),
     }
 }
 
@@ -736,7 +733,7 @@ fn settings(s: &State, t: &Theme) -> El {
         let open = s.expanded.as_ref() == Some(&a.id);
         let (state, color, action) = match &a.state {
             AccountState::NeedsSignIn(_) => ("Signed out".to_owned(), t.bad, Some("Sign in again")),
-            AccountState::Degraded(w) => (w.clone(), t.bad, Some("Try again")),
+            AccountState::Degraded(_) => ("Not syncing".to_owned(), t.bad, Some("Try again")),
             AccountState::Offline => ("Offline".to_owned(), t.ink3, None),
             AccountState::Connecting => ("Connecting".to_owned(), t.ink3, None),
             AccountState::Live => (String::new(), t.ink3, None),
@@ -774,6 +771,19 @@ fn settings(s: &State, t: &Theme) -> El {
         }
         r = r.child(icon(Glyph::Chevron, 12.0, t.ink3));
         c = c.child(r);
+        // The whole reason, wrapped under the row: a status cut off mid-word explains nothing.
+        if let AccountState::Degraded(w) = &a.state {
+            c = c.child(
+                text(plain::plain(Some(plain::network(a)), w, Context::Account))
+                    .key(format!("acct/{}/why", a.id.as_str()))
+                    .font(ty::SM)
+                    .color(t.ink2)
+                    .wrap()
+                    .w_full()
+                    .pl(26.0)
+                    .pb(8.0),
+            );
+        }
         if open {
             let private = s.prefs.private.contains(&a.id);
             let (i1, i2) = (a.id.clone(), a.id.clone());
@@ -1016,7 +1026,7 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
             .child(key_note(s, label, t))
             .child(actions().child(cancel()).child(button("connect/go", "Connect", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.submit_key(tx)))),
         Connect::Failed { reason } => sheet("connect", "Sign-in didn't finish", t)
-            .child(words(reason, t))
+            .child(words(&plain::plain(None, reason, Context::SignIn), t))
             .child(actions().child(cancel()).child(button("connect/again", "Try again", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx)))),
         Connect::Done { what, texts, mail } => {
             let mut next = Vec::new();
@@ -1096,8 +1106,7 @@ fn qr(data: &str, t: &Theme) -> El {
 fn remove(s: &State, id: &shhh_core::AccountId, t: &Theme) -> El {
     let a = s.account(id);
     let name = match a {
-        Some(a) if !s.account_label(id).is_empty() => format!("{} mail", a.label),
-        Some(a) => a.label.clone(),
+        Some(a) => plain::account_name(a, !s.account_label(id).is_empty()),
         None => "this account".into(),
     };
     let from = match a.map(|a| a.channel) {

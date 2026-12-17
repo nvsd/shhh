@@ -26,6 +26,10 @@ const MAX_SESSIONS: usize = 80;
 const START_MESSAGES: usize = 40;
 /// A session whose transcript changed this recently, mid-turn, counts as working.
 const WORKING_WINDOW: u64 = 120;
+/// A finished turn waits on you for this long; after that the session is idle.
+const WAITING_WINDOW: u64 = 24 * 3600;
+/// How long agents wait before their first read, so mail and messages reconnect first.
+const STARTUP_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
@@ -131,6 +135,12 @@ impl Activity {
             Activity::Waiting => "waiting on you",
             Activity::Idle => "idle",
         }
+    }
+
+    /// The activity a session's subtitle ends with ("shhh · main · waiting on you").
+    pub fn from_subtitle(subtitle: &str) -> Option<Activity> {
+        let last = subtitle.rsplit(" · ").next()?;
+        [Activity::Working, Activity::Waiting, Activity::Idle].into_iter().find(|a| a.label() == last)
     }
 }
 
@@ -393,10 +403,12 @@ impl Session {
     }
 
     pub fn activity(&self, modified: u64, now: u64) -> Activity {
-        let fresh = now.saturating_sub(modified) < WORKING_WINDOW;
-        match (self.mid_turn, fresh) {
+        let age = now.saturating_sub(modified);
+        match (self.mid_turn, age < WORKING_WINDOW) {
             (true, true) => Activity::Working,
-            (false, _) if self.entries.last().is_some_and(|e| !e.from_me) => Activity::Waiting,
+            (false, _) if age < WAITING_WINDOW && self.entries.last().is_some_and(|e| !e.from_me) => {
+                Activity::Waiting
+            }
             _ => Activity::Idle,
         }
     }
@@ -615,8 +627,24 @@ impl AgentConnector {
         out
     }
 
-    /// Reads what changed since the last look and tells the engine.
-    async fn scan(&self, first: bool) -> Result<(), ConnectorError> {
+    /// Reads what changed since the last look and tells the engine. The reading is plain file
+    /// work, so it runs off the async workers and never holds up other accounts.
+    async fn scan(self: &Arc<Self>, first: bool) -> Result<(), ConnectorError> {
+        let me = self.clone();
+        let events = tokio::task::spawn_blocking(move || me.collect(first))
+            .await
+            .map_err(|e| ConnectorError::Fatal(format!("Couldn't read {}'s sessions: {e}", self.agent.name())))?;
+        for (i, e) in events.into_iter().enumerate() {
+            self.sink.emit(e).await?;
+            if i % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The events for what changed since the last look.
+    fn collect(&self, first: bool) -> Vec<Event> {
         let now = now_unix();
         let files = self.transcripts();
         let mut events = Vec::new();
@@ -652,25 +680,8 @@ impl AgentConnector {
                 if s.entries.is_empty() {
                     continue;
                 }
-                let activity = s.activity(modified, now);
-                let shown = (s.title(), s.subtitle(activity));
-                if s.shown.as_ref() != Some(&shown) || !fresh.is_empty() {
-                    events.push(Event::Thread(ThreadUpsert {
-                        remote_id: s.id.clone(),
-                        kind: ThreadKind::AiChat,
-                        title: Some(shown.0.clone()),
-                        subtitle: Some(shown.1.clone()),
-                        participants: vec![Participant {
-                            remote_id: self.agent.key().into(),
-                            name: self.agent.name().into(),
-                            handle: None,
-                            is_me: false,
-                        }],
-                        last_activity: Some(s.last_at.max(1)),
-                        ..Default::default()
-                    }));
-                    s.shown = Some(shown);
-                }
+                let had_fresh = !fresh.is_empty();
+                // Messages before the thread, so the newest one becomes the row's preview.
                 for e in fresh {
                     let local_id = if e.from_me { self.take_pending(&s.id, &e.text) } else { None };
                     events.push(Event::Message(MessageUpsert {
@@ -688,12 +699,28 @@ impl AgentConnector {
                         ..Default::default()
                     }));
                 }
+                let activity = s.activity(modified, now);
+                let shown = (s.title(), s.subtitle(activity));
+                if s.shown.as_ref() != Some(&shown) || had_fresh {
+                    events.push(Event::Thread(ThreadUpsert {
+                        remote_id: s.id.clone(),
+                        kind: ThreadKind::AiChat,
+                        title: Some(shown.0.clone()),
+                        subtitle: Some(shown.1.clone()),
+                        participants: vec![Participant {
+                            remote_id: self.agent.key().into(),
+                            name: self.agent.name().into(),
+                            handle: None,
+                            is_me: false,
+                        }],
+                        last_activity: Some(s.last_at.max(1)),
+                        ..Default::default()
+                    }));
+                    s.shown = Some(shown);
+                }
             }
         }
-        for e in events {
-            self.sink.emit(e).await?;
-        }
-        Ok(())
+        events
     }
 
     fn take_pending(&self, thread: &str, text: &str) -> Option<String> {
@@ -774,6 +801,7 @@ impl Connector for AgentConnector {
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        tokio::time::sleep(STARTUP_DELAY).await;
         self.scan(true).await?;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;

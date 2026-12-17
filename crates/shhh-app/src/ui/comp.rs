@@ -286,6 +286,8 @@ pub struct RowItem {
     /// Unread without a count (email).
     pub dot: bool,
     pub selected: bool,
+    /// A coding session's state, shown as a chip after the name.
+    pub status: Option<crate::model::Activity>,
 }
 
 impl RowItem {
@@ -314,6 +316,7 @@ impl RowItem {
             unread: if c.is_email() { 0 } else { c.unread },
             dot: c.is_email() && c.unread > 0,
             selected,
+            status: c.agent,
         }
     }
 
@@ -341,9 +344,33 @@ impl RowItem {
         if self.failed {
             s.push_str(", not sent");
         }
+        if let Some(a) = self.status.filter(|a| *a != crate::model::Activity::Idle) {
+            s.push_str(&format!(", {}", a.label()));
+        }
         s.push_str(&format!(", {}{}, {}", if self.draft { "draft: " } else { "" }, self.preview, self.time));
         s
     }
+}
+
+/// A coding session's state after its name: "Waiting" in the AI colour when it is your move,
+/// "Working" in grey while it runs; nothing when idle.
+pub fn status_chip(a: crate::model::Activity, t: &Theme) -> Option<El> {
+    use crate::model::Activity;
+    let (label, fg, fill) = match a {
+        Activity::Waiting => ("Waiting", t.ai, t.ai.alpha(t.tint)),
+        Activity::Working => ("Working", t.ink3, t.rise),
+        Activity::Idle => return None,
+    };
+    Some(
+        el().h(16.0)
+            .px(6.0)
+            .radius(8.0)
+            .fill(fill)
+            .center()
+            .role("img")
+            .label(a.label())
+            .child(text(label).font(ty::COUNT).color(fg)),
+    )
 }
 
 /// A conversation in the list: mark, name, state marks and age on one line; the preview and the
@@ -360,6 +387,9 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     );
     if !it.account.is_empty() {
         line1 = line1.child(text(it.account.clone()).font(ty::META).color(t.ink3));
+    }
+    if let Some(st) = it.status {
+        line1 = line1.children(status_chip(st, t));
     }
     if it.pinned {
         line1 = line1.child(icon(Glyph::Pin, 12.0, t.ink3).role("img").label("Pinned"));

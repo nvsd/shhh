@@ -318,12 +318,13 @@ impl State {
     /// An account's label where its channel has more than one account ("work"), else empty.
     pub fn account_label(&self, id: &AccountId) -> String {
         let Some(a) = self.account(id) else { return String::new() };
-        let several = self.accounts.iter().filter(|x| x.channel == a.channel).count() > 1;
+        // AI rows carry the provider's logo, which already says which account it is.
+        let several = a.channel != Channel::Ai && self.accounts.iter().filter(|x| x.channel == a.channel).count() > 1;
         if several { a.label.clone() } else { String::new() }
     }
 
     pub fn unread_total(&self) -> u32 {
-        self.convos.iter().filter(|c| !c.archived && !c.muted).map(|c| c.unread.min(99)).sum()
+        self.convos.iter().filter(|c| c.in_inbox() && !c.muted).map(|c| c.unread.min(99)).sum()
     }
 
     pub fn has_ai(&self) -> bool {

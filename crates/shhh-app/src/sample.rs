@@ -29,6 +29,7 @@ pub fn accounts() -> Vec<AccountView> {
         a(Channel::Email, "zack@home.example", "home", "zack@home.example"),
         a(Channel::Email, "zack@work.example", "work", "zack@work.example"),
         a(Channel::Ai, "claude", "AI", "Claude"),
+        a(Channel::Ai, "claude-code", "Claude Code", "sessions on this computer"),
     ]
 }
 
@@ -47,6 +48,7 @@ struct C<'a> {
     pinned: bool,
     muted: bool,
     draft: Option<&'a str>,
+    agent: Option<crate::model::Activity>,
 }
 
 impl Default for C<'_> {
@@ -66,6 +68,7 @@ impl Default for C<'_> {
             pinned: false,
             muted: false,
             draft: None,
+            agent: None,
         }
     }
 }
@@ -92,6 +95,7 @@ impl C<'_> {
             draft: self.draft.map(str::to_owned),
             failed: false,
             private: false,
+            agent: self.agent,
         }
     }
 }
@@ -104,6 +108,9 @@ pub fn convos(now: u64) -> Vec<Convo> {
         C { id: "jordan", title: "Jordan Ellis", subtitle: "(555) 013-2290", preview: "also bring the board game you mentioned", ago: 3 * MIN, pinned: true, ..C::default() },
         C { id: "help", channel: Discord, who: "zack", kind: ThreadKind::Channel, title: "#help", subtitle: "Rune · #help", preview_who: "mika", preview: "that was it, thanks both!", ago: 12 * MIN, unread: 1, ..C::default() },
         C { id: "summary", channel: Ai, who: "claude", kind: ThreadKind::AiChat, title: "Inbox summary", preview: "While you were away: Jordan confirmed dinner", ago: 20 * MIN, unread: 1, ..C::default() },
+        C { id: "cc-scope", channel: Ai, who: "claude-code", kind: ThreadKind::AiChat, title: "Keep coding sessions out of the Inbox", subtitle: "shhh · main · waiting on you", preview: "Done. Agents now live under AI and only come to the Inbox when they need you.", ago: 30 * MIN, unread: 1, agent: Some(crate::model::Activity::Waiting), ..C::default() },
+        C { id: "cc-build", channel: Ai, who: "claude-code", kind: ThreadKind::AiChat, title: "Fix the release build on macOS", subtitle: "shhh · main · working", preview: "Running cargo build --release", ago: MIN, unread: 2, agent: Some(crate::model::Activity::Working), ..C::default() },
+        C { id: "cc-old", channel: Ai, who: "claude-code", kind: ThreadKind::AiChat, title: "Tidy the store migrations", subtitle: "shhh · store · idle", preview: "All three migrations pass on a fresh database.", ago: 2 * DAY, agent: Some(crate::model::Activity::Idle), ..C::default() },
         C { id: "northwind", channel: Email, who: work, kind: ThreadKind::EmailThread, title: "Northwind Studio", subtitle: "Northwind Studio", subject: "Invoice #2041", preview: "Hi there, attached is the invoice for November", ago: HOUR, unread: 1, ..C::default() },
         C { id: "alexw", channel: Discord, who: "zack", title: "alexw", subtitle: "Direct message", preview: "sick, sending invites", ago: 3 * HOUR, ..C::default() },
         C { id: "meal", channel: Ai, who: "claude", kind: ThreadKind::AiChat, title: "Meal plan for the week", preview: "Here is a plan. Monday: chickpea curry with", ago: 4 * HOUR, ..C::default() },

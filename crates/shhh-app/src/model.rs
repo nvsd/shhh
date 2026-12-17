@@ -5,6 +5,8 @@
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, Part, ThreadId, ThreadKind};
 use shhh_store::{StoredMessage, ThreadSummary};
 
+pub use shhh_ai::agents::Activity;
+
 /// One row of the conversation list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Convo {
@@ -30,6 +32,8 @@ pub struct Convo {
     pub failed: bool,
     /// Never sent to AI.
     pub private: bool,
+    /// A coding agent's session (Claude Code, Codex): what it is doing now.
+    pub agent: Option<Activity>,
 }
 
 impl Convo {
@@ -46,6 +50,12 @@ impl Convo {
     /// composer names the audience and messages name their sender.
     pub fn is_group(&self) -> bool {
         matches!(self.kind, ThreadKind::Group | ThreadKind::Channel)
+    }
+
+    /// Whether the Inbox (and Unread) show it. Coding sessions live under AI and come to the
+    /// Inbox only while they wait on you, so a busy day of agents doesn't bury people.
+    pub fn in_inbox(&self) -> bool {
+        !self.archived && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
     }
 
     /// Unread and not muted: what the list marks in signal colour.
@@ -70,6 +80,8 @@ impl From<ThreadSummary> for Convo {
             (s.title.clone(), String::new(), s.preview.clone())
         };
         let group = matches!(s.kind, ThreadKind::Group | ThreadKind::Channel);
+        let agent = (s.channel == Channel::Ai && shhh_ai::agents::Agent::from_key(s.account.who()).is_some())
+            .then(|| Activity::from_subtitle(&s.subtitle).unwrap_or(Activity::Idle));
         Convo {
             id: s.id,
             account: s.account,
@@ -89,6 +101,7 @@ impl From<ThreadSummary> for Convo {
             draft: s.draft.filter(|d| !d.trim().is_empty()),
             failed: s.failed,
             private: false,
+            agent,
         }
     }
 }
@@ -309,8 +322,8 @@ impl Scope {
 
     pub fn admits(&self, c: &Convo) -> bool {
         match self {
-            Scope::Inbox => !c.archived,
-            Scope::Unread => !c.archived && c.unread > 0,
+            Scope::Inbox => c.in_inbox(),
+            Scope::Unread => c.in_inbox() && c.unread > 0,
             Scope::Channel(ch) => !c.archived && c.channel == *ch,
             Scope::Account(a) => !c.archived && &c.account == a,
             Scope::Archived => c.archived,

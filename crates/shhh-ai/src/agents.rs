@@ -85,9 +85,24 @@ impl Agent {
         Some(PathBuf::from(home).join(rel))
     }
 
+    /// All directories where the agent keeps transcripts (Antigravity splits desktop app and CLI).
+    pub fn roots(self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(r) = self.root() {
+            out.push(r);
+        }
+        if self == Agent::Antigravity
+            && std::env::var_os("SHHH_ANTIGRAVITY_BRAIN").is_none()
+            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            out.push(PathBuf::from(home).join(".gemini/antigravity-cli/brain"));
+        }
+        out
+    }
+
     /// Agents with transcripts on this computer.
     pub fn present() -> Vec<Agent> {
-        Agent::ALL.into_iter().filter(|a| a.root().is_some_and(|r| r.is_dir())).collect()
+        Agent::ALL.into_iter().filter(|a| a.roots().into_iter().any(|r| r.is_dir())).collect()
     }
 
     /// The command that sends `text` into session `id`.
@@ -112,7 +127,7 @@ impl Login for AgentLogin {
             return LoginStep::Failed { reason: "Cancelled".into() };
         }
         let a = self.0;
-        if !a.root().is_some_and(|r| r.is_dir()) {
+        if !a.roots().into_iter().any(|r| r.is_dir()) {
             return LoginStep::Failed { reason: format!("There are no {} sessions on this computer.", a.name()) };
         }
         LoginStep::Done(NewAccount {
@@ -1025,20 +1040,22 @@ impl AgentConnector {
         }
         let mut out = Vec::new();
         if self.agent == Agent::Antigravity {
-            // Antigravity: brain/<uuid>/.system_generated/logs/transcript.jsonl
-            if let Ok(rd) = std::fs::read_dir(&self.root) {
-                for e in rd.flatten() {
-                    let p = e.path().join(".system_generated/logs/transcript.jsonl");
-                    if let Ok(md) = std::fs::metadata(&p)
-                        && md.is_file()
-                    {
-                        let m = md
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        out.push((p, m));
+            // Antigravity: brain/<uuid>/.system_generated/logs/transcript.jsonl (desktop + CLI)
+            for root in self.agent.roots() {
+                if let Ok(rd) = std::fs::read_dir(&root) {
+                    for e in rd.flatten() {
+                        let p = e.path().join(".system_generated/logs/transcript.jsonl");
+                        if let Ok(md) = std::fs::metadata(&p)
+                            && md.is_file()
+                        {
+                            let m = md
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            out.push((p, m));
+                        }
                     }
                 }
             }
@@ -1316,6 +1333,8 @@ impl Connector for AgentConnector {
             let missing = status.code() == Some(127);
             let text = if missing {
                 format!("Couldn't find the `{}` command. Is {} installed?", agent.reply_args("", "").0, agent.name())
+            } else if agent == Agent::Antigravity && err.contains("trajectory not found") {
+                "This chat belongs to the Antigravity desktop app, which keeps its sessions separate from the `agy` CLI. Reply in Antigravity, or use an `agy` CLI session to reply from Shhh.".into()
             } else {
                 format!("{} didn't take that message: {first}", agent.name())
             };

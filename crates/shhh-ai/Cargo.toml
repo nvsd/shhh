@@ -4,6 +4,8 @@ description = "AI for Shhh: Claude, ChatGPT and Gemini as channels, plus the AI 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Same script as shhh-sync: bakes .env.google values in, since this crate reads SHHH_GOOGLE_PROJECT.
+build = "../shhh-sync/build.rs"
 
 [dependencies]
 shhh-core.workspace = true

@@ -4,6 +4,8 @@ description = "Shhh desktop app: one inbox for every way you communicate, built 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Same script as shhh-sync: bakes .env.google values in, since this crate reads SHHH_GOOGLE_PROJECT.
+build = "../shhh-sync/build.rs"
 default-run = "shhh"
 
 [[bin]]

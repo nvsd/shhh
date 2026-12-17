@@ -238,8 +238,8 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible }
                 if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
             {
-                if !cookies.is_empty() || !local_storage.is_empty() {
-                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, &local_storage, |b| {
+                if !cookies.is_empty() {
+                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, |b| {
                         if !json {
                             println!("Sign in at {url} in {}; Shhh picks it up from there…", b.as_deref().unwrap_or("your browser"));
                         }
@@ -250,6 +250,16 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
                             println!("Using your {browser} session.");
                         }
                         input = Some(LoginInput::Cookies(cookies));
+                        continue;
+                    }
+                } else if !local_storage.is_empty() {
+                    // Discord's token: read the browser once without opening a tab (Discord hides
+                    // it from localStorage while a tab is open); else the window below.
+                    if let Some(map) = shhh_sync::browser_sign_in::current_storage(&shhh_app::backend::data_dir(), &url, &local_storage).await {
+                        if !json {
+                            println!("Using your Discord browser session.");
+                        }
+                        input = Some(LoginInput::Cookies(map));
                         continue;
                     }
                 }

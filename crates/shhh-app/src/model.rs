@@ -423,7 +423,7 @@ pub fn connect_hint(c: Channel) -> &'static str {
         Channel::Email => "Gmail, with Google",
         Channel::GoogleMessages => "Texts, Google Fi too",
         Channel::GoogleFi => "Google sign-in",
-        Channel::Discord => "QR code",
+        Channel::Discord => "Your browser session",
         Channel::Ai => "Sign in, or an API key",
         Channel::Other => "Test network",
     }

@@ -156,16 +156,22 @@ pub fn answer(req: Request) -> Reply {
             Err(_) => Reply::err("value isn't base64"),
         },
         Request::Delete { key } => delete(&key).map_or_else(Reply::err, |()| Reply::ok()),
-        Request::Cookies { wanted } => match browsers::find(&wanted) {
-            // (Logged by the app, which owns the log file; never the values.)
-            Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), ..Reply::ok() },
-            Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },
-            Err(e) => Reply { browser: browsers::default_browser(), ..Reply::err(e) },
-        },
-        Request::Storage { origin, keys } => match browsers::find_storage(&origin, &keys) {
-            Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), ..Reply::ok() },
-            Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },
-            Err(e) => Reply { browser: browsers::default_browser(), ..Reply::err(e) },
-        },
+        Request::Cookies { wanted } => {
+            // diag is one line per browser (never any value); the app writes it to its log.
+            let mut diag = Vec::new();
+            match browsers::find_logged(&wanted, &mut diag) {
+                Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), diag, ..Reply::ok() },
+                Ok(None) => Reply { browser: browsers::default_browser(), diag, ..Reply::ok() },
+                Err(e) => Reply { browser: browsers::default_browser(), diag, ..Reply::err(e) },
+            }
+        }
+        Request::Storage { origin, keys } => {
+            let mut diag = Vec::new();
+            match browsers::find_storage_logged(&origin, &keys, &mut diag) {
+                Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), diag, ..Reply::ok() },
+                Ok(None) => Reply { browser: browsers::default_browser(), diag, ..Reply::ok() },
+                Err(e) => Reply { browser: browsers::default_browser(), diag, ..Reply::err(e) },
+            }
+        }
     }
 }

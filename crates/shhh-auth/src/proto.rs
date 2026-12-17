@@ -53,6 +53,10 @@ pub struct Reply {
     /// `hello`: the keeper's [`crate::BUILD`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// `cookies`/`storage`: one line per browser looked at, for the app's log (never values):
+    /// which profiles had a database, how many rows matched, the keychain outcome, decrypt counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diag: Vec<String>,
 }
 
 impl std::fmt::Debug for Reply {

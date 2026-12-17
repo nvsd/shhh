@@ -105,8 +105,15 @@ pub fn default_browser() -> Option<String> {
 }
 
 /// Looks through the default browser, then every other one, for `wanted`. The first browser
-/// holding every required cookie wins. `Ok(None)`: nobody is signed in yet.
+/// holding every required cookie wins. `Ok(None)`: nobody is signed in yet. `diag` gathers one
+/// line per browser looked at (never any value), for the app's log.
 pub fn find(wanted: &[Wanted]) -> Result<Option<Found>, String> {
+    let mut diag = Vec::new();
+    find_logged(wanted, &mut diag)
+}
+
+/// `find`, collecting a per-browser log line into `diag`.
+pub fn find_logged(wanted: &[Wanted], diag: &mut Vec<String>) -> Result<Option<Found>, String> {
     let mut browsers = known();
     if let Some(id) = default_browser_id()
         && let Some(i) = browsers.iter().position(|b| b.bundle_ids.contains(&id.as_str()))
@@ -116,7 +123,7 @@ pub fn find(wanted: &[Wanted]) -> Result<Option<Found>, String> {
     }
     let mut problems = Vec::new();
     for b in browsers {
-        match read(&b, wanted) {
+        match read(&b, wanted, diag) {
             Ok(Some(cookies)) => return Ok(Some(Found { browser: b.name.to_owned(), cookies })),
             Ok(None) => {}
             Err(e) => problems.push(format!("{}: {e}", b.name)),
@@ -126,12 +133,23 @@ pub fn find(wanted: &[Wanted]) -> Result<Option<Found>, String> {
     if problems.is_empty() { Ok(None) } else { Err(problems.join("; ")) }
 }
 
-/// Every wanted cookie this browser has, or `None` when a required one is missing.
-fn read(b: &Browser, wanted: &[Wanted]) -> Result<Option<BTreeMap<String, String>>, String> {
+/// Every wanted cookie this browser has, or `None` when a required one is missing. A browser
+/// that held an encrypted required cookie but couldn't decrypt it (keychain unavailable, decrypt
+/// failed) is an error, not a silent miss, so the reason reaches the person instead of a
+/// forever "not signed in".
+fn read(b: &Browser, wanted: &[Wanted], diag: &mut Vec<String>) -> Result<Option<BTreeMap<String, String>>, String> {
     let rows = match &b.kind {
         Kind::Chromium { dir, key_service } => {
             let Some(root) = app_support().map(|p| p.join(dir)) else { return Ok(None) };
-            chromium_rows(&root, key_service, wanted)?
+            if !root.is_dir() {
+                return Ok(None);
+            }
+            let (rows, stats) = chromium_rows(&root, key_service, wanted)?;
+            diag.push(format!("{}: {}", b.name, stats.summary(key_service)));
+            if let Some(reason) = stats.blocked() {
+                return Err(reason);
+            }
+            rows
         }
         Kind::Firefox { dir } => {
             let root = if cfg!(target_os = "macos") {
@@ -140,11 +158,64 @@ fn read(b: &Browser, wanted: &[Wanted]) -> Result<Option<BTreeMap<String, String
                 home().map(|h| h.join(".mozilla/firefox"))
             };
             let Some(root) = root else { return Ok(None) };
-            firefox_rows(&root, wanted)?
+            if !root.is_dir() {
+                return Ok(None);
+            }
+            let rows = firefox_rows(&root, wanted)?;
+            diag.push(format!("{}: {} cookie rows", b.name, rows.len()));
+            rows
         }
         Kind::Safari => safari_rows(wanted)?,
     };
     Ok(pick(rows, wanted))
+}
+
+/// What one Chromium browser's cookie read ran into (no values): how many profiles held a
+/// cookie database, how many rows matched the wanted names before decryption, the keychain
+/// outcome, and how decryption went.
+#[derive(Default)]
+struct ChromeStats {
+    profiles_with_db: usize,
+    matched: usize,
+    plain: usize,
+    needed_key: bool,
+    keychain: Option<String>,
+    decrypt_ok: usize,
+    decrypt_fail: usize,
+}
+
+impl ChromeStats {
+    fn summary(&self, service: &str) -> String {
+        let key = match (&self.keychain, self.needed_key) {
+            (Some(k), _) => k.as_str(),
+            (None, true) => "not read",
+            (None, false) => "not needed",
+        };
+        format!(
+            "{} profile db(s), {} matched row(s) ({} plain), keychain \"{service}\" {key}, decrypted {}/{}",
+            self.profiles_with_db,
+            self.matched,
+            self.plain,
+            self.decrypt_ok,
+            self.decrypt_ok + self.decrypt_fail,
+        )
+    }
+
+    /// A reason to surface when rows matched but nothing usable came out.
+    fn blocked(&self) -> Option<String> {
+        if self.matched > self.plain && self.decrypt_ok == 0 {
+            if self.keychain.as_deref().is_some_and(|k| k != "ok") {
+                return Some(format!(
+                    "signed in, but reading the browser's encryption key from the keychain failed ({}). Allow it when macOS asks, then try again.",
+                    self.keychain.as_deref().unwrap_or("unknown")
+                ));
+            }
+            if self.decrypt_fail > 0 {
+                return Some(format!("signed in, but couldn't decrypt {} cookie(s) from this browser", self.decrypt_fail));
+            }
+        }
+        None
+    }
 }
 
 /// One cookie as a browser stored it.
@@ -271,14 +342,17 @@ fn name_filter(wanted: &[Wanted]) -> (String, Vec<String>) {
 
 // ---- Chromium ---------------------------------------------------------------------------------
 
-fn chromium_rows(root: &Path, key_service: &str, wanted: &[Wanted]) -> Result<Vec<Row>, String> {
-    let mut key: Option<Option<[u8; 16]>> = None;
+fn chromium_rows(root: &Path, key_service: &str, wanted: &[Wanted]) -> Result<(Vec<Row>, ChromeStats), String> {
+    // `None`: not asked yet. `Some(Ok(k))`: the keychain gave a key. `Some(Err(e))`: it refused.
+    let mut key: Option<Result<[u8; 16], String>> = None;
     let mut rows = Vec::new();
+    let mut stats = ChromeStats::default();
     for profile in profiles(root) {
         for db in [profile.join("Cookies"), profile.join("Network/Cookies")] {
             if !db.is_file() {
                 continue;
             }
+            stats.profiles_with_db += 1;
             let snap = Snapshot::of(&db)?;
             let conn = snap.open()?;
             let version: i64 = conn
@@ -300,31 +374,46 @@ fn chromium_rows(root: &Path, key_service: &str, wanted: &[Wanted]) -> Result<Ve
                 if !wanted.iter().any(|w| name_matches(&name, &w.name) && domain_matches(&host, &w.domain)) {
                     continue;
                 }
+                stats.matched += 1;
                 let value = if !plain.is_empty() {
+                    stats.plain += 1;
                     plain
                 } else if enc.is_empty() {
                     continue;
                 } else {
                     // Only now ask the keychain, so browsers without the cookie never prompt.
-                    let k = match &key {
-                        Some(k) => *k,
-                        None => {
-                            let k = chromium_key(key_service)?;
-                            key = Some(k);
-                            k
+                    stats.needed_key = true;
+                    let k = key.get_or_insert_with(|| match chromium_key(key_service) {
+                        Ok(Some(k)) => {
+                            stats.keychain = Some("ok".into());
+                            Ok(k)
                         }
-                    };
-                    let Some(k) = k else { continue };
-                    match chromium_decrypt(&k, &enc, version) {
-                        Some(v) => v,
-                        None => continue,
+                        Ok(None) => {
+                            stats.keychain = Some("no key stored".into());
+                            Err("no key stored".into())
+                        }
+                        Err(e) => {
+                            stats.keychain = Some(e.clone());
+                            Err(e)
+                        }
+                    });
+                    let Ok(k) = k else { continue };
+                    match chromium_decrypt(k, &enc, version) {
+                        Some(v) => {
+                            stats.decrypt_ok += 1;
+                            v
+                        }
+                        None => {
+                            stats.decrypt_fail += 1;
+                            continue;
+                        }
                     }
                 };
                 rows.push(Row { host, name, value, expires: chromium_time(expires_utc) });
             }
         }
     }
-    Ok(rows)
+    Ok((rows, stats))
 }
 
 /// Microseconds since 1601 → Unix seconds (`0` stays a session cookie).
@@ -592,6 +681,12 @@ mod tests {
 /// (its value is UTF-16 inside LevelDB, which has no small dependency-free reader), so a token
 /// is matched by shape. `Ok(None)` means nobody is signed in to that origin yet.
 pub fn find_storage(origin: &str, keys: &[String]) -> Result<Option<Found>, String> {
+    let mut diag = Vec::new();
+    find_storage_logged(origin, keys, &mut diag)
+}
+
+/// `find_storage`, collecting a per-browser log line into `diag`.
+pub fn find_storage_logged(origin: &str, keys: &[String], diag: &mut Vec<String>) -> Result<Option<Found>, String> {
     let mut browsers = known();
     if let Some(id) = default_browser_id()
         && let Some(i) = browsers.iter().position(|b| b.bundle_ids.contains(&id.as_str()))
@@ -617,9 +712,16 @@ pub fn find_storage(origin: &str, keys: &[String]) -> Result<Option<Found>, Stri
             Kind::Safari => Ok(None),
         };
         match got {
-            Ok(Some(found)) if !found.is_empty() => return Ok(Some(Found { browser: b.name.to_owned(), cookies: found })),
-            Ok(_) => {}
-            Err(e) => problems.push(format!("{}: {e}", b.name)),
+            Ok(Some(found)) if !found.is_empty() => {
+                diag.push(format!("{}: found {} storage key(s)", b.name, found.len()));
+                return Ok(Some(Found { browser: b.name.to_owned(), cookies: found }));
+            }
+            Ok(Some(_)) => diag.push(format!("{}: storage read, key not present", b.name)),
+            Ok(None) => {}
+            Err(e) => {
+                diag.push(format!("{}: storage read failed: {e}", b.name));
+                problems.push(format!("{}: {e}", b.name));
+            }
         }
     }
     if problems.is_empty() { Ok(None) } else { Err(problems.join("; ")) }

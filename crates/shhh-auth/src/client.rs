@@ -22,9 +22,10 @@ pub struct Client {
 /// What a cookie lookup found.
 #[derive(Clone, Debug)]
 pub enum Cookies {
-    Found { browser: String, cookies: BTreeMapRedacted },
+    Found { browser: String, cookies: BTreeMapRedacted, diag: Vec<String> },
     /// Not signed in anywhere yet. `default_browser`: the browser the page will open in.
-    Missing { default_browser: Option<String>, problem: Option<String> },
+    /// `diag`: one line per browser looked at (no values), for the caller's log.
+    Missing { default_browser: Option<String>, problem: Option<String>, diag: Vec<String> },
 }
 
 /// Cookie values, kept out of `Debug`.
@@ -158,8 +159,8 @@ impl Client {
     pub fn cookies(&self, wanted: &[Wanted]) -> Result<Cookies, String> {
         let r = self.call(&Request::Cookies { wanted: wanted.to_vec() }, Duration::from_secs(120))?;
         Ok(match (r.ok, r.cookies) {
-            (true, Some(c)) => Cookies::Found { browser: r.browser.unwrap_or_default(), cookies: BTreeMapRedacted(c) },
-            (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error },
+            (true, Some(c)) => Cookies::Found { browser: r.browser.unwrap_or_default(), cookies: BTreeMapRedacted(c), diag: r.diag },
+            (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error, diag: r.diag },
         })
     }
 
@@ -167,8 +168,8 @@ impl Client {
     pub fn storage(&self, origin: &str, keys: &[String]) -> Result<Cookies, String> {
         let r = self.call(&Request::Storage { origin: origin.into(), keys: keys.to_vec() }, Duration::from_secs(120))?;
         Ok(match (r.ok, r.cookies) {
-            (true, Some(c)) if !c.is_empty() => Cookies::Found { browser: r.browser.unwrap_or_default(), cookies: BTreeMapRedacted(c) },
-            (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error },
+            (true, Some(c)) if !c.is_empty() => Cookies::Found { browser: r.browser.unwrap_or_default(), cookies: BTreeMapRedacted(c), diag: r.diag },
+            (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error, diag: r.diag },
         })
     }
 }

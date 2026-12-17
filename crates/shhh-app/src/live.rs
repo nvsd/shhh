@@ -501,12 +501,12 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
             }
             LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible } => {
                 out.send(Update::Login(step.clone()));
-                // A session (cookies and/or a local-storage token) comes from the person's own
-                // browser, where they're likely signed in already; the built-in window is the
-                // fallback when their browsers can't be read. extract_js runs only in the window.
-                if !cookies.is_empty() || !local_storage.is_empty() {
+                // Cookies come from the person's own browser, where they're likely signed in;
+                // open the page there and wait. The built-in window is the fallback when their
+                // browsers can't be read.
+                if !cookies.is_empty() {
                     let cookies_wanted = cookies.clone();
-                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, local_storage, |_| {}).await {
+                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
                         Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
                             tracing::info!(%browser, "picked up a browser session");
                             for (name, value) in &cookies {
@@ -523,6 +523,16 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                             out.send(Update::Login(LoginStep::Failed { reason }));
                             return;
                         }
+                    }
+                } else if !local_storage.is_empty() {
+                    // A local-storage token (Discord). Read the browser once WITHOUT opening a
+                    // tab: Discord erases the token from localStorage while a tab is open, so
+                    // opening discord.com would hide it. When it isn't there (a Discord tab is
+                    // open, or they aren't signed in), fall through to the built-in window.
+                    if let Some(map) = shhh_sync::browser_sign_in::current_storage(&crate::backend::data_dir(), url, local_storage).await {
+                        tracing::info!("picked up a Discord session from the browser");
+                        answer = Some(LoginInput::Cookies(map));
+                        continue;
                     }
                 }
                 if web.is_none() {

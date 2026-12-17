@@ -30,15 +30,60 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// The running app, if there is one using this data folder.
+/// The running app, if there is one using this data folder. The heartbeat alone isn't enough:
+/// macOS App Nap can hold the app's timers for longer than [`STALE_AFTER`]. So the app counts as
+/// open when its MCP socket answers or its process is alive, and the heartbeat only decides when
+/// neither can be checked.
 pub fn read(dir: &Path) -> Option<Presence> {
-    read_at(dir, shhh_core::now_unix())
+    let file = std::fs::read(path(dir)).ok().and_then(|raw| serde_json::from_slice::<Presence>(&raw).ok());
+    let socket = socket_answers(dir);
+    match file {
+        Some(p) => match (socket, pid_alive(p.pid)) {
+            (true, _) | (_, Some(true)) => Some(p),
+            (false, Some(false)) => None,
+            (false, None) => fresh(p, shhh_core::now_unix()),
+        },
+        // An app from before app.json, or one whose file was removed: the socket still says so.
+        None if socket => Some(Presence {
+            pid: 0,
+            version: String::new(),
+            started_at: 0,
+            updated_at: shhh_core::now_unix(),
+            gm_helper: None,
+        }),
+        None => None,
+    }
 }
 
-pub fn read_at(dir: &Path, now: u64) -> Option<Presence> {
-    let raw = std::fs::read(path(dir)).ok()?;
-    let p: Presence = serde_json::from_slice(&raw).ok()?;
+fn fresh(p: Presence, now: u64) -> Option<Presence> {
     (now.saturating_sub(p.updated_at) <= STALE_AFTER).then_some(p)
+}
+
+#[cfg(unix)]
+fn socket_answers(dir: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(dir.join("mcp.sock")).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_answers(_dir: &Path) -> bool {
+    false
+}
+
+/// Whether a process with this id exists; `None` where that can't be asked.
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> Option<bool> {
+    let Ok(pid) = i32::try_from(pid) else { return Some(false) };
+    if pid <= 0 {
+        return Some(false);
+    }
+    // Signal 0 checks without sending anything; EPERM means it exists but isn't ours.
+    let r = unsafe { libc::kill(pid, 0) };
+    Some(r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> Option<bool> {
+    None
 }
 
 fn write(dir: &Path, p: &Presence) {
@@ -107,8 +152,9 @@ mod tests {
         let g = announce(dir.path());
         let p = read(dir.path()).expect("app is running");
         assert_eq!(p.pid, std::process::id());
-        // Old heartbeats mean the app is gone.
-        assert!(read_at(dir.path(), p.updated_at + STALE_AFTER + 1).is_none());
+        // A live process counts as open however old its heartbeat (App Nap holds timers).
+        assert!(fresh(p.clone(), p.updated_at + STALE_AFTER + 1).is_none());
+        assert_eq!(pid_alive(std::process::id()), Some(true));
         drop(g);
         assert!(read(dir.path()).is_none());
     }

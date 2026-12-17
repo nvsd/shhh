@@ -95,7 +95,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => ("claude", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
             Agent::Codex => ("codex", vec!["exec".into(), "resume".into(), id.into(), text.into()]),
-            Agent::Antigravity => ("agy", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
+            Agent::Antigravity => ("agy", vec!["--resume".into(), id.into(), "-p".into(), text.into()]),
         }
     }
 }

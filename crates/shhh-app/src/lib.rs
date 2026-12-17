@@ -27,6 +27,29 @@ pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
 
+/// A command `/` runs from the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slash {
+    Summarize,
+    Draft,
+    CatchUp,
+    Hold,
+    Archive,
+    New,
+    Settings,
+}
+
+/// One row of the `/` list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub sub: &'static str,
+    pub key: &'static str,
+    pub glyph: ui::icons::Glyph,
+    pub cmd: Slash,
+}
+
 use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
 
 /// Below this width the window shows one region at a time, with a back control.
@@ -117,6 +140,8 @@ pub struct State {
     pub hits: Vec<Hit>,
     pub draft: TextEdit,
     pub draft_ai: bool,
+    /// The highlighted row of the `/` command list.
+    pub slash_sel: usize,
     /// The email reply's From, To, Cc, Bcc and Subject are unfolded.
     pub email_open: bool,
     pub overlay: Option<Overlay>,
@@ -164,6 +189,7 @@ impl State {
             hits: Vec::new(),
             draft: TextEdit::default(),
             draft_ai: false,
+            slash_sel: 0,
             email_open: false,
             overlay: None,
             palette: TextEdit::default(),
@@ -407,6 +433,14 @@ impl State {
     }
 
     pub fn send(&mut self, tx: &mut Tx) {
+        if self.slash_query().is_some() {
+            let items = self.slash_items();
+            if !items.is_empty() {
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                self.run_slash(cmd, tx);
+                return;
+            }
+        }
         let Some(id) = self.selected.clone() else { return };
         let body = self.draft.text.trim().to_owned();
         if body.is_empty() {
@@ -811,15 +845,82 @@ impl State {
             self.scope_open = false;
         } else if self.searching {
             self.close_search();
-        } else if self.draft_ai {
+        } else if self.draft_ai || self.slash_query().is_some() {
             self.draft.clear();
             self.draft_ai = false;
+            self.slash_sel = 0;
         } else if tx.focused() == Some("composer") {
             tx.blur();
         } else if self.narrow_conv {
             self.narrow_conv = false;
         } else {
             return false;
+        }
+        true
+    }
+
+    // ---- `/` commands in the composer, as in mini mode --------------------------------------
+
+    /// What follows `/` while the composer holds only a command being typed.
+    pub fn slash_query(&self) -> Option<String> {
+        let t = self.draft.text.as_str();
+        (t.starts_with('/') && !t.contains(char::is_whitespace)).then(|| t[1..].to_lowercase())
+    }
+
+    /// The commands `/` offers here, filtered by what was typed after it.
+    pub fn slash_items(&self) -> Vec<SlashItem> {
+        let Some(q) = self.slash_query() else { return Vec::new() };
+        let ai = self.has_ai();
+        let conv = self.selected.is_some();
+        let held = self.hold.is_some();
+        let all = [
+            ("summarize", "Summarize", "AI sums up this conversation", "", ui::icons::Glyph::Ai, Slash::Summarize, ai && conv),
+            ("draft", "Draft a reply", "AI writes, you send", "⌘J", ui::icons::Glyph::Ai, Slash::Draft, ai && conv),
+            ("catchup", "Catch up", "AI sums up what you missed", "", ui::icons::Glyph::Ai, Slash::CatchUp, ai),
+            ("hold", if held { "Stop holding" } else { "Hold" }, if held { "Notifications come through again" } else { "Hold notifications; everything still arrives" }, "⌘⇧H", ui::icons::Glyph::Hold, Slash::Hold, true),
+            ("archive", "Archive", "Put this conversation away until something new arrives", "", ui::icons::Glyph::Archive, Slash::Archive, conv),
+            ("new", "New message", "Pick who it goes to", "⌘N", ui::icons::Glyph::Plus, Slash::New, true),
+            ("settings", "Settings", "Accounts and settings", "⌘,", ui::icons::Glyph::More, Slash::Settings, true),
+        ];
+        all.into_iter()
+            .filter(|(.., on)| *on)
+            .filter(|(id, label, ..)| id.starts_with(&q) || label.to_lowercase().contains(&q))
+            .map(|(id, label, sub, key, glyph, cmd, _)| SlashItem { id, label, sub, key, glyph, cmd })
+            .collect()
+    }
+
+    pub fn run_slash(&mut self, cmd: Slash, tx: &mut Tx) {
+        self.draft.clear();
+        self.slash_sel = 0;
+        match cmd {
+            Slash::Summarize => self.summarize(tx),
+            Slash::Draft => self.ai_draft(tx),
+            Slash::CatchUp => self.catch_up(tx),
+            Slash::Hold => self.toggle_hold(),
+            Slash::Archive => {
+                if let Some(id) = self.selected.clone() {
+                    self.act(&id, Action::Archive, tx);
+                }
+            }
+            Slash::New => self.open_palette(true, tx),
+            Slash::Settings => self.open_settings(),
+        }
+    }
+
+    /// Arrows move through the `/` list, Enter or Tab runs the highlighted command.
+    pub fn slash_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.slash_query().is_none() {
+            return false;
+        }
+        let items = self.slash_items();
+        match ev.key {
+            Key::Down => self.slash_sel = (self.slash_sel + 1).min(items.len().saturating_sub(1)),
+            Key::Up => self.slash_sel = self.slash_sel.saturating_sub(1),
+            Key::Enter | Key::Tab if !items.is_empty() => {
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                self.run_slash(cmd, tx);
+            }
+            _ => return false,
         }
         true
     }
@@ -967,6 +1068,10 @@ pub fn app_spec() -> AppSpec<State> {
                 s.email_open = true;
             }),
             ("ai", |s| select_remote(s, "meal")),
+            ("slash", |s| {
+                select_remote(s, "jordan");
+                s.draft.replace_text("/");
+            }),
             ("discord", |s| select_remote(s, "help")),
             ("voicemail", |s| select_remote(s, "pharmacy")),
             ("draft", |s| {

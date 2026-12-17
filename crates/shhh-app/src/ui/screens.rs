@@ -388,7 +388,14 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
 
     // The header and the composer float over the messages, on blurred see-through surfaces like
     // Seven Years' panel header and composer dock; the messages scroll under both.
-    let dock = 24.0 + 48.0 + 24.0 + if email { 48.0 } else { 0.0 } + if it.note.is_some() || it.note_tag.is_some() { 26.0 } else { 0.0 };
+    // Room under the last message for the dock: its fade, the composer, and whatever sits with
+    // it (the email summary or open fields, a note).
+    let dock = 24.0
+        + 48.0
+        + 24.0
+        + 16.0
+        + if email { if it.fields.is_empty() { 28.0 } else { 8.0 + 32.0 * it.fields.len() as f32 } } else { 0.0 }
+        + if it.note.is_some() || it.note_tag.is_some() { 26.0 } else { 0.0 };
     frame
         .label(format!("Conversation with {}", c.title))
         .padding(0.0)
@@ -397,7 +404,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 .key("conv/scroll")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .scroll(rune::ScrollSpec { stick_bottom: true })
-                .child(col().w_full().px(24.0).pt(comp::HEADER_H).pb(dock).child(body)),
+                .child(col().w_full().px(24.0).pt(comp::HEADER_H + 8.0).pb(dock).child(body)),
         )
         .child(
             el().key("conv/bar")
@@ -409,8 +416,14 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(conv_header(&head, t)))),
         )
         .child(
+            // The dock fades the messages behind it, then holds the composer on the pane colour,
+            // so nothing reads through the reply fields or the note even without the blur.
             el().key("conv/dock")
-                .pin(Some(24.0), None, Some(24.0), Some(24.0))
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .px(24.0)
+                .pt(24.0)
+                .pb(24.0)
+                .linear_gradient(std::f32::consts::PI, [(0.0, t.content.alpha(0.0)), (0.3, t.content.alpha(0.96)), (1.0, t.content)])
                 .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(comp::composer(s, &it, t)))),
         )
 }

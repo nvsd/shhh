@@ -155,3 +155,25 @@ fn narrow_windows_show_one_region() {
     click(&mut rt, "back");
     assert!(rt.find("list").is_some());
 }
+
+#[test]
+fn slash_in_the_composer_runs_commands() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.draft.replace_text("/ho"));
+    settle(&mut rt);
+    assert!(rt.find("slash/hold").is_some());
+    assert!(rt.find("slash/new").is_none());
+    rt.update(|s, tx| s.send(tx));
+    settle(&mut rt);
+    assert!(rt.state.hold.is_some());
+    assert!(rt.state.draft.text.is_empty());
+    assert!(rt.find("slash/menu").is_none());
+}
+
+#[test]
+fn slash_followed_by_text_is_sent_as_text() {
+    let mut rt = runtime();
+    rt.update(|s, _| s.draft.replace_text("/shrug ok"));
+    settle(&mut rt);
+    assert!(rt.find("slash/menu").is_none());
+}

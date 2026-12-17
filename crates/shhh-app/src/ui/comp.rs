@@ -1083,6 +1083,47 @@ pub struct ComposerItem {
     pub send_key_hint: &'static str,
 }
 
+/// The `/` list, as mini mode's bottom drawer: 40 px rows on a menu surface right above the
+/// composer. Arrows move, Enter or Tab runs, Escape clears.
+fn slash_menu(s: &State, t: &Theme) -> El {
+    let items = s.slash_items();
+    let sel = s.slash_sel.min(items.len().saturating_sub(1));
+    let mut list = col().key("slash").role("listbox").label("Commands").w_full().padding(4.0);
+    if items.is_empty() {
+        list = list.child(row().h(40.0).px(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::SM).color(t.ink3)));
+    }
+    for (i, it) in items.into_iter().enumerate() {
+        let cmd = it.cmd;
+        let mut r = row()
+            .key(format!("slash/{}", it.id))
+            .role("option")
+            .label(it.label)
+            .checked(i == sel)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(40.0)
+            .pl(12.0)
+            .pr(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(12.0)
+            .fill(if i == sel { t.rise } else { Color::TRANSPARENT })
+            .hover_fill(if i == sel { t.rise } else { t.hov })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.run_slash(cmd, tx);
+                tx.focus("composer", false);
+            })
+            .child(icon(it.glyph, 16.0, t.ink2))
+            .child(text(it.label).font(ty::UI_500).color(t.ink))
+            .child(text(it.sub).font(ty::META).color(t.ink3).truncate().grow(1.0).shrink());
+        if !it.key.is_empty() {
+            r = r.child(key_chip(it.key, t));
+        }
+        list = list.child(r);
+    }
+    col().key("slash/menu").w_full().fill(t.over).border(0.5, t.line2).radius(20.0).lift(2, t).clip_rounded(20.0).child(list)
+}
+
 pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
     let mut c = col().key("composer/box").w_full().gap(8.0);
     if !it.summary.is_empty() && it.fields.is_empty() {
@@ -1104,7 +1145,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         );
     }
     if !it.fields.is_empty() {
-        let mut f = col().w_full();
+        let mut f = col().key("composer/fields").w_full().py(4.0).fill(t.over).border(0.5, t.line2).radius(16.0).clip_rounded(16.0);
         for (label, value) in &it.fields {
             f = f.child(
                 row()
@@ -1153,7 +1194,11 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .max_h(200.0)
             .return_inserts_newline(s.current().is_some_and(|c| c.is_email()))
             .on_edit(|s: &mut State| &mut s.draft)
-            .on_input_change(|s: &mut State, _: &mut Tx| s.draft_ai = false)
+            .on_input_change(|s: &mut State, _: &mut Tx| {
+                s.draft_ai = false;
+                s.slash_sel = 0;
+            })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| s.slash_key(ev, tx))
             .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
         // Seven Years' Composer: a 48 px pill on surface-3 with a hairline and shadow-2; Add on
         // the left, the text, and a solid Send at half strength while there is nothing to send.
@@ -1195,7 +1240,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .gap(8.0)
             .items_end()
             .radius(24.0)
-            .fill(t.glass)
+            .fill(t.over)
             .backdrop_blur(glass_blur())
             .border(0.5, t.line2)
             .lift(2, t)
@@ -1203,6 +1248,9 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .child(add)
             .child(field)
             .child(send);
+        if s.slash_query().is_some() {
+            c = c.child(slash_menu(s, t));
+        }
         c = c.child(boxr);
     }
     if it.note.is_some() || it.note_tag.is_some() {

@@ -237,3 +237,25 @@ fn archiving_moves_on_without_reading_the_next_one() {
     assert_eq!(rt.state.selected, Some(next.clone()));
     assert_eq!(rt.state.convo(&next).unwrap().unread, before);
 }
+
+#[test]
+fn a_long_account_alert_wraps_clear_of_its_button() {
+    let mut rt = runtime();
+    let why = "Quota exceeded for quota metric 'Queries' and limit 'Queries per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123456789'.".to_owned();
+    rt.update(|s, _| {
+        s.accounts.push(model::AccountView {
+            id: AccountId("email/me@example.com".into()),
+            channel: Channel::Email,
+            label: "me@example.com".into(),
+            handle: "me@example.com".into(),
+            state: AccountState::Degraded(why.clone()),
+            loading: false,
+        });
+    });
+    settle(&mut rt);
+    let key = "notice/email/me@example.com";
+    let text = rt.presented(&format!("{key}/text")).expect("the alert text is on screen").0;
+    let button = rt.presented(&format!("{key}/act")).expect("Try again is on screen").0;
+    assert!(text[0] + text[2] <= button[0] + 0.5, "text {text:?} runs under the button {button:?}");
+    assert!(text[3] > 24.0, "the long text wraps onto more lines: {text:?}");
+}

@@ -596,10 +596,13 @@ pub struct NoticeItem {
 }
 
 pub fn notice(it: &NoticeItem, t: &Theme) -> El {
-    // The text wraps onto as many lines as it needs; a banner cut off mid-word explains nothing.
-    let mut body = row().grow(1.0).shrink().min_w(0.0);
+    // A column, so the text is held to the space left beside the icon and the buttons and wraps
+    // there (in a row it kept its one-line width and ran under the action).
+    let mut body = col().grow(1.0).shrink().min_w(0.0);
     if !it.text.is_empty() {
-        body = body.child(text(it.text.clone()).font(ty::SM).color(t.ink).wrap().grow(1.0).shrink().min_w(0.0));
+        body = body.child(
+            text(it.text.clone()).key(format!("notice/{}/text", it.key)).font(ty::SM).color(t.ink).wrap(),
+        );
     }
     // Banner: radius 12, the muted fill or a red tint, icon, text, a Primary action, Dismiss.
     let mut r = row()

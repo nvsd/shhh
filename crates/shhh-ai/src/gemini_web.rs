@@ -938,6 +938,7 @@ impl Login for GeminiWebLogin {
                         },
                     ],
                     extract_js: None,
+                    local_storage: Vec::new(),
                     visible: true,
                 }
             }

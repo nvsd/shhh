@@ -162,4 +162,13 @@ impl Client {
             (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error },
         })
     }
+
+    /// Reads local-storage `keys` for `origin` from this computer's browsers (Discord's token).
+    pub fn storage(&self, origin: &str, keys: &[String]) -> Result<Cookies, String> {
+        let r = self.call(&Request::Storage { origin: origin.into(), keys: keys.to_vec() }, Duration::from_secs(120))?;
+        Ok(match (r.ok, r.cookies) {
+            (true, Some(c)) if !c.is_empty() => Cookies::Found { browser: r.browser.unwrap_or_default(), cookies: BTreeMapRedacted(c) },
+            (_, _) => Cookies::Missing { default_browser: r.browser, problem: r.error },
+        })
+    }
 }

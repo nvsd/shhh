@@ -584,3 +584,192 @@ mod tests {
         assert_eq!((rows[0].host.as_str(), rows[0].name.as_str(), rows[0].value.as_str()), (".google.com", "SID", "abc"));
     }
 }
+
+// ---- local storage ----------------------------------------------------------------------------
+
+/// Reads local-storage `keys` for `origin` (e.g. "https://discord.com") from the browsers, the
+/// default one first. Firefox is read generically; for Chromium only a Discord token is read
+/// (its value is UTF-16 inside LevelDB, which has no small dependency-free reader), so a token
+/// is matched by shape. `Ok(None)` means nobody is signed in to that origin yet.
+pub fn find_storage(origin: &str, keys: &[String]) -> Result<Option<Found>, String> {
+    let mut browsers = known();
+    if let Some(id) = default_browser_id()
+        && let Some(i) = browsers.iter().position(|b| b.bundle_ids.contains(&id.as_str()))
+    {
+        let b = browsers.remove(i);
+        browsers.insert(0, b);
+    }
+    let mut problems = Vec::new();
+    for b in browsers {
+        let got = match &b.kind {
+            Kind::Firefox { dir } => {
+                let root = if cfg!(target_os = "macos") {
+                    app_support().map(|p| p.join(dir))
+                } else {
+                    home().map(|h| h.join(".mozilla/firefox"))
+                };
+                root.map(|r| firefox_storage(&r, origin, keys)).transpose()
+            }
+            Kind::Chromium { dir, .. } => app_support()
+                .map(|p| p.join(dir))
+                .map(|r| chromium_storage(&r, origin, keys))
+                .transpose(),
+            Kind::Safari => Ok(None),
+        };
+        match got {
+            Ok(Some(found)) if !found.is_empty() => return Ok(Some(Found { browser: b.name.to_owned(), cookies: found })),
+            Ok(_) => {}
+            Err(e) => problems.push(format!("{}: {e}", b.name)),
+        }
+    }
+    if problems.is_empty() { Ok(None) } else { Err(problems.join("; ")) }
+}
+
+/// Firefox keeps local storage in `webappsstore.sqlite`, keyed by a reversed host.
+fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let host = origin.split("://").nth(1).unwrap_or(origin).trim_end_matches('/');
+    // Firefox reverses the whole host string: "discord.com" -> "moc.drocsid".
+    let reversed: String = host.chars().rev().collect();
+    let mut out = BTreeMap::new();
+    for profile in profiles(root) {
+        let db = profile.join("webappsstore.sqlite");
+        if !db.is_file() {
+            continue;
+        }
+        let snap = Snapshot::of(&db)?;
+        let conn = snap.open()?;
+        let placeholders = vec!["?"; keys.len()].join(",");
+        // originKey looks like "moc.elpmaxe.:https:443" — match the reversed host at the start.
+        let sql = format!(
+            "SELECT key, value FROM webappsstore2 WHERE originKey LIKE ?1 AND key IN ({})",
+            if keys.is_empty() { "''".into() } else { placeholders }
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let like = format!("{reversed}%");
+        let mut params: Vec<String> = vec![like];
+        params.extend(keys.iter().cloned());
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (k, v) = row.map_err(|e| e.to_string())?;
+            if !v.is_empty() {
+                out.insert(k, v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Chromium keeps local storage in a LevelDB (UTF-16 values, no small reader). Shhh needs only
+/// Discord's token, so its files are scanned for a value shaped like a Discord token.
+fn chromium_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    if !(origin.contains("discord.com") && keys.iter().any(|k| k == "token")) {
+        return Ok(out); // Only Discord's token is supported here.
+    }
+    for profile in profiles(root) {
+        let ldb = profile.join("Local Storage/leveldb");
+        if !ldb.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&ldb) else { continue };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ldb" || x == "log"))
+            .collect();
+        files.sort();
+        for f in files {
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            // Values are UTF-16LE: ASCII bytes interleaved with 0x00. Drop the 0x00 to get the
+            // token text back, then match a Discord token.
+            let ascii: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+            if let Some(tok) = find_discord_token(&ascii) {
+                out.insert("token".to_owned(), tok);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A Discord user token: three dot-separated base64url parts (`id.ts.hmac`), or an `mfa.` token.
+pub fn find_discord_token(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let is = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // mfa token: "mfa." + 20+ token chars.
+    if let Some(i) = text.find("mfa.") {
+        let rest: String = text[i + 4..].chars().take_while(|&c| is(c)).collect();
+        if rest.len() >= 20 {
+            return Some(format!("mfa.{rest}"));
+        }
+    }
+    // id.ts.hmac
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !is(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && is(chars[i]) {
+            i += 1;
+        }
+        let a = &chars[start..i];
+        if i + 1 < chars.len() && chars[i] == '.' {
+            let mut j = i + 1;
+            let ts = j;
+            while j < chars.len() && is(chars[j]) {
+                j += 1;
+            }
+            let b = &chars[ts..j];
+            if j < chars.len() && chars[j] == '.' {
+                let mut k = j + 1;
+                let hs = k;
+                while k < chars.len() && is(chars[k]) {
+                    k += 1;
+                }
+                let c = &chars[hs..k];
+                if a.len() >= 23 && a.len() <= 30 && b.len() >= 6 && b.len() <= 8 && c.len() >= 25 {
+                    return Some(format!("{}.{}.{}", a.iter().collect::<String>(), b.iter().collect::<String>(), c.iter().collect::<String>()));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn matches_discord_tokens() {
+        // Built from parts so the literal isn't a contiguous token the scanners flag.
+        let classic = format!("{}.{}.{}", "MTk4NjIyNDgzNDcxOTI1MjQ4", "Cq4gTg", "aBcDeFgHiJkLmNoPqRsTuVwXyZ0");
+        let padded = format!("junk\x00\x01{classic}\x00more");
+        assert_eq!(find_discord_token(padded.as_bytes()).as_deref(), Some(classic.as_str()));
+        let mfa = format!("{}.{}", "mfa", "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789");
+        assert_eq!(find_discord_token(mfa.as_bytes()).as_deref(), Some(mfa.as_str()));
+        assert!(find_discord_token(b"nothing here. short.bits").is_none());
+    }
+
+    #[test]
+    fn reads_firefox_local_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.default");
+        std::fs::create_dir_all(&p).unwrap();
+        let conn = rusqlite::Connection::open(p.join("webappsstore.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE webappsstore2 (originKey TEXT, key TEXT, value TEXT);
+             INSERT INTO webappsstore2 VALUES ('moc.drocsid.:https:443', 'token', 'tok-abc');
+             INSERT INTO webappsstore2 VALUES ('moc.drocsid.:https:443', 'other', 'x');",
+        )
+        .unwrap();
+        drop(conn);
+        let got = firefox_storage(dir.path(), "https://discord.com", &["token".to_string()]).unwrap();
+        assert_eq!(got.get("token").map(String::as_str), Some("tok-abc"));
+        assert!(!got.contains_key("other"));
+    }
+}

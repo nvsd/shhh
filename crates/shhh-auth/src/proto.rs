@@ -24,6 +24,8 @@ pub enum Request {
     Delete { key: String },
     /// Looks for these cookies in the browsers on this computer, the default browser first.
     Cookies { wanted: Vec<Wanted> },
+    /// Reads local-storage keys for `origin` (e.g. "https://discord.com") from the browsers.
+    Storage { origin: String, keys: Vec<String> },
     /// Exit (a newer app wants a newer keeper).
     Quit,
 }
@@ -37,6 +39,7 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     /// `cookies`: what was found (only when every required one was).
+    /// `storage`: the local-storage values found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookies: Option<BTreeMap<String, String>>,
     /// `cookies`: the browser they came from.

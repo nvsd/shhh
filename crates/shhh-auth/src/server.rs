@@ -162,5 +162,10 @@ pub fn answer(req: Request) -> Reply {
             Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },
             Err(e) => Reply { browser: browsers::default_browser(), ..Reply::err(e) },
         },
+        Request::Storage { origin, keys } => match browsers::find_storage(&origin, &keys) {
+            Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), ..Reply::ok() },
+            Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },
+            Err(e) => Reply { browser: browsers::default_browser(), ..Reply::err(e) },
+        },
     }
 }

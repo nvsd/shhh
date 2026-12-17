@@ -1138,6 +1138,7 @@ impl Login for ClaudeProjectsLogin {
                     url: format!("{WEB_BASE}/code"),
                     cookies: web_cookies_wanted(),
                     extract_js: None,
+                    local_storage: Vec::new(),
                     visible: true,
                 };
             }

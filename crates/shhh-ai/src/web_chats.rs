@@ -124,6 +124,7 @@ impl Login for ChatGptLogin {
                         required: true,
                     }],
                     extract_js: None,
+                    local_storage: Vec::new(),
                     visible: true,
                 }
             }

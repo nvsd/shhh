@@ -179,7 +179,9 @@ impl Login for DiscordLogin {
                 return LoginStep::WebSignIn {
                     url: "https://discord.com/login".into(),
                     cookies: Vec::new(),
+                    // Read from the real browser; the window + script is only the fallback.
                     extract_js: Some(TOKEN_JS.into()),
+                    local_storage: vec!["token".into()],
                     visible: true,
                 };
             }

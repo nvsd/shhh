@@ -25,13 +25,18 @@ pub enum LoginStep {
     Confirming { who: String },
     /// Open `url` in an embedded sign-in window and, when the person has signed in, answer with
     /// [`LoginInput::Cookies`] holding the named cookies. When `extract_js` is set, also run it
-    /// in the page and add the object it produces to the map. With `visible`, the window shows
+    /// in the page and add the object it produces to the map. `local_storage` names storage keys
+    /// to read for the page's origin and add to the map too. With `visible`, the window shows
     /// while the script runs (the script waits for the person to finish signing in); otherwise
     /// the script runs out of sight.
     WebSignIn {
         url: String,
         cookies: Vec<CookieWanted>,
         extract_js: Option<String>,
+        /// Local-storage keys to read for the page's origin (Discord keeps its token here, not
+        /// in a cookie). Read from the person's own browser like cookies; added to the map.
+        #[serde(default)]
+        local_storage: Vec<String>,
         #[serde(default)]
         visible: bool,
     },

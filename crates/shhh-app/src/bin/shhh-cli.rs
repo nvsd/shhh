@@ -235,11 +235,11 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             }
             LoginStep::Confirming { who } if !json => println!("Scanned by {who}. Confirm on your phone…"),
             LoginStep::ConfirmEmoji { emoji } if !json => println!("On your phone, tap {emoji}"),
-            LoginStep::WebSignIn { url, cookies, extract_js, visible }
+            LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible }
                 if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
             {
-                if extract_js.is_none() && !cookies.is_empty() {
-                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, |b| {
+                if !cookies.is_empty() || !local_storage.is_empty() {
+                    let found = shhh_sync::browser_sign_in::sign_in(&shhh_app::backend::data_dir(), &url, &cookies, &local_storage, |b| {
                         if !json {
                             println!("Sign in at {url} in {}; Shhh picks it up from there…", b.as_deref().unwrap_or("your browser"));
                         }

@@ -102,6 +102,7 @@ impl GmLogin {
                 url: v["url"].as_str().unwrap_or("https://messages.google.com/web/config").into(),
                 cookies: Vec::new(),
                 extract_js: v["extract_js"].as_str().map(str::to_owned),
+                local_storage: Vec::new(),
                 visible: false,
             },
             Ok(v) if v["step"] == "emoji" => {
@@ -174,7 +175,7 @@ impl Login for GmLogin {
                 if helper::locate().is_none() {
                     return LoginStep::Failed { reason: helper::SpawnError::NotFound.to_string() };
                 }
-                LoginStep::WebSignIn { url: SIGN_IN_URL.into(), cookies: wanted_cookies(), extract_js: None, visible: false }
+                LoginStep::WebSignIn { url: SIGN_IN_URL.into(), cookies: wanted_cookies(), extract_js: None, local_storage: Vec::new(), visible: false }
             }
             None => LoginStep::Failed { reason: "Waiting for the sign-in window".into() },
         }

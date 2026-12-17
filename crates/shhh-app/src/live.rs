@@ -499,13 +499,14 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 answer = key.take().map(LoginInput::Secret);
                 continue;
             }
-            LoginStep::WebSignIn { url, cookies, extract_js, visible } => {
+            LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible } => {
                 out.send(Update::Login(step.clone()));
-                // Cookies alone come from the person's own browser, where they're likely
-                // signed in already; the built-in window is the fallback.
-                if extract_js.is_none() && !cookies.is_empty() {
+                // A session (cookies and/or a local-storage token) comes from the person's own
+                // browser, where they're likely signed in already; the built-in window is the
+                // fallback when their browsers can't be read. extract_js runs only in the window.
+                if !cookies.is_empty() || !local_storage.is_empty() {
                     let cookies_wanted = cookies.clone();
-                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
+                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, local_storage, |_| {}).await {
                         Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
                             tracing::info!(%browser, "picked up a browser session");
                             for (name, value) in &cookies {

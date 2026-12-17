@@ -120,7 +120,20 @@ impl Helper {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(target: "shhh_gm::helper", "{line}");
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("err")
+                    || lower.contains("fail")
+                    || lower.contains("warn")
+                    || lower.contains("logout")
+                    || lower.contains("unpair")
+                    || lower.contains("disconnect")
+                    || lower.contains("401")
+                    || lower.contains("403")
+                {
+                    tracing::warn!(target: "shhh_gm::helper", "{line}");
+                } else {
+                    tracing::debug!(target: "shhh_gm::helper", "{line}");
+                }
             }
         });
 

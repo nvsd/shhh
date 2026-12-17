@@ -726,7 +726,10 @@ impl EngineHandle {
         let connector = self.connector(&account).ok_or(EngineError::Connector(
             ConnectorError::Transient("not connected".into()),
         ))?;
-        let bytes = connector.fetch(remote).await?;
+        let bytes = connector.fetch(remote).await.map_err(|e| {
+            tracing::warn!(%thread, %remote, error = %e, "attachment fetch failed");
+            e
+        })?;
         let (r, b) = (remote.to_owned(), bytes.clone());
         let _ = self.query(move |s| s.put_remote_blob(&r, &b)).await;
         Ok(bytes)
@@ -914,17 +917,18 @@ async fn supervise(
         let result = connector.run(cursor).await;
         match result {
             Err(ConnectorError::NeedsSignIn(r)) => {
+                tracing::warn!(%account, elapsed_s = started.elapsed().as_secs(), reason = %r, "connector needs sign-in");
                 emit_state(AccountState::NeedsSignIn(r)).await;
                 return;
             }
             Err(ConnectorError::Stopped) => return,
             Err(ConnectorError::Fatal(e)) => {
-                tracing::warn!(%account, error = %e, "connector failed");
+                tracing::warn!(%account, elapsed_s = started.elapsed().as_secs(), error = %e, "connector failed");
                 emit_state(AccountState::Degraded(e)).await;
                 backoff = backoff.max(Duration::from_secs(60));
             }
             Err(e) => {
-                tracing::info!(%account, error = %e, "connector dropped; retrying");
+                tracing::info!(%account, elapsed_s = started.elapsed().as_secs(), error = %e, "connector dropped; retrying");
                 emit_state(AccountState::Degraded(e.to_string())).await;
             }
             Ok(()) => emit_state(AccountState::Connecting).await,
@@ -1036,12 +1040,20 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
                         Err(ConnectorError::Transient(e))
                             if retries && attempts < MAX_AUTO_ATTEMPTS =>
                         {
-                            tracing::info!(error = %e, attempts, "send failed; will retry");
+                            tracing::warn!(account = %item.account, thread = %thread, local_id = %local, error = %e, attempts, "send failed; will retry");
                             s.mark_send_failed(&local, &e, true).map(|_| ())
                         }
-                        Err(e) => s
-                            .mark_send_failed(&local, &e.to_string(), false)
-                            .map(|_| ()),
+                        Err(e) => {
+                            tracing::error!(
+                                account = %item.account,
+                                thread = %thread,
+                                local_id = %local,
+                                attachments = item.attachments.len(),
+                                error = %e,
+                                "send failed permanently"
+                            );
+                            s.mark_send_failed(&local, &e.to_string(), false).map(|_| ())
+                        }
                     };
                     if let Err(e) = r {
                         tracing::error!(error = %e, "recording a send result failed");

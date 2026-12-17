@@ -46,12 +46,23 @@ impl WebWindow {
         let mut child = Command::new(bin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        tracing::warn!(target: "shhh_web", "{trimmed}");
+                    }
+                }
+            });
+        }
         Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines(), session: Vec::new() })
     }
 
@@ -87,10 +98,14 @@ impl WebWindow {
                     Ok(v) => break v,
                     Err(_) => continue,
                 },
-                _ => return Err("the sign-in window quit".into()),
+                _ => {
+                    tracing::warn!(title, url, "shhh-web process exited unexpectedly");
+                    return Err("the sign-in window quit".into());
+                }
             }
         };
         if let Some(e) = answer["error"].as_str() {
+            tracing::warn!(title, url, error = e, "shhh-web job returned error");
             return Err(if e == "closed" { "You closed the sign-in window.".into() } else { e.to_owned() });
         }
         let obj = answer["cookies"].as_object().or(answer["values"].as_object()).cloned().unwrap_or_default();

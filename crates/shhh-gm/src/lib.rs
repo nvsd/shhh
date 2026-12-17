@@ -209,8 +209,10 @@ impl GmConnector {
                 self.sink.emit(Event::Secret { secret }).await?;
             }
             "status" => {
+                let raw_state = d["state"].as_str().unwrap_or_default();
                 let detail = d["detail"].as_str().unwrap_or_default().to_owned();
-                let state = match d["state"].as_str().unwrap_or_default() {
+                tracing::info!(state = raw_state, %detail, "google messages helper status");
+                let state = match raw_state {
                     "live" => AccountState::Live,
                     "connecting" => AccountState::Connecting,
                     "phone_offline" => AccountState::Degraded("Phone offline".into()),
@@ -371,6 +373,7 @@ impl Connector for GmConnector {
                 r = &mut start, if !started => {
                     started = true;
                     if let Err(e) = r {
+                        tracing::warn!(error = %e, "google messages helper start failed");
                         // A logged-out status usually arrived first and returns NeedsSignIn;
                         // drain what's queued so it wins over the generic error.
                         while let Ok(ev) = events.try_recv() {
@@ -382,6 +385,7 @@ impl Connector for GmConnector {
                 ev = events.recv() => match ev {
                     Some(ev) => self.on_event(ev).await?,
                     None => {
+                        tracing::warn!("google messages helper event stream closed");
                         *self.helper.lock().unwrap() = None;
                         return Err(ConnectorError::Transient("the Google Messages helper stopped".into()));
                     }

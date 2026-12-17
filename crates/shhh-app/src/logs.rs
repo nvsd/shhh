@@ -34,6 +34,27 @@ pub fn init(stderr: bool) {
     let err_layer = (stderr && std::env::var_os("SHHH_LOG").is_some())
         .then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(filter()));
     let _ = tracing_subscriber::registry().with(file_layer).with(err_layer).try_init();
+    install_panic_hook();
+}
+
+/// Writes any panic on any thread (UI or background Tokio worker) into `shhh.log`.
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        tracing::error!(%thread, %loc, %msg, "PANIC");
+        prev(info);
+    }));
 }
 
 /// The filter `SHHH_LOG` asks for. A bare level is for Shhh's crates (every target starting

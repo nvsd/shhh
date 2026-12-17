@@ -115,4 +115,31 @@ CREATE TABLE drafts (
     r#"
 ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 "#,
+    // 3: bitemporal cross-channel identity graph, reversible contact merges, and amber draft spans.
+    r#"
+ALTER TABLE drafts ADD COLUMN spans TEXT;
+
+CREATE TABLE person_merges (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id   INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    channel     TEXT NOT NULL,
+    remote_id   TEXT NOT NULL,
+    handle      TEXT NOT NULL,
+    merged_at   INTEGER NOT NULL,
+    reverted_at INTEGER
+);
+CREATE INDEX person_merges_person ON person_merges (person_id) WHERE reverted_at IS NULL;
+
+CREATE TABLE person_facts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id   INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    fact_key    TEXT NOT NULL,
+    fact_value  TEXT NOT NULL,
+    valid_at    INTEGER NOT NULL,
+    invalid_at  INTEGER,
+    source_seq  INTEGER,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX person_facts_active ON person_facts (person_id, fact_key) WHERE invalid_at IS NULL;
+"#,
 ];

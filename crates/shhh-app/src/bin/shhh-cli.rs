@@ -83,7 +83,7 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     if !json && cmd != "mcp" && !backend::KeychainSecrets::default().is_persistent() {
         eprintln!("note: no system keychain here, so sign-ins last only for this run");
     }
-    let ops = Ops { engine: engine.clone() };
+    let ops = Ops::new(engine.clone());
     let result = command(&ops, &cmd, args, json).await;
     engine.shutdown();
     result
@@ -92,7 +92,7 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
 async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Result<(), String> {
     let wait = Duration::from_secs(60);
     match cmd {
-        "mcp" => return mcp::serve(Ops { engine: o.engine.clone() }).await,
+        "mcp" => return mcp::serve(Ops::new(o.engine.clone())).await,
         "sync" => return sync(o, args.first().and_then(|s| s.parse().ok()), json).await,
         _ => {}
     }

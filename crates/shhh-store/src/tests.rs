@@ -277,3 +277,90 @@ fn archive_hides_from_inbox_until_something_new_arrives() {
     s.apply(&[env(msg("t1", "m2", 200, "you there?", false))]).unwrap();
     assert!(!s.thread(&id).unwrap().unwrap().archived, "a new message brings it back");
 }
+
+#[test]
+fn bitemporal_people_stitching_and_draft_spans() {
+    let mut s = Store::open_in_memory().unwrap();
+    let email_acct = AccountId("email:me@example.com".into());
+    let fi_acct = AccountId("fi:+15120000000".into());
+    for (id, ch) in [(&email_acct, Channel::Email), (&fi_acct, Channel::GoogleFi)] {
+        s.upsert_account(&Account {
+            id: id.clone(),
+            channel: ch,
+            label: ch.name().into(),
+            handle: id.who().into(),
+            state: AccountState::Live,
+        })
+        .unwrap();
+    }
+
+    s.apply(&[
+        Envelope {
+            account: email_acct.clone(),
+            event: Event::Thread(ThreadUpsert {
+                remote_id: "t-email".into(),
+                kind: ThreadKind::Direct,
+                title: Some("Sarah".into()),
+                subtitle: Some("sarah@example.com".into()),
+                participants: vec![Participant {
+                    remote_id: "sarah@example.com".into(),
+                    name: "Sarah Chen".into(),
+                    handle: Some("sarah@example.com".into()),
+                    is_me: false,
+                }],
+                unread: Some(1),
+                pinned: None,
+                muted: None,
+                last_activity: Some(100),
+                channel_hint: Some(Channel::Email),
+            }),
+        },
+        Envelope {
+            account: fi_acct.clone(),
+            event: Event::Thread(ThreadUpsert {
+                remote_id: "t-fi".into(),
+                kind: ThreadKind::Direct,
+                title: Some("Sarah".into()),
+                subtitle: Some("+1 512-555-0199".into()),
+                participants: vec![Participant {
+                    remote_id: "5125550199".into(),
+                    name: "Sarah Chen".into(),
+                    handle: Some("sarah@example.com".into()),
+                    is_me: false,
+                }],
+                unread: Some(1),
+                pinned: None,
+                muted: None,
+                last_activity: Some(200),
+                channel_hint: Some(Channel::GoogleFi),
+            }),
+        },
+    ])
+    .unwrap();
+
+    let linked = s.stitch_people().unwrap();
+    assert_eq!(linked, 2);
+
+    let people = s.people_summary().unwrap();
+    assert_eq!(people.len(), 1);
+    let (pid, name, handles, _) = &people[0];
+    assert_eq!(name, "Sarah Chen");
+    assert_eq!(handles.len(), 2);
+
+    // Bitemporal fact update: old fact invalidated, only newest remains active
+    s.upsert_person_fact(*pid, "dinner_time", "7pm", 1000, Some(1)).unwrap();
+    s.upsert_person_fact(*pid, "dinner_time", "8:30pm", 2000, Some(2)).unwrap();
+    let active = s.active_person_facts(*pid).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0, "dinner_time");
+    assert_eq!(active[0].1, "8:30pm");
+
+    // Draft provenance spans round-trip
+    let tid = ThreadId("email:me@example.com/t-email".into());
+    s.set_draft_spans(&tid, "See you at 8:30pm!", true, Some(r#"[{"origin":"ai_draft","text":"See you at "}]"#))
+        .unwrap();
+    let (body, ai, spans) = s.draft_spans(&tid).unwrap().unwrap();
+    assert_eq!(body, "See you at 8:30pm!");
+    assert!(ai);
+    assert!(spans.unwrap().contains("ai_draft"));
+}

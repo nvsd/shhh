@@ -4,6 +4,7 @@
 use shhh_core::connector::ConnectorError;
 use shhh_core::model::{HistoryTurn, MessageId};
 use shhh_core::ThreadId;
+use shhh_index::{HybridIndex, IndexedDoc, SearchFilter, rrf_fuse};
 use shhh_sync::EngineHandle;
 
 use crate::providers::{Model, Turn};
@@ -103,8 +104,9 @@ pub fn keywords(question: &str) -> Vec<String> {
     out
 }
 
-/// Answers a question from the local store: keyword retrieval over every account, the top
-/// matches go to the model, the answer cites them.
+/// Answers a question from the local store: hybrid retrieval (FTS5 BM25 + `shhh-index` two-stage
+/// SIMD vector scan fused via Reciprocal Rank Fusion) over every account, the top matches go to
+/// the model, and the answer cites them.
 pub async fn ask_inbox(
     model: &dyn Model,
     engine: &EngineHandle,
@@ -114,18 +116,39 @@ pub async fn ask_inbox(
     let q = question.to_owned();
     let hits = engine
         .query(move |s| {
-            let mut hits = s.search(&q, 20).unwrap_or_default();
+            let mut fts_hits = s.search(&q, 20).unwrap_or_default();
             for w in &words {
                 for h in s.search(w, 10).unwrap_or_default() {
-                    if !hits.iter().any(|x| x.message == h.message) {
-                        hits.push(h);
+                    if !fts_hits.iter().any(|x| x.message == h.message) {
+                        fts_hits.push(h);
                     }
                 }
             }
-            hits.truncate(30);
-            let full: Vec<_> = hits
+            let fts_ids: Vec<MessageId> = fts_hits.iter().map(|h| h.message.clone()).collect();
+
+            // Hybrid vector scan via shhh-index (1-bit Hamming + simsimd i8)
+            let mut idx = HybridIndex::with_default_embedder();
+            if let Ok(rows) = s.indexable_messages(0, 10_000) {
+                for (seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at, body) in rows {
+                    idx.upsert(
+                        IndexedDoc { seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at },
+                        &body,
+                    );
+                }
+            }
+            let vec_hits = idx.search_vectors(&q, &SearchFilter::default(), 25);
+            let vec_ids: Vec<MessageId> = vec_hits.iter().map(|(_, d)| d.message_id.clone()).collect();
+
+            let fused = rrf_fuse(&[(&fts_ids, 1.0), (&vec_ids, 1.0)], 60.0, 30);
+            let full: Vec<_> = fused
                 .into_iter()
-                .filter_map(|h| s.message(&h.message).ok().flatten().map(|m| (h, m)))
+                .filter_map(|f| {
+                    let msg = s.message(&f.id).ok().flatten()?;
+                    let thread = s.thread(&msg.thread).ok().flatten();
+                    let channel = thread.as_ref().map(|t| t.channel).unwrap_or(shhh_core::Channel::Other);
+                    let title = thread.map(|t| t.title).unwrap_or_default();
+                    Some((channel, title, msg))
+                })
                 .collect();
             full
         })
@@ -134,14 +157,14 @@ pub async fn ask_inbox(
         return Ok(AiResult { text: "Nothing in your messages matches that.".into(), used: Vec::new() });
     }
     let mut ctx = String::new();
-    for (i, (h, m)) in hits.iter().enumerate() {
+    for (i, (channel, thread_title, m)) in hits.iter().enumerate() {
         let who = if m.from_me { "Me".to_owned() } else { m.sender_name.clone() };
         let body: String = m.text.chars().take(1500).collect();
         ctx.push_str(&format!(
             "[{}] {} · \"{}\" · {} · {}\n{}\n\n",
             i + 1,
-            h.channel.name(),
-            h.thread_title,
+            channel.name(),
+            thread_title,
             who,
             m.sent_at,
             body
@@ -154,6 +177,6 @@ pub async fn ask_inbox(
     let text = model.complete(system, &[Turn { user: true, text: ask }], false).await?;
     Ok(AiResult {
         text: text.trim().to_owned(),
-        used: hits.into_iter().map(|(h, _)| h.message).collect(),
+        used: hits.into_iter().map(|(_, _, m)| m.id).collect(),
     })
 }

@@ -3,12 +3,17 @@
 //! as MCP tools, so a person and an agent drive exactly the same code.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use shhh_ai::Provider;
 use shhh_core::model::MessageStatus;
 use shhh_core::{Account, AccountId, Channel, Event, LoginStep, MessageId, ThreadId, ThreadKind};
+use shhh_index::{
+    HybridIndex, IndexedDoc, MiniPalette, PaletteItem, PaletteKind, SalienceHeap, SearchFilter,
+    SpeculativeDraftRing, rrf_fuse,
+};
 use shhh_sync::{EngineHandle, InboxQuery};
 
 pub type OpResult = Result<Value, String>;
@@ -61,11 +66,56 @@ pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
     })
 }
 
+/// Persistent in-memory search & Mini Mode intelligence synced incrementally from `messages.seq`.
+pub struct LiveBrain {
+    pub index: HybridIndex,
+    pub palette: MiniPalette,
+    pub salience: SalienceHeap,
+    pub draft_ring: SpeculativeDraftRing,
+}
+
+impl Default for LiveBrain {
+    fn default() -> Self {
+        Self {
+            index: HybridIndex::with_default_embedder(),
+            palette: MiniPalette::new(),
+            salience: SalienceHeap::with_half_life(1800.0),
+            draft_ring: SpeculativeDraftRing::with_capacity(24),
+        }
+    }
+}
+
 pub struct Ops {
     pub engine: EngineHandle,
+    pub brain: Arc<Mutex<LiveBrain>>,
 }
 
 impl Ops {
+    pub fn new(engine: EngineHandle) -> Self {
+        Self { engine, brain: Arc::new(Mutex::new(LiveBrain::default())) }
+    }
+
+    /// Incrementally hydrates `LiveBrain.index` from `messages.seq > high_water_seq`.
+    async fn hydrate_index(&self) {
+        let since = self.brain.lock().unwrap().index.high_water_seq();
+        let rows = self
+            .engine
+            .query(move |s| s.indexable_messages(since, 10_000).unwrap_or_default())
+            .await;
+        if rows.is_empty() {
+            return;
+        }
+        let mut brain = self.brain.lock().unwrap();
+        for (seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at, body) in rows {
+            if !from_me {
+                brain.salience.bump(thread_id.clone(), 1.5, sent_at);
+            }
+            brain.index.upsert(
+                IndexedDoc { seq, message_id, thread_id, account_id, channel, sender_name, from_me, sent_at },
+                &body,
+            );
+        }
+    }
     pub async fn status(&self) -> OpResult {
         let accounts = self.engine.accounts().await.map_err(err)?;
         let (stats, outbox) = self
@@ -198,16 +248,121 @@ impl Ops {
     }
 
     pub async fn search(&self, text: &str, limit: u32) -> OpResult {
+        self.hydrate_index().await;
         let q = text.to_owned();
-        let hits = self.engine.query(move |s| s.search(&q, limit)).await.map_err(err)?;
-        Ok(json!(hits
-            .iter()
-            .map(|h| json!({
-                "message": h.message.as_str(), "thread": h.thread.as_str(), "thread_title": h.thread_title,
-                "channel": h.channel.key(), "sender": if h.from_me { "Me" } else { &h.sender_name },
-                "sent_at": h.sent_at, "snippet": h.snippet,
-            }))
-            .collect::<Vec<_>>()))
+        let cap = limit as usize;
+
+        let vec_ids: Vec<MessageId> = {
+            let brain = self.brain.lock().unwrap();
+            brain
+                .index
+                .search_vectors(&q, &SearchFilter::default(), cap.max(20))
+                .into_iter()
+                .map(|(_, d)| d.message_id.clone())
+                .collect()
+        };
+
+        let results = self
+            .engine
+            .query(move |s| {
+                let fts_hits = s.search(&q, limit.max(20)).unwrap_or_default();
+                let fts_ids: Vec<MessageId> = fts_hits.iter().map(|h| h.message.clone()).collect();
+                let fts_map: std::collections::HashMap<MessageId, _> =
+                    fts_hits.into_iter().map(|h| (h.message.clone(), h)).collect();
+
+                let fused = rrf_fuse(&[(&fts_ids, 1.0), (&vec_ids, 1.0)], 60.0, cap);
+                fused
+                    .into_iter()
+                    .filter_map(|f| {
+                        if let Some(h) = fts_map.get(&f.id) {
+                            return Some(json!({
+                                "message": h.message.as_str(), "thread": h.thread.as_str(), "thread_title": h.thread_title,
+                                "channel": h.channel.key(), "sender": if h.from_me { "Me" } else { &h.sender_name },
+                                "sent_at": h.sent_at, "snippet": h.snippet, "score": f.score,
+                            }));
+                        }
+                        let msg = s.message(&f.id).ok().flatten()?;
+                        let thread = s.thread(&msg.thread).ok().flatten();
+                        let (title, ch) = thread
+                            .map(|t| (t.title, t.channel))
+                            .unwrap_or_else(|| (String::new(), Channel::Other));
+                        let snippet: String = msg.text.chars().take(120).collect();
+                        Some(json!({
+                            "message": msg.id.as_str(), "thread": msg.thread.as_str(), "thread_title": title,
+                            "channel": ch.key(), "sender": if msg.from_me { "Me" } else { &msg.sender_name },
+                            "sent_at": msg.sent_at, "snippet": snippet, "score": f.score,
+                        }))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        Ok(json!(results))
+    }
+
+    /// 60fps Mini Mode `/` & `@` fuzzy palette query powered by `nucleo-matcher`.
+    pub async fn palette(&self, query: &str, limit: usize) -> OpResult {
+        let (threads, people) = self
+            .engine
+            .query(|s| {
+                let _ = s.stitch_people();
+                let threads = s.inbox(&InboxQuery { limit: 200, ..Default::default() }).unwrap_or_default();
+                let people = s.people_summary().unwrap_or_default();
+                (threads, people)
+            })
+            .await;
+
+        let mut items = vec![
+            PaletteItem { id: "cmd:ask".into(), kind: PaletteKind::Command, label: "ask".into(), subtitle: "Ask AI across your whole inbox".into() },
+            PaletteItem { id: "cmd:draft".into(), kind: PaletteKind::Command, label: "draft".into(), subtitle: "Write an amber AI reply".into() },
+            PaletteItem { id: "cmd:summarise".into(), kind: PaletteKind::Command, label: "summarise".into(), subtitle: "4-line amber thread summary".into() },
+            PaletteItem { id: "cmd:catchup".into(), kind: PaletteKind::Command, label: "catchup".into(), subtitle: "Highest-salience threads needing you".into() },
+        ];
+        for (pid, name, handles, _) in people {
+            let sub = handles.iter().map(|(c, h)| format!("{c}:{h}")).collect::<Vec<_>>().join(" · ");
+            items.push(PaletteItem { id: format!("person:{pid}"), kind: PaletteKind::Person, label: name, subtitle: sub });
+        }
+        for t in threads {
+            items.push(PaletteItem { id: t.id.0, kind: PaletteKind::Thread, label: t.title, subtitle: format!("{} · {}", t.channel.key(), t.preview) });
+        }
+
+        let hits = {
+            let mut brain = self.brain.lock().unwrap();
+            brain.palette.set_items(items);
+            brain.palette.query(query, limit)
+        };
+        Ok(json!(hits.into_iter().map(|h| json!({
+            "id": h.id, "kind": format!("{:?}", h.kind).to_lowercase(),
+            "label": h.label, "subtitle": h.subtitle, "score": h.score,
+        })).collect::<Vec<_>>()))
+    }
+
+    /// Returns top threads by lazy exponential-decay salience for Mini Mode slide-ups.
+    pub async fn salient(&self, limit: usize) -> OpResult {
+        self.hydrate_index().await;
+        let now = shhh_core::now_unix();
+        let top = self.brain.lock().unwrap().salience.top(now, 0.05, limit);
+        Ok(json!(top.into_iter().map(|(t, score)| json!({ "thread": t.as_str(), "salience": score })).collect::<Vec<_>>()))
+    }
+
+    /// Stitches cross-channel participants into unified `people` and returns their active bitemporal facts.
+    pub async fn people(&self) -> OpResult {
+        let (linked, people) = self
+            .engine
+            .query(|s| {
+                let linked = s.stitch_people().unwrap_or(0);
+                let people = s.people_summary().unwrap_or_default();
+                (linked, people)
+            })
+            .await;
+        Ok(json!({
+            "newly_linked": linked,
+            "people": people.into_iter().map(|(id, name, handles, facts)| json!({
+                "id": id,
+                "name": name,
+                "channels": handles.into_iter().map(|(c, h)| json!({"channel": c, "handle": h})).collect::<Vec<_>>(),
+                "facts": facts.into_iter().map(|(k, v, valid_at)| json!({"key": k, "value": v, "valid_at": valid_at})).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }))
     }
 
     pub async fn backfill(&self, thread: &str, limit: u32) -> OpResult {

@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/shhh-core",
     "crates/shhh-store",
+    "crates/shhh-index",
+    "crates/shhh-vault",
     "crates/shhh-sync",
     "crates/shhh-gmail",
     "crates/shhh-discord",
@@ -19,6 +21,8 @@ version = "0.1.0"
 [workspace.dependencies]
 shhh-core = { path = "crates/shhh-core" }
 shhh-store = { path = "crates/shhh-store", default-features = false }
+shhh-index = { path = "crates/shhh-index" }
+shhh-vault = { path = "crates/shhh-vault" }
 shhh-sync = { path = "crates/shhh-sync", default-features = false }
 shhh-gmail = { path = "crates/shhh-gmail" }
 shhh-discord = { path = "crates/shhh-discord" }

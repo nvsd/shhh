@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 shhh-core.workspace = true
+shhh-index.workspace = true
 rune = { workspace = true, default-features = true }
 shhh-sync = { workspace = true, features = ["sqlcipher"] }
 shhh-store.workspace = true

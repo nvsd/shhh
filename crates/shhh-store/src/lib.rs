@@ -717,6 +717,38 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Returns messages with `seq > since_seq` in ascending `seq` order for incremental
+    /// hydration into `shhh-index`.
+    pub fn indexable_messages(
+        &self,
+        since_seq: u32,
+        limit: u32,
+    ) -> Result<Vec<(u32, MessageId, ThreadId, AccountId, Channel, String, bool, u64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.seq, m.id, m.thread_id, m.account_id, t.channel, m.sender_name,
+                    m.from_me, m.sent_at, m.body_text
+             FROM messages m
+             JOIN threads t ON t.id = m.thread_id
+             WHERE m.seq > ?1
+             ORDER BY m.seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_seq as i64, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u32,
+                MessageId(r.get(1)?),
+                ThreadId(r.get(2)?),
+                AccountId(r.get(3)?),
+                Channel::from_key(&r.get::<_, String>(4)?).unwrap_or(Channel::Other),
+                r.get(5)?,
+                r.get(6)?,
+                r.get::<_, i64>(7)? as u64,
+                r.get(8)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Marks a thread read here. Returns its remote id and the remote id of its newest message,
     /// for the connector's `mark_read`.
     pub fn mark_read(&self, thread: &ThreadId) -> Result<Option<(String, String)>> {
@@ -807,6 +839,159 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Saves a draft along with its serialized span-level amber provenance JSON.
+    pub fn set_draft_spans(
+        &self,
+        thread: &ThreadId,
+        body: &str,
+        ai: bool,
+        spans_json: Option<&str>,
+    ) -> Result<()> {
+        if body.is_empty() {
+            self.conn
+                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO drafts (thread_id, body, ai, spans) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3, spans = ?4",
+                params![thread.0, body, ai, spans_json],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns `(body, ai, spans_json)` for a thread's saved draft.
+    pub fn draft_spans(&self, thread: &ThreadId) -> Result<Option<(String, bool, Option<String>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT body, ai, spans FROM drafts WHERE thread_id = ?1",
+                params![thread.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Stitches participants across Gmail, Discord, Google Messages, and Fi into unified `people`
+    /// rows using normalized email / E.164 phone / handle matching, recording reversible entries
+    /// in `person_merges`. Returns the number of newly linked participant rows.
+    pub fn stitch_people(&self) -> Result<usize> {
+        let now = shhh_core::now_unix() as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT p.thread_id, p.remote_id, p.name, p.handle, t.channel, p.person_id
+             FROM participants p
+             JOIN threads t ON t.id = p.thread_id
+             WHERE p.is_me = 0",
+        )?;
+        let rows: Vec<(String, String, String, Option<String>, String, Option<i64>)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut key_to_person: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        for (_, remote_id, name, handle, _, person_id) in &rows {
+            if let Some(pid) = person_id {
+                if let Some(k) = canonical_identity_key(handle.as_deref(), remote_id, name) {
+                    key_to_person.entry(k).or_insert(*pid);
+                }
+            }
+        }
+
+        let mut linked = 0usize;
+        for (thread_id, remote_id, name, handle, channel, person_id) in rows {
+            if person_id.is_some() {
+                continue;
+            }
+            let Some(key) = canonical_identity_key(handle.as_deref(), &remote_id, &name) else {
+                continue;
+            };
+            let pid = if let Some(&existing) = key_to_person.get(&key) {
+                existing
+            } else {
+                let display = if name.trim().is_empty() { key.clone() } else { name.clone() };
+                self.conn.execute("INSERT INTO people (name) VALUES (?1)", params![display])?;
+                let id = self.conn.last_insert_rowid();
+                key_to_person.insert(key.clone(), id);
+                id
+            };
+            self.conn.execute(
+                "UPDATE participants SET person_id = ?1 WHERE thread_id = ?2 AND remote_id = ?3",
+                params![pid, thread_id, remote_id],
+            )?;
+            self.conn.execute(
+                "INSERT INTO person_merges (person_id, channel, remote_id, handle, merged_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![pid, channel, remote_id, handle.unwrap_or(key), now],
+            )?;
+            linked += 1;
+        }
+        Ok(linked)
+    }
+
+    /// Upserts a bitemporal fact for a person: invalidates any prior active edge for `(person_id,
+    /// fact_key)` with `invalid_at = valid_at`, then inserts the new current fact.
+    pub fn upsert_person_fact(
+        &self,
+        person_id: i64,
+        fact_key: &str,
+        fact_value: &str,
+        valid_at: u64,
+        source_seq: Option<u32>,
+    ) -> Result<i64> {
+        let now = shhh_core::now_unix() as i64;
+        self.conn.execute(
+            "UPDATE person_facts SET invalid_at = ?3
+             WHERE person_id = ?1 AND fact_key = ?2 AND invalid_at IS NULL",
+            params![person_id, fact_key, valid_at as i64],
+        )?;
+        self.conn.execute(
+            "INSERT INTO person_facts (person_id, fact_key, fact_value, valid_at, source_seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![person_id, fact_key, fact_value, valid_at as i64, source_seq.map(|s| s as i64), now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Returns currently valid (`invalid_at IS NULL`) bitemporal facts for a person.
+    pub fn active_person_facts(&self, person_id: i64) -> Result<Vec<(String, String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fact_key, fact_value, valid_at FROM person_facts
+             WHERE person_id = ?1 AND invalid_at IS NULL
+             ORDER BY valid_at DESC",
+        )?;
+        let rows = stmt.query_map(params![person_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Lists unified cross-channel people with their linked channels/handles and active facts.
+    pub fn people_summary(
+        &self,
+    ) -> Result<Vec<(i64, String, Vec<(String, String)>, Vec<(String, String, u64)>)>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM people ORDER BY name ASC")?;
+        let people: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(people.len());
+        for (pid, name) in people {
+            let mut hstmt = self.conn.prepare(
+                "SELECT DISTINCT t.channel, COALESCE(p.handle, p.remote_id)
+                 FROM participants p
+                 JOIN threads t ON t.id = p.thread_id
+                 WHERE p.person_id = ?1",
+            )?;
+            let handles: Vec<(String, String)> = hstmt
+                .query_map(params![pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let facts = self.active_person_facts(pid)?;
+            out.push((pid, name, handles, facts));
+        }
+        Ok(out)
     }
 
     /// The saved draft and whether an AI wrote it.
@@ -1315,6 +1500,35 @@ fn refresh_preview(tx: &Transaction<'_>, thread: &str) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Normalizes an email address, E.164-like phone number, or handle into a deterministic
+/// cross-channel identity key for `stitch_people`.
+fn canonical_identity_key(handle: Option<&str>, remote_id: &str, name: &str) -> Option<String> {
+    let raw = handle
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| remote_id.trim());
+    if raw.contains('@') {
+        return Some(format!("email:{}", raw.to_lowercase()));
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 10 && digits.len() <= 15 {
+        let tail = if digits.len() == 11 && digits.starts_with('1') {
+            &digits[1..]
+        } else {
+            &digits
+        };
+        return Some(format!("phone:+1{tail}"));
+    }
+    let norm_name = name.trim().to_lowercase();
+    if !norm_name.is_empty() {
+        return Some(format!("name:{norm_name}"));
+    }
+    if !raw.is_empty() {
+        return Some(format!("id:{}", raw.to_lowercase()));
+    }
+    None
 }
 
 #[cfg(test)]

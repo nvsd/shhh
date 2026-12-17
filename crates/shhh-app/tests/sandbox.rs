@@ -19,7 +19,7 @@ async fn engine(dir: &std::path::Path) -> Ops {
     })
     .await
     .unwrap();
-    Ops { engine }
+    Ops::new(engine)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {

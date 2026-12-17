@@ -238,6 +238,8 @@ fn writer_loop(
         Done,
     }
     const MAX_BATCH: usize = 1000;
+    // Each account's last state from its connector, so a repeat isn't stored or logged again.
+    let mut states: HashMap<AccountId, AccountState> = HashMap::new();
     loop {
         let next = rt.block_on(async {
             tokio::select! {
@@ -262,9 +264,16 @@ fn writer_loop(
         });
         let changes = match next {
             Next::Done => return,
-            Next::Job(job) => job(&mut store),
+            Next::Job(job) => {
+                let c = job(&mut store);
+                // A job may have set the state itself (add, sign out, restart): forget ours.
+                for a in &c.accounts {
+                    states.remove(a);
+                }
+                c
+            }
             Next::Events(mut batch) => {
-                drop_repeated_states(&mut batch);
+                drop_repeated_states(&mut states, &mut batch);
                 for env in &batch {
                     if let Event::Account { state } = &env.event {
                         tracing::info!(account = %env.account, state = state.key(), detail = state.detail().unwrap_or(""), "account state");
@@ -793,11 +802,10 @@ impl LoginFlow {
     }
 }
 
-/// Drops an account state that repeats the one just before it for the same account in this
-/// batch: the supervisor and a connector both say "connecting" when it starts, and that read
-/// in the log as the account connecting twice.
-fn drop_repeated_states(batch: &mut Vec<Envelope>) {
-    let mut last: HashMap<AccountId, AccountState> = HashMap::new();
+/// Drops an account state that repeats the last one reported for the same account: the
+/// supervisor and a connector (or its helper) both say "connecting" when it starts, and that
+/// read in the log as the account connecting twice.
+fn drop_repeated_states(last: &mut HashMap<AccountId, AccountState>, batch: &mut Vec<Envelope>) {
     batch.retain(|env| match &env.event {
         Event::Account { state } => last.insert(env.account.clone(), state.clone()).as_ref() != Some(state),
         _ => true,

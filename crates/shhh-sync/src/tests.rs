@@ -261,7 +261,8 @@ fn a_repeated_account_state_in_one_batch_is_dropped() {
         env(&a, AccountState::Live),
         env(&a, AccountState::Connecting),
     ];
-    drop_repeated_states(&mut batch);
+    let mut last = HashMap::new();
+    drop_repeated_states(&mut last, &mut batch);
     let states: Vec<_> = batch
         .iter()
         .map(|e| match &e.event {
@@ -278,4 +279,9 @@ fn a_repeated_account_state_in_one_batch_is_dropped() {
             (a.as_str().to_owned(), "connecting"),
         ]
     );
+    // A later batch repeating the last state (the helper saying "connecting" after the engine
+    // did) is dropped too.
+    let mut next = vec![env(&a, AccountState::Connecting), env(&b, AccountState::Live)];
+    drop_repeated_states(&mut last, &mut next);
+    assert_eq!(next.len(), 1);
 }

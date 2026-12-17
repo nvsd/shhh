@@ -95,6 +95,24 @@ pub enum Connect {
     Key { label: String, hint: String },
     /// "Sign-in didn't finish".
     Failed { reason: String },
+    /// "Connected": what was just added, and what happens next.
+    Done { what: Vec<String>, texts: bool, mail: bool },
+}
+
+/// The "Connected" sheet for what a round of sign-ins added.
+pub fn connected_sheet(done: &[Channel]) -> Connect {
+    let mut what: Vec<String> = Vec::new();
+    for c in done {
+        let name = if *c == Channel::Email { "Gmail".to_owned() } else { c.name().to_owned() };
+        if !what.contains(&name) {
+            what.push(name);
+        }
+    }
+    Connect::Done {
+        what,
+        texts: done.iter().any(|c| matches!(c, Channel::GoogleMessages | Channel::GoogleFi)),
+        mail: done.contains(&Channel::Email),
+    }
 }
 
 /// The "Connect AI" card's key field: any provider's key, told apart by its prefix.
@@ -170,6 +188,10 @@ pub struct State {
     pub key_field: TextEdit,
     /// The key sheet is answering a sign-in that asked for it, not starting an AI one.
     pub key_answers_login: bool,
+    /// Sign-ins still to run after this one ("Connect from Google" with more than one picked).
+    pub login_queue: Vec<Channel>,
+    /// What this round of sign-ins has connected so far, for the "Connected" sheet.
+    pub login_done: Vec<Channel>,
     pub theme: ThemePref,
     /// Notifications are held: the hold bar's words.
     pub hold: Option<String>,
@@ -216,6 +238,8 @@ impl State {
             palette_sel: 0,
             key_field: TextEdit::default(),
             key_answers_login: false,
+            login_queue: Vec::new(),
+            login_done: Vec::new(),
             theme: ThemePref::System,
             hold: None,
             dismissed: BTreeSet::new(),
@@ -731,6 +755,8 @@ impl State {
             self.cmd(live::Cmd::CancelLogin);
         }
         self.key_answers_login = false;
+        self.login_queue.clear();
+        self.login_done.clear();
         self.overlay = None;
         if self.selected.is_some() {
             tx.focus("composer", false);
@@ -783,6 +809,29 @@ impl State {
         } else if let Some(c) = id.channel() {
             self.sign_in(c, tx);
         }
+    }
+
+    /// "Continue with Google": runs one sign-in per thing picked, Gmail first. Google
+    /// Messages and Google Fi share one pairing (Fi texts come through Google Messages).
+    pub fn continue_google(&mut self, mail: bool, messages: bool, fi: bool, tx: &mut Tx) {
+        let mut plan = Vec::new();
+        if mail {
+            plan.push(Channel::Email);
+        }
+        if messages || fi {
+            plan.push(Channel::GoogleMessages);
+        }
+        if fi {
+            // Not a sign-in of its own: marks the Messages pairing as carrying Fi too.
+            plan.push(Channel::GoogleFi);
+        }
+        if plan.is_empty() {
+            return;
+        }
+        let first = plan.remove(0);
+        self.login_done.clear();
+        self.login_queue = plan;
+        self.begin_login(first, None, tx);
     }
 
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
@@ -1102,8 +1151,27 @@ impl State {
                         self.key_answers_login = true;
                         Some(Connect::Key { label, hint })
                     }
-                    L::Done(_) => None,
-                    L::Failed { reason } => Some(Connect::Failed { reason }),
+                    L::Done(acct) => {
+                        let ch = if acct.channel == Channel::GoogleMessages && self.login_queue.contains(&Channel::GoogleFi) {
+                            self.login_queue.retain(|c| *c != Channel::GoogleFi);
+                            self.login_done.push(Channel::GoogleMessages);
+                            Channel::GoogleFi
+                        } else {
+                            acct.channel
+                        };
+                        self.login_done.push(ch);
+                        if let Some(c) = (!self.login_queue.is_empty()).then(|| self.login_queue.remove(0)) {
+                            self.begin_login(c, None, tx);
+                            return;
+                        }
+                        let done = std::mem::take(&mut self.login_done);
+                        Some(connected_sheet(&done))
+                    }
+                    L::Failed { reason } => {
+                        self.login_queue.clear();
+                        self.login_done.clear();
+                        Some(Connect::Failed { reason })
+                    }
                 };
                 self.overlay = next.map(Overlay::Connect);
             }
@@ -1222,6 +1290,9 @@ pub fn app_spec() -> AppSpec<State> {
             }),
             ("emoji", |s| s.overlay = Some(Overlay::Connect(Connect::Emoji { emoji: "🦊".into() }))),
             ("key", |s| s.overlay = Some(Overlay::Connect(ai_key()))),
+            ("connected", |s| {
+                s.overlay = Some(Overlay::Connect(connected_sheet(&[Channel::GoogleMessages, Channel::GoogleFi])))
+            }),
             ("failed", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Failed {
                     reason: "Google closed the window before you approved. Nothing was connected.".into(),

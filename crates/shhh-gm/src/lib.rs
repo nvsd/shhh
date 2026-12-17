@@ -262,8 +262,7 @@ pub fn to_thread(d: &Value) -> ThreadUpsert {
     } else {
         others.first().and_then(|p| p.handle.clone()).unwrap_or_default()
     };
-    let carrier = d["carrier"].as_str().unwrap_or_default().to_lowercase();
-    let fi = carrier.contains("fi") && (carrier.contains("google") || carrier.trim() == "fi");
+    let fi = is_fi(d["carrier"].as_str().unwrap_or_default());
     ThreadUpsert {
         remote_id: d["id"].as_str().unwrap_or_default().into(),
         kind: if is_group { ThreadKind::Group } else { ThreadKind::Direct },
@@ -277,6 +276,12 @@ pub fn to_thread(d: &Value) -> ThreadUpsert {
         channel_hint: Some(if fi { Channel::GoogleFi } else { Channel::GoogleMessages }),
         ..Default::default()
     }
+}
+
+/// Whether a SIM's carrier name is Google Fi ("Google Fi", "Fi", "Project Fi", "Fi Network",
+/// "Google Fi Wireless"): "fi" as a word of its own.
+pub fn is_fi(carrier: &str) -> bool {
+    carrier.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "fi")
 }
 
 pub fn to_message(d: &Value) -> MessageUpsert {
@@ -462,6 +467,13 @@ mod tests {
         assert_eq!(t.unread, None);
         assert_eq!(t.last_activity, Some(1_700_000_000));
         assert_eq!(t.participants[0].name, "+1 555-0100");
+
+        for c in ["Google Fi", "Fi", "Project Fi", "Fi Network", "Google Fi Wireless"] {
+            assert!(is_fi(c), "{c}");
+        }
+        for c in ["T-Mobile", "Verizon Wireless", "Wifi Calling", "", "Fido"] {
+            assert!(!is_fi(c), "{c}");
+        }
 
         let t2 = to_thread(&json!({"id": "c2", "carrier": "T-Mobile", "unread": false, "participants": []}));
         assert_eq!(t2.channel_hint, Some(Channel::GoogleMessages));

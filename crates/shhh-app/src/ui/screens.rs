@@ -223,7 +223,8 @@ fn scope_menu(s: &State, t: &Theme) -> El {
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     for (i, ch) in model::CHANNELS.iter().enumerate() {
         let accounts: Vec<_> = s.accounts.iter().filter(|a| a.channel == *ch).collect();
-        if accounts.is_empty() {
+        // Fi has no account of its own: its texts come through the Google Messages pairing.
+        if accounts.is_empty() && !s.convos.iter().any(|c| c.channel == *ch) {
             continue;
         }
         let sc = Scope::Channel(*ch);
@@ -927,13 +928,8 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                         .child(toggle("google/messages", "Texts (Google Messages and Fi)", g, |_, b| *b = !*b)),
                 )
                 .child(actions().child(cancel()).child(
-                    button("connect/go", "Continue with Google", Kind::Primary, t).on_press(move |s: &mut State, tx: &mut Tx| {
-                        if m {
-                            s.begin_login(Channel::Email, None, tx)
-                        } else if g {
-                            s.begin_login(Channel::GoogleMessages, None, tx)
-                        }
-                    }),
+                    button("connect/go", "Continue with Google", Kind::Primary, t)
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.continue_google(m, g, false, tx)),
                 ))
         }
         Connect::Waiting { who } => sheet("connect", "Finish in your browser", t)
@@ -1018,6 +1014,37 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
         Connect::Failed { reason } => sheet("connect", "Sign-in didn't finish", t)
             .child(words(reason, t))
             .child(actions().child(cancel()).child(button("connect/again", "Try again", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx)))),
+        Connect::Done { what, texts, mail } => {
+            let mut next = Vec::new();
+            if *texts {
+                next.push("Your texts are coming over from your phone now. The newest conversations show up within a minute. Keep Google Messages on your phone online.");
+            }
+            if *mail {
+                next.push("Your mail is loading.");
+            }
+            let mut sh = sheet("connect", "Connected", t).child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(Glyph::Check, 16.0, t.green))
+                    .child(text(join_names(what)).font(ty::UI_500).color(t.ink)),
+            );
+            for line in next {
+                sh = sh.child(words(line, t));
+            }
+            sh.child(actions().child(
+                button("connect/done", "Done", Kind::Primary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx)),
+            ))
+        }
+    }
+}
+
+/// "Gmail", "Gmail and Google Messages", "Gmail, Google Messages and Google Fi".
+fn join_names(what: &[String]) -> String {
+    match what {
+        [] => "Connected".into(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

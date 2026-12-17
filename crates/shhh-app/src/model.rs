@@ -420,8 +420,8 @@ pub const CHANNELS: [Channel; 5] =
 /// What a channel's sign-in asks of the person, in the connect list.
 pub fn connect_hint(c: Channel) -> &'static str {
     match c {
-        Channel::Email => "Gmail, with Google",
-        Channel::GoogleMessages => "Texts, Google Fi too",
+        Channel::Email => "Gmail",
+        Channel::GoogleMessages => "Texts and Google Fi",
         Channel::GoogleFi => "Google sign-in",
         Channel::Discord => "Your browser session",
         Channel::Ai => "Sign in, or an API key",

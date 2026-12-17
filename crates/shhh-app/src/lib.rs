@@ -103,9 +103,7 @@ pub enum Overlay {
 pub enum Connect {
     /// "Add an account": the channel list.
     Pick,
-    /// "Connect from Google": Gmail and Google Messages (which carries Google Fi texts) under one sign-in.
-    Google { mail: bool, messages: bool },
-    /// "Waiting for Google": finish in the browser.
+    /// "Waiting for …": finish in the browser.
     Waiting { who: String },
     /// "Before you connect Discord".
     DiscordRisk,
@@ -222,10 +220,6 @@ pub struct State {
     pub key_field: TextEdit,
     /// The key sheet is answering a sign-in that asked for it, not starting an AI one.
     pub key_answers_login: bool,
-    /// Sign-ins still to run after this one ("Connect from Google" with more than one picked).
-    pub login_queue: Vec<Channel>,
-    /// What this round of sign-ins has connected so far, for the "Connected" sheet.
-    pub login_done: Vec<Channel>,
     pub theme: ThemePref,
     /// Notifications are held: the hold bar's words.
     pub hold: Option<String>,
@@ -282,8 +276,6 @@ impl State {
             palette_sel: 0,
             key_field: TextEdit::default(),
             key_answers_login: false,
-            login_queue: Vec::new(),
-            login_done: Vec::new(),
             theme: ThemePref::System,
             hold: None,
             dismissed: BTreeSet::new(),
@@ -831,8 +823,6 @@ impl State {
             self.cmd(live::Cmd::CancelLogin);
         }
         self.key_answers_login = false;
-        self.login_queue.clear();
-        self.login_done.clear();
         self.overlay = None;
         if self.selected.is_some() {
             tx.focus("composer", false);
@@ -851,27 +841,23 @@ impl State {
 
     /// Picked a channel in the connect list (or first run).
     pub fn pick(&mut self, c: Channel, tx: &mut Tx) {
-        self.overlay = Some(Overlay::Connect(match c {
-            Channel::Email | Channel::GoogleMessages | Channel::GoogleFi => Connect::Google {
-                mail: c == Channel::Email,
-                messages: c != Channel::Email,
-            },
-            Channel::Discord => Connect::DiscordRisk,
+        match c {
+            Channel::Email => self.begin_login(Channel::Email, None, tx),
+            Channel::GoogleMessages | Channel::GoogleFi => self.begin_login(Channel::GoogleMessages, None, tx),
+            Channel::Discord => self.overlay = Some(Overlay::Connect(Connect::DiscordRisk)),
             Channel::Ai => {
                 self.key_answers_login = false;
-                ai_key()
+                self.overlay = Some(Overlay::Connect(ai_key()));
             }
-            Channel::Other => {
-                self.begin_login(Channel::Other, None, tx);
-                return;
-            }
-        }));
+            Channel::Other => self.begin_login(Channel::Other, None, tx),
+        }
     }
 
     /// Signs an account in again: the same flow, straight to its sign-in.
     pub fn sign_in(&mut self, c: Channel, tx: &mut Tx) {
         match c {
             Channel::Email => self.begin_login(Channel::Email, None, tx),
+            Channel::GoogleMessages | Channel::GoogleFi => self.begin_login(Channel::GoogleMessages, None, tx),
             Channel::Discord => self.begin_login(Channel::Discord, None, tx),
             other => self.pick(other, tx),
         }
@@ -896,36 +882,13 @@ impl State {
         }
     }
 
-    /// "Continue with Google": runs one sign-in per thing picked, Gmail first. Google
-    /// Messages and Google Fi share one pairing (Fi texts come through Google Messages).
-    pub fn continue_google(&mut self, mail: bool, messages: bool, fi: bool, tx: &mut Tx) {
-        let mut plan = Vec::new();
-        if mail {
-            plan.push(Channel::Email);
-        }
-        if messages || fi {
-            plan.push(Channel::GoogleMessages);
-        }
-        if fi {
-            // Not a sign-in of its own: marks the Messages pairing as carrying Fi too.
-            plan.push(Channel::GoogleFi);
-        }
-        if plan.is_empty() {
-            return;
-        }
-        let first = plan.remove(0);
-        self.login_done.clear();
-        self.login_queue = plan;
-        self.begin_login(first, None, tx);
-    }
-
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
         let step = match (c, variant) {
-            (Channel::Email, _) => Connect::Waiting { who: "Google".into() },
+            (Channel::Email, _) => Connect::Waiting { who: "Gmail".into() },
             (Channel::Discord, _) => Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c },
             (Channel::GoogleMessages | Channel::GoogleFi, _) => {
-                Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c }
+                Connect::Waiting { who: "Google Messages".into() }
             }
             (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
             (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini".into() },
@@ -1413,8 +1376,8 @@ impl State {
             Slash::ToggleShowText => self.prefs.show_text = !self.prefs.show_text,
             Slash::ToggleCatchUp => self.prefs.catch_up = !self.prefs.catch_up,
             Slash::ToggleOpenAtLogin => self.prefs.open_at_login = !self.prefs.open_at_login,
-            Slash::Connect(Channel::Email, None) => self.continue_google(true, false, false, tx),
-            Slash::Connect(Channel::GoogleMessages, None) => self.continue_google(false, true, false, tx),
+            Slash::Connect(Channel::Email, None) => self.begin_login(Channel::Email, None, tx),
+            Slash::Connect(Channel::GoogleMessages, None) => self.begin_login(Channel::GoogleMessages, None, tx),
             Slash::Connect(Channel::Discord, None) => self.pick(Channel::Discord, tx),
             Slash::Connect(Channel::Ai, None) => self.pick(Channel::Ai, tx),
             Slash::Connect(ch, variant) => self.begin_login(ch, variant, tx),
@@ -1597,27 +1560,8 @@ impl State {
                         self.key_answers_login = true;
                         Some(Connect::Key { label, hint })
                     }
-                    L::Done(acct) => {
-                        let ch = if acct.channel == Channel::GoogleMessages && self.login_queue.contains(&Channel::GoogleFi) {
-                            self.login_queue.retain(|c| *c != Channel::GoogleFi);
-                            self.login_done.push(Channel::GoogleMessages);
-                            Channel::GoogleFi
-                        } else {
-                            acct.channel
-                        };
-                        self.login_done.push(ch);
-                        if let Some(c) = (!self.login_queue.is_empty()).then(|| self.login_queue.remove(0)) {
-                            self.begin_login(c, None, tx);
-                            return;
-                        }
-                        let done = std::mem::take(&mut self.login_done);
-                        Some(connected_sheet(&done))
-                    }
-                    L::Failed { reason } => {
-                        self.login_queue.clear();
-                        self.login_done.clear();
-                        Some(Connect::Failed { reason })
-                    }
+                    L::Done(acct) => Some(connected_sheet(&[acct.channel])),
+                    L::Failed { reason } => Some(Connect::Failed { reason }),
                 };
                 self.overlay = next.map(Overlay::Connect);
             }
@@ -1746,8 +1690,7 @@ pub fn app_spec() -> AppSpec<State> {
                 s.expanded = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone());
             }),
             ("connect", |s| s.overlay = Some(Overlay::Connect(Connect::Pick))),
-            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true }))),
-            ("waiting", |s| s.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }))),
+            ("waiting", |s| s.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Gmail".into() }))),
             ("discord-risk", |s| s.overlay = Some(Overlay::Connect(Connect::DiscordRisk))),
             ("qr", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Qr { data: "https://discord.com/ra/abcdefghijklmnop".into(), channel: Channel::Discord }))

@@ -564,7 +564,6 @@ pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
         Overlay::Remove(_) => "remove",
         Overlay::Connect(c) => match c {
             Connect::Pick => "pick",
-            Connect::Google { .. } => "google",
             Connect::Waiting { .. } => "waiting",
             Connect::DiscordRisk => "discord-risk",
             Connect::Qr { .. } => "qr",
@@ -1053,34 +1052,6 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
     let cancel = || button("connect/cancel", "Cancel", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx));
     match step {
         Connect::Pick => sheet("connect", "Add an account", t).child(channel_list(t, "connect").mt(4.0)),
-        Connect::Google { mail, messages } => {
-            let toggle = |key: &'static str, label: &'static str, on: bool, f: fn(&mut bool, &mut bool)| {
-                row()
-                    .w_full()
-                    .h(40.0)
-                    .gap(12.0)
-                    .center_y()
-                    .child(text(label).font(ty::UI).color(t.ink).grow(1.0))
-                    .child(switch(key, label, on, t).on_press(move |s: &mut State| {
-                        if let Some(Overlay::Connect(Connect::Google { mail, messages })) = &mut s.overlay {
-                            f(mail, messages);
-                        }
-                    }))
-            };
-            let (m, g) = (*mail, *messages);
-            sheet("connect", "Connect from Google", t)
-                .child(words("One Google sign-in, then pick what Shhh reads.", t))
-                .child(
-                    col()
-                        .w_full()
-                        .child(toggle("google/mail", "Gmail", m, |a, _| *a = !*a))
-                        .child(toggle("google/messages", "Texts (Google Messages and Fi)", g, |_, b| *b = !*b)),
-                )
-                .child(actions().child(cancel()).child(
-                    button("connect/go", "Continue with Google", Kind::Primary, t)
-                        .on_press(move |s: &mut State, tx: &mut Tx| s.continue_google(m, g, false, tx)),
-                ))
-        }
         Connect::Waiting { who } => sheet("connect", "Finish in your browser", t)
             .child(row().gap(10.0).center_y().child(waiting_dots(t)).child(text(format!("Waiting for {who}")).font(ty::SM_500).color(t.ink2)))
             .child(words(&format!("If you're already signed in to {who} in your browser, this takes a moment. Otherwise finish signing in there; this closes by itself."), t))

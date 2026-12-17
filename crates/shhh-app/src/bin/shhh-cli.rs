@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use shhh_app::ops::{self, Ops};
 use shhh_app::{backend, logs, mcp};
 use shhh_core::{LoginInput, LoginStep, relative_label};
@@ -130,6 +130,13 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.
     let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");
+    if live && cmd != "mcp" && !json && let Some(p) = shhh_app::presence::read(&backend::data_dir()) {
+        eprintln!(
+            "note: the Shhh app is open (pid {}), so this connects a second copy of your accounts; \
+             quit the app first if a network complains about two sessions",
+            p.pid
+        );
+    }
     let engine = backend::start(live).await.map_err(|e| e.to_string())?;
     if !json && cmd != "mcp" && !backend::KeychainSecrets::default().is_persistent() {
         eprintln!("note: no system keychain here, so sign-ins last only for this run");
@@ -319,6 +326,7 @@ fn print_human(cmd: &str, out: &Value) {
     match cmd {
         "status" => {
             println!("data: {}", s(out, "data_dir"));
+            println!("{}", app_line(&out["app"]));
             let accounts = out["accounts"].as_array().cloned().unwrap_or_default();
             if accounts.is_empty() {
                 println!("No accounts yet. Try: shhh-cli add sandbox   (or gmail, discord, messages, claude)");
@@ -347,6 +355,9 @@ fn print_human(cmd: &str, out: &Value) {
             }
         }
         "accounts" => {
+            if shhh_app::presence::read(&backend::data_dir()).is_none() {
+                println!("{}", app_line(&json!({"running": false})));
+            }
             for a in out.as_array().into_iter().flatten() {
                 println!("{:<34} {:<10} {:<28} {}", s(a, "id"), s(a, "channel"), s(a, "handle"), s(a, "state"));
             }
@@ -403,6 +414,15 @@ fn print_human(cmd: &str, out: &Value) {
         "chat" => println!("{}: {}\n\n(thread {})", s(out, "from"), s(out, "reply"), s(out, "thread")),
         "older" => println!("{}", if out["more"].as_bool() == Some(true) { "Loaded; there's more." } else { "Loaded; that's everything." }),
         _ => println!("{}", serde_json::to_string_pretty(out).unwrap_or_default()),
+    }
+}
+
+/// Who the account states below come from.
+fn app_line(app: &Value) -> String {
+    match (app["running"].as_bool(), s(app, "by")) {
+        (Some(true), "app") => format!("app: open (pid {}, Shhh {}), states are live", app["pid"], s(app, "version")),
+        (Some(true), _) => "app: not open; this command is running the accounts itself".into(),
+        _ => "app: not open, so nothing is connected (open Shhh, or run `shhh-cli sync`)".into(),
     }
 }
 

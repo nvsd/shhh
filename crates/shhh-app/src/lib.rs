@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod mini;
 pub mod model;
 pub mod ops;
+pub mod presence;
 pub mod sample;
 pub mod sandbox;
 pub mod ui;

@@ -125,6 +125,8 @@ struct Inner {
     secrets: Arc<dyn SecretStore>,
     outbox_wake: Notify,
     background: Mutex<Vec<JoinHandle<()>>>,
+    /// This process started every saved account, so the states in the store are its own.
+    autostart: bool,
 }
 
 /// A cheap, cloneable handle to the running engine.
@@ -168,6 +170,7 @@ impl Engine {
             secrets: cfg.secrets,
             outbox_wake: Notify::new(),
             background: Mutex::new(Vec::new()),
+            autostart: cfg.autostart,
         });
         let handle = EngineHandle { inner };
 
@@ -181,11 +184,15 @@ impl Engine {
         let outbox = tokio::spawn(outbox_loop(Arc::downgrade(&handle.inner)));
         handle.inner.background.lock().unwrap().push(outbox);
 
-        // Statuses from the last run are stale until each connector says otherwise.
+        // Statuses from the last run are stale until each connector says otherwise. Only the
+        // process that runs the accounts resets them: a reader (shhh-cli status, while the app is
+        // open) would otherwise overwrite the app's live states in the shared database.
         let accounts = handle.accounts().await?;
-        for a in &accounts {
-            if !matches!(a.state, AccountState::NeedsSignIn(_)) {
-                handle.set_state(&a.id, AccountState::Offline).await?;
+        if cfg.autostart {
+            for a in &accounts {
+                if !matches!(a.state, AccountState::NeedsSignIn(_)) {
+                    handle.set_state(&a.id, AccountState::Offline).await?;
+                }
             }
         }
         if cfg.autostart {
@@ -344,6 +351,12 @@ impl EngineHandle {
     }
 
     /// Every batch of changes, as it commits. Slow receivers skip ahead (`Lagged`): re-read.
+    /// Whether this engine started every saved account (so the stored states are its own),
+    /// rather than only reading the database another process may be running.
+    pub fn runs_accounts(&self) -> bool {
+        self.inner.autostart
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Changes>> {
         self.inner.changes.subscribe()
     }

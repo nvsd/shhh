@@ -182,6 +182,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     };
     // Agents (shhh-cli mcp) drive this engine through a socket while the window is open.
     crate::mcp::listen(crate::ops::Ops::new(engine.clone()));
+    // Tells shhh-cli the app is open, so it reports these accounts' states as live.
+    let _presence = crate::presence::announce(&crate::backend::data_dir());
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;

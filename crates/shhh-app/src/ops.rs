@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shhh_ai::Provider;
 use shhh_core::model::MessageStatus;
-use shhh_core::{Account, AccountId, Channel, Event, LoginStep, MessageId, ThreadId, ThreadKind};
+use shhh_core::{Account, AccountId, AccountState, Channel, Event, LoginStep, MessageId, ThreadId, ThreadKind};
 use shhh_index::{
     HybridIndex, IndexedDoc, MiniPalette, PaletteItem, PaletteKind, SalienceHeap, SearchFilter,
     SpeculativeDraftRing, rrf_fuse,
@@ -129,11 +129,39 @@ impl Ops {
             );
         }
     }
+    /// Accounts as the person would see them right now. When this process only reads the
+    /// database, the states come from whoever runs the accounts: the open app, or nobody.
+    async fn current_accounts(&self) -> Result<(Vec<Account>, Value), String> {
+        let mut accounts = self.engine.accounts().await.map_err(err)?;
+        if self.engine.runs_accounts() {
+            return Ok((accounts, json!({"running": true, "by": "this process"})));
+        }
+        let dir = crate::backend::data_dir();
+        if let Some(p) = crate::presence::read(&dir) {
+            return Ok((
+                accounts,
+                json!({"running": true, "by": "app", "pid": p.pid, "version": p.version, "since": p.started_at}),
+            ));
+        }
+        // Nothing is connected: states saved by an earlier run don't hold any more.
+        for a in &mut accounts {
+            if !matches!(a.state, AccountState::NeedsSignIn(_)) {
+                a.state = AccountState::Offline;
+            }
+        }
+        Ok((accounts, json!({"running": false})))
+    }
+
     pub async fn status(&self) -> OpResult {
-        let accounts = self.engine.accounts().await.map_err(err)?;
+        let (accounts, app) = self.current_accounts().await?;
         let (stats, outbox) = self
             .engine
-            .query(|s| (s.stats().unwrap_or_default(), s.outbox().unwrap_or_default()))
+            .query(|s| {
+                (
+                    s.stats().unwrap_or_default(),
+                    s.outbox().unwrap_or_default(),
+                )
+            })
             .await;
         let accounts: Vec<Value> = accounts
             .iter()
@@ -153,13 +181,14 @@ impl Ops {
             .collect();
         Ok(json!({
             "data_dir": crate::backend::data_dir().display().to_string(),
+            "app": app,
             "accounts": accounts,
             "outbox": outbox,
         }))
     }
 
     pub async fn accounts(&self) -> OpResult {
-        let list = self.engine.accounts().await.map_err(err)?;
+        let (list, _) = self.current_accounts().await?;
         Ok(json!(list.iter().map(account_json).collect::<Vec<_>>()))
     }
 
@@ -531,35 +560,108 @@ impl Ops {
     pub async fn doctor(&self) -> OpResult {
         let keychain = crate::backend::KeychainSecrets::default();
         let google = shhh_sync::oauth::google(&[]).is_some();
-        let helper = shhh_gm::helper::locate();
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(6)).build().map_err(err)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .map_err(err)?;
         let mut reach = serde_json::Map::new();
         for (name, url) in [
             ("google_oauth", "https://oauth2.googleapis.com/"),
             ("gmail_api", "https://gmail.googleapis.com/"),
-            ("gmail_imap", "https://imap.gmail.com/"),
-            ("google_messages", "https://instantmessaging-pa.googleapis.com/"),
+            (
+                "google_messages",
+                "https://instantmessaging-pa.googleapis.com/",
+            ),
             ("discord", "https://discord.com/api/v9/gateway"),
             ("anthropic", "https://api.anthropic.com/"),
             ("openai", "https://api.openai.com/"),
             ("gemini", "https://generativelanguage.googleapis.com/"),
         ] {
             let r = http.get(url).send().await;
-            reach.insert(name.into(), json!(match r {
-                Ok(resp) => format!("ok ({})", resp.status().as_u16()),
-                Err(e) => format!("unreachable: {}", short_error(&e)),
-            }));
+            reach.insert(
+                name.into(),
+                json!(match r {
+                    Ok(resp) => format!("ok ({})", resp.status().as_u16()),
+                    Err(e) => format!("unreachable: {}", short_error(&e)),
+                }),
+            );
         }
-        let accounts = self.engine.accounts().await.map_err(err)?;
+        // IMAP isn't HTTP: it listens on 993 only, so an HTTPS request to the host times out.
+        reach.insert(
+            "gmail_imap".into(),
+            json!(tcp_probe("imap.gmail.com", 993).await),
+        );
+        let (accounts, app) = self.current_accounts().await?;
         Ok(json!({
             "data_dir": crate::backend::data_dir().display().to_string(),
+            "app": app,
             "keychain": if keychain.is_persistent() { "system keychain" } else { "none: secrets last for this run only, database unencrypted" },
             "google_sign_in": if google { "configured" } else { "missing: you'll be asked for your own Google OAuth client the first time you add Gmail" },
             "gemini_google_project": shhh_sync::oauth::google_project(),
-            "google_messages_helper": helper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing: install Go and rebuild, or set SHHH_GM_BIN".into()),
+            "google_messages_helper": helper_report(),
             "network": reach,
             "accounts_needing_attention": accounts.iter().filter(|a| a.state.detail().is_some()).map(account_json).collect::<Vec<_>>(),
         }))
+    }
+}
+
+/// Whether a TCP connection opens, for services that don't speak HTTP.
+async fn tcp_probe(host: &str, port: u16) -> String {
+    match tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => format!("ok (port {port} open)"),
+        Ok(Err(e)) => format!("unreachable: {e}"),
+        Err(_) => "unreachable: timed out".into(),
+    }
+}
+
+/// Where the Google Messages helper is, checked: the app's own when it's open (its bundle can
+/// hold a helper the CLI can't see), else what this process would start.
+fn helper_report() -> Value {
+    let app = crate::presence::read(&crate::backend::data_dir()).and_then(|p| p.gm_helper);
+    let check = |p: &std::path::Path| -> Result<(), &'static str> {
+        let meta = std::fs::metadata(p).map_err(|_| "no file there")?;
+        if !meta.is_file() {
+            return Err("not a file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Err("not executable");
+            }
+        }
+        Ok(())
+    };
+    let mine = match std::env::var_os("SHHH_GM_BIN") {
+        Some(p) => {
+            let p = std::path::PathBuf::from(p);
+            match check(&p) {
+                Ok(()) => format!("{} (from SHHH_GM_BIN)", p.display()),
+                Err(why) => format!("broken: SHHH_GM_BIN is {}, {why}", p.display()),
+            }
+        }
+        None => match shhh_gm::helper::locate() {
+            Some(p) => match check(&p) {
+                Ok(()) => p.display().to_string(),
+                Err(why) => format!("broken: {}, {why}", p.display()),
+            },
+            None => "missing: install Go and rebuild, or set SHHH_GM_BIN".into(),
+        },
+    };
+    match app {
+        Some(a) => {
+            let a = match check(std::path::Path::new(&a)) {
+                Ok(()) => a,
+                Err(why) => format!("broken: {a}, {why}"),
+            };
+            json!({"app": a, "cli": mine})
+        }
+        None => json!(mine),
     }
 }
 

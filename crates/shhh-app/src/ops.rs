@@ -61,6 +61,7 @@ pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
         "chatgpt" | "openai" => (Channel::Ai, Some("openai")),
         "claude-code" | "claudecode" | "cc" => (Channel::Ai, Some("claude-code")),
         "codex" => (Channel::Ai, Some("codex")),
+        "antigravity" | "agy" => (Channel::Ai, Some("antigravity")),
         "chatgpt-web" | "chatgpt-history" => (Channel::Ai, Some("chatgpt-web")),
         "claude-projects" | "claude_projects" | "projects" => {
             (Channel::Ai, Some("claude-projects"))

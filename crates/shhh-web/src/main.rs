@@ -102,6 +102,13 @@ mod real {
         have.trim_start_matches('.').eq_ignore_ascii_case(want.trim_start_matches('.'))
     }
 
+    fn name_matches(have: &str, want: &str) -> bool {
+        match want.strip_suffix('*') {
+            Some(prefix) => have.starts_with(prefix),
+            None => have == want,
+        }
+    }
+
     /// Runs `js` (an expression, maybe a promise) and posts its result back over IPC.
     fn wrap(js: &str) -> String {
         format!(
@@ -249,14 +256,21 @@ mod real {
                         }
                         let Ok(all) = webview.cookies() else { return };
                         let mut found = Map::new();
+                        let mut ok = true;
                         for w in wanted {
-                            if let Some(c) = all.iter().find(|c| {
-                                c.name() == w.name && domain_matches(c.domain().unwrap_or_default(), &w.domain)
+                            let mut hit = false;
+                            for c in all.iter().filter(|c| {
+                                name_matches(c.name(), &w.name)
+                                    && domain_matches(c.domain().unwrap_or_default(), &w.domain)
                             }) {
-                                found.insert(w.name.clone(), Value::String(c.value().to_owned()));
+                                found.insert(c.name().to_owned(), Value::String(c.value().to_owned()));
+                                hit = true;
+                            }
+                            if w.required && !hit {
+                                ok = false;
                             }
                         }
-                        if wanted.iter().all(|w| !w.required || found.contains_key(&w.name)) {
+                        if ok {
                             job = None;
                             window.set_visible(false);
                             reply(json!({"cookies": found}));

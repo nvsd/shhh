@@ -226,7 +226,7 @@ impl Brand {
                     Brand::Claude
                 } else if who.contains("codex") || who.contains("openai") || who.contains("chatgpt") || who.contains("gpt") {
                     Brand::OpenAi
-                } else if who.contains("gemini") || who.contains("google") {
+                } else if who.contains("gemini") || who.contains("google") || who.contains("antigravity") {
                     Brand::Gemini
                 } else {
                     Brand::Ai

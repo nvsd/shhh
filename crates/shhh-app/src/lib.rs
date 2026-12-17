@@ -1292,6 +1292,7 @@ impl State {
         push(0.1, "connect:chatgpt".into(), "Connect ChatGPT".into(), "Bring in your chatgpt.com chats".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("chatgpt-web")));
         push(0.1, "connect:claude-code".into(), "Connect Claude Code".into(), "Local Claude Code sessions on this Mac".into(), "", None, Some(Brand::Claude), Slash::Connect(Channel::Ai, Some("claude-code")));
         push(0.1, "connect:codex".into(), "Connect Codex".into(), "Local Codex sessions on this Mac".into(), "", None, Some(Brand::OpenAi), Slash::Connect(Channel::Ai, Some("codex")));
+        push(0.1, "connect:antigravity".into(), "Connect Antigravity".into(), "Local Antigravity sessions on this Mac".into(), "", None, Some(Brand::Gemini), Slash::Connect(Channel::Ai, Some("antigravity")));
         push(0.1, "connect:ai-key".into(), "Connect AI with API key".into(), "Paste a Claude, OpenAI or Gemini API key".into(), "", Some(Glyph::Plus), None, Slash::Connect(Channel::Ai, None));
 
         // Per-account actions (previously unfolded inside Settings → Accounts).

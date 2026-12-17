@@ -39,15 +39,17 @@ const STARTUP_DELAY: Duration = Duration::from_secs(2);
 pub enum Agent {
     ClaudeCode,
     Codex,
+    Antigravity,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 2] = [Agent::ClaudeCode, Agent::Codex];
+    pub const ALL: [Agent; 3] = [Agent::ClaudeCode, Agent::Codex, Agent::Antigravity];
 
     pub fn key(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "claude-code",
             Agent::Codex => "codex",
+            Agent::Antigravity => "antigravity",
         }
     }
 
@@ -55,7 +57,7 @@ impl Agent {
         Agent::ALL.into_iter().find(|a| a.key() == k)
     }
 
-    /// The agent an AI account id names (`ai:claude-code`, `ai:codex`).
+    /// The agent an AI account id names (`ai:claude-code`, `ai:codex`, `ai:antigravity`).
     pub fn from_account(id: &shhh_core::AccountId) -> Option<Agent> {
         (id.channel() == Some(Channel::Ai)).then(|| Agent::from_key(id.who())).flatten()
     }
@@ -64,15 +66,17 @@ impl Agent {
         match self {
             Agent::ClaudeCode => "Claude Code",
             Agent::Codex => "Codex",
+            Agent::Antigravity => "Antigravity",
         }
     }
 
-    /// Where the agent keeps its transcripts. `SHHH_CLAUDE_PROJECTS` / `SHHH_CODEX_SESSIONS`
-    /// point elsewhere (tests).
+    /// Where the agent keeps its transcripts. `SHHH_CLAUDE_PROJECTS` / `SHHH_CODEX_SESSIONS` /
+    /// `SHHH_ANTIGRAVITY_BRAIN` point elsewhere (tests).
     pub fn root(self) -> Option<PathBuf> {
         let (var, rel) = match self {
             Agent::ClaudeCode => ("SHHH_CLAUDE_PROJECTS", ".claude/projects"),
             Agent::Codex => ("SHHH_CODEX_SESSIONS", ".codex/sessions"),
+            Agent::Antigravity => ("SHHH_ANTIGRAVITY_BRAIN", ".gemini/antigravity/brain"),
         };
         if let Some(p) = std::env::var_os(var) {
             return Some(PathBuf::from(p));
@@ -91,6 +95,7 @@ impl Agent {
         match self {
             Agent::ClaudeCode => ("claude", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
             Agent::Codex => ("codex", vec!["exec".into(), "resume".into(), id.into(), text.into()]),
+            Agent::Antigravity => ("agy", vec!["chat".into(), "--conversation".into(), id.into(), text.into()]),
         }
     }
 }
@@ -211,6 +216,7 @@ impl Session {
             let entry = match agent {
                 Agent::ClaudeCode => self.claude_line(&v),
                 Agent::Codex => self.codex_line(&v),
+                Agent::Antigravity => self.antigravity_line(&v),
             };
             let tools = std::mem::take(&mut self.tools);
             for e in entry.into_iter().chain(tools) {
@@ -350,6 +356,56 @@ impl Session {
             .rev()
             .take_while(|e| e.from_me == from_me)
             .any(|e| e.text.trim() == text.trim())
+    }
+
+    fn antigravity_line(&mut self, v: &Value) -> Option<Entry> {
+        let at = v["created_at"].as_str().and_then(iso_time);
+        if let Some(t) = at {
+            self.last_at = self.last_at.max(t);
+        }
+        let id = v["step_index"]
+            .as_u64()
+            .map(|n| format!("{}:{n}", self.id))
+            .unwrap_or_else(|| self.line_id());
+        match v["type"].as_str().unwrap_or_default() {
+            "USER_INPUT" => {
+                if v["source"].as_str() != Some("USER_EXPLICIT") {
+                    return None;
+                }
+                self.mid_turn = true;
+                let raw = v["content"].as_str().unwrap_or_default();
+                let text = extract_tag(raw, "USER_REQUEST")
+                    .unwrap_or_else(|| spoken(raw));
+                let text = text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: true, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            "PLANNER_RESPONSE" => {
+                let calls = v["tool_calls"].as_array();
+                let has_calls = calls.is_some_and(|a| !a.is_empty());
+                self.mid_turn = has_calls;
+                if let Some(arr) = calls {
+                    for (idx, tc) in arr.iter().enumerate() {
+                        let name = tc["name"].as_str().unwrap_or("tool");
+                        let (verb, detail) = antigravity_tool(name, &tc["args"], self.cwd.as_deref());
+                        self.tools.push(Entry {
+                            id: format!("{id}:t{idx}"),
+                            from_me: false,
+                            text: tool_body(&verb, &detail, ""),
+                            at: at.unwrap_or(self.last_at),
+                        });
+                    }
+                }
+                let text = v["content"].as_str().unwrap_or_default().trim();
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            _ => None,
+        }
     }
 
     fn codex_line(&mut self, v: &Value) -> Option<Entry> {
@@ -630,6 +686,41 @@ fn claude_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String)
         _ => {
             let first = input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
             (name.replace('_', " "), first.to_owned())
+        }
+    }
+}
+
+/// Extracts `<TAG>...</TAG>` body from an Antigravity user prompt.
+fn extract_tag(raw: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = raw.find(&open)? + open.len();
+    let end = raw[start..].find(&close)?;
+    Some(raw[start..start + end].trim().to_owned())
+}
+
+/// What an Antigravity tool call did, in a word, and on what.
+fn antigravity_tool(name: &str, args: &Value, cwd: Option<&str>) -> (String, String) {
+    let s = |k: &str| {
+        args[k]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('"')
+            .to_owned()
+    };
+    let path = |k: &str| short_path(&s(k), cwd);
+    match name {
+        "run_command" => ("Ran".into(), s("CommandLine")),
+        "read_file" => ("Read".into(), path("Path")),
+        "edit_file" => ("Edited".into(), path("Path")),
+        "write_file" => ("Wrote".into(), path("Path")),
+        "search_web" => ("Searched the web".into(), s("query")),
+        "invoke_subagent" => ("Started an agent".into(), s("Role")),
+        "update_focus" | "update_steps" => ("Updated status".into(), s("focus")),
+        _ => {
+            let first = args.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
+            (name.replace('_', " "), first.trim_matches('"').to_owned())
         }
     }
 }
@@ -933,10 +1024,32 @@ impl AgentConnector {
             }
         }
         let mut out = Vec::new();
+        if self.agent == Agent::Antigravity {
+            // Antigravity: brain/<uuid>/.system_generated/logs/transcript.jsonl
+            if let Ok(rd) = std::fs::read_dir(&self.root) {
+                for e in rd.flatten() {
+                    let p = e.path().join(".system_generated/logs/transcript.jsonl");
+                    if let Ok(md) = std::fs::metadata(&p)
+                        && md.is_file()
+                    {
+                        let m = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        out.push((p, m));
+                    }
+                }
+            }
+            out.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+            return out;
+        }
         // Claude Code: projects/<dir>/<session>.jsonl. Codex: sessions/YYYY/MM/DD/rollout-*.jsonl.
         let depth = match self.agent {
             Agent::ClaudeCode => 1,
             Agent::Codex => 3,
+            Agent::Antigravity => 0,
         };
         walk(&self.root, depth, &mut out);
         out.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
@@ -982,8 +1095,9 @@ impl AgentConnector {
                 }
 
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
+                let sid = session_id_for(self.agent, &path);
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
-                    session: Session::new(stem_id(&path)),
+                    session: Session::new(sid.clone()),
                     path: path.clone(),
                     modified,
                 });
@@ -991,7 +1105,7 @@ impl AgentConnector {
                 let mut fresh = Vec::new();
                 if len < t.session.offset {
                     // Rewritten from the start: read it again.
-                    t.session = Session::new(stem_id(&path));
+                    t.session = Session::new(sid);
                 }
                 if t.session.offset == 0 && len > TAIL_BYTES + HEAD_BYTES {
                     fresh = t.session.read_tail(self.agent, &t.path, len);
@@ -1083,6 +1197,16 @@ impl AgentConnector {
             .find(|t| t.session.id == thread)
             .and_then(|t| t.session.cwd.clone())
     }
+}
+
+fn session_id_for(agent: Agent, path: &Path) -> String {
+    if agent == Agent::Antigravity {
+        // .../<uuid>/.system_generated/logs/transcript.jsonl -> <uuid>
+        if let Some(id) = path.ancestors().nth(3).and_then(|p| p.file_name()).and_then(|s| s.to_str()) {
+            return id.to_owned();
+        }
+    }
+    stem_id(path)
 }
 
 fn stem_id(path: &Path) -> String {

@@ -19,6 +19,8 @@ pub enum Glyph {
     Call,
     Check,
     Chevron,
+    /// Points right: a folded group that opens.
+    Fold,
     Copy,
     Dot,
     Down,
@@ -75,6 +77,7 @@ lucide!(G16_BACK, G12_BACK, "back", "M15 18l-6-6 6-6");
 lucide!(G16_CALL, G12_CALL, "call", "M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384");
 lucide!(G16_CHECK, G12_CHECK, "check", "M20 6 9 17l-5-5");
 lucide!(G16_CHEVRON, G12_CHEVRON, "chevron", "M6 9l6 6 6-6");
+lucide!(G16_FOLD, G12_FOLD, "fold", "M9 18l6-6-6-6");
 lucide!(G16_COPY, G12_COPY, "copy", "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2");
 lucide!(G16_DOT, G12_DOT, "dot", "M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0zM2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z");
 lucide!(G16_DOWN, G12_DOWN, "down", "M12 5v14M19 12l-7 7-7-7");
@@ -120,6 +123,8 @@ impl Glyph {
             (Glyph::Check, true) => &G16_CHECK,
             (Glyph::Check, false) => &G12_CHECK,
             (Glyph::Chevron, true) => &G16_CHEVRON,
+            (Glyph::Fold, true) => &G16_FOLD,
+            (Glyph::Fold, false) => &G12_FOLD,
             (Glyph::Chevron, false) => &G12_CHEVRON,
             (Glyph::Copy, true) => &G16_COPY,
             (Glyph::Copy, false) => &G12_COPY,

@@ -5,6 +5,8 @@
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, Part, ThreadId, ThreadKind};
 use shhh_store::{StoredMessage, ThreadSummary};
 
+pub use shhh_ai::agents::Activity;
+
 /// One row of the conversation list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Convo {
@@ -30,6 +32,8 @@ pub struct Convo {
     pub failed: bool,
     /// Never sent to AI.
     pub private: bool,
+    /// A coding agent's session (Claude Code, Codex): what it is doing now.
+    pub agent: Option<Activity>,
 }
 
 impl Convo {
@@ -46,6 +50,12 @@ impl Convo {
     /// composer names the audience and messages name their sender.
     pub fn is_group(&self) -> bool {
         matches!(self.kind, ThreadKind::Group | ThreadKind::Channel)
+    }
+
+    /// Whether the Inbox (and Unread) show it. Coding sessions live under AI and come to the
+    /// Inbox only while they wait on you, so a busy day of agents doesn't bury people.
+    pub fn in_inbox(&self) -> bool {
+        !self.archived && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
     }
 
     /// Unread and not muted: what the list marks in signal colour.
@@ -66,10 +76,14 @@ impl From<ThreadSummary> for Convo {
             };
             let who = if who.is_empty() { s.title.clone() } else { who };
             (who, s.title.clone(), clean_mail(&s.preview))
+        } else if s.channel == Channel::Discord {
+            (s.title.clone(), String::new(), crate::discord_md::plain(&s.preview))
         } else {
             (s.title.clone(), String::new(), s.preview.clone())
         };
         let group = matches!(s.kind, ThreadKind::Group | ThreadKind::Channel);
+        let agent = (s.channel == Channel::Ai && shhh_ai::agents::Agent::from_key(s.account.who()).is_some())
+            .then(|| Activity::from_subtitle(&s.subtitle).unwrap_or(Activity::Idle));
         Convo {
             id: s.id,
             account: s.account,
@@ -89,6 +103,7 @@ impl From<ThreadSummary> for Convo {
             draft: s.draft.filter(|d| !d.trim().is_empty()),
             failed: s.failed,
             private: false,
+            agent,
         }
     }
 }
@@ -174,6 +189,37 @@ pub enum MsgKind {
     Voicemail(String),
     /// Content Shhh can't show ("Poll"): a one-line placeholder with "Open in Discord".
     Unsupported(String),
+    /// A coding agent's tool call (`shhh_ai::agents::tool_call` reads its text).
+    Tool,
+}
+
+/// An attachment on a message.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct File {
+    pub name: String,
+    pub size: u64,
+    pub image: bool,
+    /// The network's id, to fetch the bytes ("" in the sample inbox).
+    pub remote: String,
+}
+
+impl File {
+    pub fn new(name: &str, size: u64, image: bool) -> File {
+        File { name: name.into(), size, image, remote: String::new() }
+    }
+}
+
+/// A link preview or bot card under a message.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Card {
+    pub url: String,
+    pub title: String,
+    /// Discord markup.
+    pub description: String,
+    pub site: String,
+    pub color: Option<u32>,
+    pub fields: Vec<(String, String)>,
+    pub image: bool,
 }
 
 /// One message in the open conversation.
@@ -192,10 +238,15 @@ pub struct Msg {
     pub quote: Option<String>,
     /// (emoji, count, mine)
     pub reactions: Vec<(String, usize, bool)>,
-    /// (name, size in bytes, is an image)
-    pub files: Vec<(String, u64, bool)>,
+    pub files: Vec<File>,
+    /// Link previews and bot cards (Discord embeds).
+    pub cards: Vec<Card>,
     pub ai: bool,
     pub kind: MsgKind,
+    /// An email's body as structure (paragraphs, lists, quotes, links), when it is mail.
+    pub doc: Option<std::sync::Arc<shhh_gmail::doc::Doc>>,
+    /// The sender's address (email).
+    pub addr: Option<String>,
 }
 
 impl Msg {
@@ -212,8 +263,11 @@ impl Msg {
             quote: None,
             reactions: Vec::new(),
             files: Vec::new(),
+            cards: Vec::new(),
             ai: false,
             kind: MsgKind::Text,
+            doc: None,
+            addr: None,
         }
     }
 
@@ -222,17 +276,41 @@ impl Msg {
     }
 
     pub fn from_stored(m: StoredMessage, all: &[StoredMessage]) -> Msg {
+        let discord = m.thread.split().and_then(|(a, _)| a.channel()) == Some(Channel::Discord);
         let quote = m.reply_to.as_ref().and_then(|r| {
             all.iter().find(|o| &o.remote_id == r).map(|o| {
                 let who = if o.from_me { "You".to_owned() } else { o.sender_name.clone() };
-                format!("{who}: {}", o.text.lines().next().unwrap_or(""))
+                let line = o.text.lines().next().unwrap_or("");
+                let line = if discord { crate::discord_md::plain(line) } else { line.to_owned() };
+                format!("{who}: {line}")
             })
         });
         let files = m
             .parts
             .iter()
             .filter_map(|p| match p {
-                Part::Attachment { name, size, mime, .. } => Some((name.clone(), *size, mime.starts_with("image/"))),
+                Part::Attachment { name, size, mime, remote, .. } => Some(File {
+                    name: name.clone(),
+                    size: *size,
+                    image: mime.starts_with("image/"),
+                    remote: remote.clone(),
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let cards = m
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Embed { url, title, description, site, color, fields, image } => Some(Card {
+                    url: url.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    site: site.clone(),
+                    color: *color,
+                    fields: fields.clone(),
+                    image: *image,
+                }),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -246,6 +324,8 @@ impl Msg {
             .collect::<Vec<_>>()
             .join("\n");
         let text = if text.is_empty() && files.is_empty() { m.text.clone() } else { text };
+        let addr = m.sender.clone().filter(|a| a.contains('@'));
+        let kind = if m.ai && shhh_ai::agents::tool_call(&text).is_some() { MsgKind::Tool } else { MsgKind::Text };
         Msg {
             id: m.id.0,
             local_id: m.local_id,
@@ -258,8 +338,11 @@ impl Msg {
             quote,
             reactions: m.reactions.iter().map(|r| (r.emoji.clone(), r.by.len(), false)).collect(),
             files,
+            cards,
+            kind,
             ai: m.ai,
-            kind: MsgKind::Text,
+            doc: None,
+            addr,
         }
     }
 }
@@ -309,8 +392,8 @@ impl Scope {
 
     pub fn admits(&self, c: &Convo) -> bool {
         match self {
-            Scope::Inbox => !c.archived,
-            Scope::Unread => !c.archived && c.unread > 0,
+            Scope::Inbox => c.in_inbox(),
+            Scope::Unread => c.in_inbox() && c.unread > 0,
             Scope::Channel(ch) => !c.archived && c.channel == *ch,
             Scope::Account(a) => !c.archived && &c.account == a,
             Scope::Archived => c.archived,
@@ -338,9 +421,9 @@ pub const CHANNELS: [Channel; 5] =
 pub fn connect_hint(c: Channel) -> &'static str {
     match c {
         Channel::Email => "Gmail, with Google",
-        Channel::GoogleMessages => "Google, then phone",
+        Channel::GoogleMessages => "Texts, Google Fi too",
         Channel::GoogleFi => "Google sign-in",
-        Channel::Discord => "QR code",
+        Channel::Discord => "Your browser session",
         Channel::Ai => "Sign in, or an API key",
         Channel::Other => "Test network",
     }
@@ -359,6 +442,34 @@ pub fn recipients(c: &Convo) -> (String, usize) {
         .unwrap_or(0);
     let first = if c.is_email() && !c.title.is_empty() { c.title.clone() } else { c.subtitle.clone() };
     (first, others)
+}
+
+/// Whether an address is a robot's that nobody reads: "no-reply@", "donotreply@", or the
+/// automated senders shops use for receipts and tracking ("auto-confirm@amazon.com").
+pub fn is_no_reply(addr: &str) -> bool {
+    let Some((local, _)) = addr.trim().rsplit_once('@') else { return false };
+    let l: String = local.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    l.contains("noreply")
+        || l.contains("donotreply")
+        || l.contains("dontreply")
+        || matches!(
+            l.as_str(),
+            "autoconfirm" | "shipmenttracking" | "orderupdate" | "mailerdaemon" | "postmaster" | "bounce" | "bounces"
+        )
+}
+
+impl Convo {
+    /// An email thread whose only other side is a no-reply address, so there is no one to answer.
+    pub fn no_reply(&self) -> bool {
+        if !self.is_email() || self.subtitle.contains(',') {
+            return false;
+        }
+        let (addr, more) = match self.subtitle.rsplit_once(" +") {
+            Some((a, n)) if n.trim().parse::<usize>().is_ok() => (a, true),
+            _ => (self.subtitle.as_str(), false),
+        };
+        !more && is_no_reply(addr)
+    }
 }
 
 /// The empty composer's sentence: the kind of message and who it goes to.
@@ -500,5 +611,101 @@ mod mail_tests {
     fn unsubscribe_link_on_its_own_line_goes() {
         let raw = "Not a fan? Unsubscribe (\nhttps://clicks.example.com/f/a/xyz\n)";
         assert_eq!(clean_mail(raw), "Not a fan? Unsubscribe");
+    }
+}
+
+// ---- starting conversations -----------------------------------------------------------------
+
+/// `q` as one email address (`someone@example.com`), lowercased.
+pub fn as_email(q: &str) -> Option<String> {
+    let q = q.trim().trim_start_matches("mailto:");
+    let (local, domain) = q.split_once('@')?;
+    let ok = !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !q.chars().any(|c| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"'));
+    ok.then(|| q.to_lowercase())
+}
+
+/// `q` as a phone number: what goes to the network (digits, with a leading `+` when typed).
+pub fn as_phone(q: &str) -> Option<String> {
+    let q = q.trim();
+    if q.is_empty() || !q.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.' | ' ')) {
+        return None;
+    }
+    if q.rfind('+').is_some_and(|i| i > 0) {
+        return None;
+    }
+    let digits: String = q.chars().filter(char::is_ascii_digit).collect();
+    (7..=15).contains(&digits.len()).then(|| if q.starts_with('+') { format!("+{digits}") } else { digits })
+}
+
+/// The assistant an AI account starts new chats with, when it can ("Claude").
+pub fn chat_name(account: &AccountId) -> Option<&'static str> {
+    let (_, who) = account.as_str().split_once(':')?;
+    shhh_ai::Provider::from_key(who).map(|p| p.name())
+}
+
+impl Convo {
+    /// A conversation started here, before the backend has it (the sample inbox).
+    pub fn started(id: ThreadId, account: AccountId, channel: Channel, kind: ThreadKind, title: &str, now: u64) -> Convo {
+        Convo {
+            id,
+            account,
+            channel,
+            kind,
+            title: title.to_owned(),
+            subtitle: String::new(),
+            unread: 0,
+            pinned: false,
+            muted: false,
+            archived: false,
+            last_activity: now,
+            preview: String::new(),
+            preview_from_me: false,
+            preview_who: String::new(),
+            subject: String::new(),
+            draft: None,
+            failed: false,
+            private: false,
+            agent: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn reads_addresses_and_numbers() {
+        assert_eq!(as_email(" Ada@Example.com ").as_deref(), Some("ada@example.com"));
+        assert_eq!(as_email("ada@example"), None);
+        assert_eq!(as_email("ada smith@example.com"), None);
+        assert_eq!(as_email("@example.com"), None);
+        assert_eq!(as_phone("(555) 013-2290").as_deref(), Some("5550132290"));
+        assert_eq!(as_phone("+1 555 013 2290").as_deref(), Some("+15550132290"));
+        assert_eq!(as_phone("555"), None);
+        assert_eq!(as_phone("5+55 013 2290"), None);
+        assert_eq!(as_phone("jordan"), None);
+        assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude")), Some("Claude"));
+        assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude-code")), None);
+    }
+}
+
+#[cfg(test)]
+mod no_reply_tests {
+    use super::is_no_reply;
+
+    #[test]
+    fn robots_are_spotted() {
+        for a in ["no-reply@x.com", "noreply@github.com", "do_not_reply@bank.com", "auto-confirm@amazon.com", "shipment-tracking@amazon.com", "notifications-noreply@linkedin.com"] {
+            assert!(is_no_reply(a), "{a}");
+        }
+        for a in ["help@oldesoulbarbershop.com", "priya@example.com", "replies@x.com", "not-an-address"] {
+            assert!(!is_no_reply(a), "{a}");
+        }
     }
 }

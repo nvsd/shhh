@@ -52,6 +52,42 @@ impl SecretStore for KeychainSecrets {
     }
 }
 
+/// Saved logins kept by `shhh-auth`, the long-lived sign-in keeper (macOS): the keychain items
+/// belong to that rarely-rebuilt program, so rebuilding or crashing the app never signs anyone
+/// out or brings up a keychain prompt. Same keychain service and keys as [`KeychainSecrets`],
+/// so nothing moves.
+#[cfg(unix)]
+pub struct KeeperSecrets(shhh_auth::client::Client);
+
+#[cfg(unix)]
+impl SecretStore for KeeperSecrets {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.0.get(key)
+    }
+
+    fn put(&self, key: &str, secret: &[u8]) -> Result<(), String> {
+        self.0.put(key, secret)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+}
+
+/// Where saved logins live: the keeper on macOS when it's there, else the keychain in-process
+/// (`true` when they last beyond this run).
+pub fn secret_store() -> (Arc<dyn SecretStore>, bool) {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("SHHH_NO_AUTH_KEEPER").is_none()
+        && let Some(c) = shhh_auth::client::Client::connect(&data_dir())
+    {
+        return (Arc::new(KeeperSecrets(c)), true);
+    }
+    let k = KeychainSecrets::default();
+    let persistent = k.is_persistent();
+    (Arc::new(k), persistent)
+}
+
 /// Every network Shhh can connect to.
 pub fn registry() -> Registry {
     Registry::new()
@@ -88,13 +124,15 @@ pub fn data_dir() -> PathBuf {
 pub async fn start(autostart: bool) -> Result<EngineHandle, shhh_sync::EngineError> {
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let secrets = KeychainSecrets::default();
+    let (secrets, persistent) = secret_store();
     // The database key lives in the keychain. Without one that persists, an encrypted database
     // couldn't be opened again next time, so it stays plain (dev boxes, CI).
-    let encrypt = secrets.is_persistent();
+    let encrypt = persistent;
+    // The person's own Google client, if they pasted one before.
+    shhh_sync::oauth::use_google_store(secrets.clone());
     let engine = Engine::start(EngineConfig {
         db_path: dir.join(if encrypt { "shhh.db" } else { "shhh-plain.db" }),
-        secrets: Arc::new(secrets),
+        secrets,
         registry: registry(),
         encrypt,
         autostart,
@@ -106,24 +144,45 @@ pub async fn start(autostart: bool) -> Result<EngineHandle, shhh_sync::EngineErr
     Ok(engine)
 }
 
-/// Adds Claude Code and Codex as AI accounts the first time their sessions are found on this
-/// computer: nothing to sign in to. Each is added once; removing it keeps it removed.
+/// Keeps Claude Code and Codex as AI accounts whenever their sessions are on this computer:
+/// nothing to sign in to. Runs on every start, so an agent account that went missing or got
+/// stuck signed out comes back by itself. Only removing it on purpose keeps it away (a
+/// `removed-<key>` marker in the data folder, cleared when it's added again).
 pub async fn add_local_agents(engine: &EngineHandle, dir: &std::path::Path) {
-    let have: Vec<String> = engine
-        .accounts()
-        .await
-        .map(|a| a.into_iter().map(|a| a.id.to_string()).collect())
-        .unwrap_or_default();
+    let have = engine.accounts().await.unwrap_or_default();
     for agent in shhh_ai::agents::Agent::present() {
-        let id = AccountId::new(Channel::Ai, agent.key()).to_string();
-        let marker = dir.join(format!("added-{}", agent.key()));
-        if have.contains(&id) || marker.exists() {
+        // Earlier builds marked "added once" and then never looked again.
+        let _ = std::fs::remove_file(dir.join(format!("added-{}", agent.key())));
+        if dir.join(removed_marker(agent.key())).exists() {
+            continue;
+        }
+        let id = AccountId::new(Channel::Ai, agent.key());
+        if have.iter().any(|a| a.id == id && !matches!(a.state, shhh_core::model::AccountState::NeedsSignIn(_))) {
             continue;
         }
         let Ok(mut flow) = engine.login(Channel::Ai, Some(agent.key())) else { continue };
         if let shhh_core::LoginStep::Done(_) = flow.next(None).await {
-            let _ = std::fs::write(&marker, b"");
             tracing::info!(agent = agent.key(), "added local agent sessions");
         }
+    }
+}
+
+fn removed_marker(key: &str) -> String {
+    format!("removed-{key}")
+}
+
+/// Call when someone removes an account: a removed Claude Code or Codex stays removed.
+pub fn note_removed(id: &AccountId) {
+    if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
+        let _ = std::fs::write(data_dir().join(removed_marker(a.key())), b"");
+    }
+}
+
+/// Call when someone adds an account by hand: Claude Code or Codex comes back on every start.
+pub fn note_added(channel: Channel, variant: Option<&str>) {
+    if channel == Channel::Ai
+        && let Some(a) = variant.and_then(shhh_ai::agents::Agent::from_key)
+    {
+        let _ = std::fs::remove_file(data_dir().join(removed_marker(a.key())));
     }
 }

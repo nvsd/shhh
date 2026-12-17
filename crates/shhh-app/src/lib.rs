@@ -12,22 +12,51 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
-use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, now_unix};
+use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind, now_unix};
 
 pub mod backend;
 pub mod commands;
+pub mod discord_md;
 pub mod live;
 pub mod logs;
 pub mod mcp;
+pub mod menus;
 pub mod mini;
 pub mod model;
 pub mod ops;
+pub mod plain;
+pub mod presence;
+pub mod rank;
 pub mod sample;
 pub mod sandbox;
+pub mod single;
 pub mod tray;
 pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
+
+/// A command `/` runs from the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slash {
+    Summarize,
+    Draft,
+    CatchUp,
+    Hold,
+    Archive,
+    New,
+    Settings,
+}
+
+/// One row of the `/` list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlashItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub sub: &'static str,
+    pub key: &'static str,
+    pub glyph: ui::icons::Glyph,
+    pub cmd: Slash,
+}
 
 use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
 
@@ -58,8 +87,8 @@ pub enum Overlay {
 pub enum Connect {
     /// "Add an account": the channel list.
     Pick,
-    /// "Connect from Google": Gmail, Google Messages and Google Fi under one sign-in.
-    Google { mail: bool, messages: bool, fi: bool },
+    /// "Connect from Google": Gmail and Google Messages (which carries Google Fi texts) under one sign-in.
+    Google { mail: bool, messages: bool },
     /// "Waiting for Google": finish in the browser.
     Waiting { who: String },
     /// "Before you connect Discord".
@@ -72,6 +101,43 @@ pub enum Connect {
     Key { label: String, hint: String },
     /// "Sign-in didn't finish".
     Failed { reason: String },
+    /// "Connected": what was just added, and what happens next.
+    Done { what: Vec<String>, texts: bool, mail: bool },
+}
+
+/// The "Connected" sheet for what a round of sign-ins added.
+pub fn connected_sheet(done: &[Channel]) -> Connect {
+    let mut what: Vec<String> = Vec::new();
+    for c in done {
+        let name = if *c == Channel::Email { "Gmail".to_owned() } else { c.name().to_owned() };
+        if !what.contains(&name) {
+            what.push(name);
+        }
+    }
+    Connect::Done {
+        what,
+        texts: done.iter().any(|c| matches!(c, Channel::GoogleMessages | Channel::GoogleFi)),
+        mail: done.contains(&Channel::Email),
+    }
+}
+
+/// The "Connect AI" card's key field: any provider's key, told apart by its prefix.
+pub fn ai_key() -> Connect {
+    Connect::Key { label: "API key".into(), hint: "Claude, OpenAI or Gemini key".into() }
+}
+
+/// Which AI a pasted API key belongs to, by its prefix: (account key, name to show).
+pub fn key_provider(key: &str) -> Option<(&'static str, &'static str)> {
+    let key = key.trim();
+    if key.starts_with("sk-ant-") {
+        Some(("claude", "Claude"))
+    } else if key.starts_with("sk-") {
+        Some(("openai", "OpenAI"))
+    } else if key.starts_with("AIza") {
+        Some(("gemini", "Gemini"))
+    } else {
+        None
+    }
 }
 
 /// The AI summary block at the top of a conversation.
@@ -151,12 +217,22 @@ impl Prefs {
 pub struct State {
     pub now: u64,
     pub accounts: Vec<AccountView>,
+    /// Accounts seen live in this run: only those can be "reconnecting".
+    pub was_live: BTreeSet<shhh_core::AccountId>,
     pub convos: Vec<Convo>,
     /// Messages of conversations opened so far (all of them, in the sample inbox).
     pub messages: BTreeMap<ThreadId, Vec<Msg>>,
     pub selected: Option<ThreadId>,
+    /// The selected conversation once it counts as read: opened on purpose, or looked at for a
+    /// moment. Passing over a row with J/K, or landing on one after archiving, doesn't count.
+    pub read_here: Option<ThreadId>,
     /// The first message that came in since you last looked: the "New" marker goes above it.
     pub fresh_from: Option<String>,
+    /// Discord messages whose spoilers were pressed open.
+    pub spoilers: std::collections::HashSet<String>,
+    /// Folded things unfolded by a press: tool runs ("g/id"), a tool's output ("o/id") and all
+    /// of it ("f/id").
+    pub unfolded: BTreeSet<String>,
     pub scope: Scope,
     pub scope_open: bool,
     pub searching: bool,
@@ -164,8 +240,12 @@ pub struct State {
     pub hits: Vec<Hit>,
     pub draft: TextEdit,
     pub draft_ai: bool,
+    /// The highlighted row of the `/` command list.
+    pub slash_sel: usize,
     /// The email reply's From, To, Cc, Bcc and Subject are unfolded.
     pub email_open: bool,
+    /// Emails whose quoted history is unfolded, by message id.
+    pub quotes_open: BTreeSet<String>,
     pub overlay: Option<Overlay>,
     /// `false` = thin composer + slide-up drawers (primary mode); `true` = expanded 2-pane view.
     pub expanded_view: bool,
@@ -182,6 +262,12 @@ pub struct State {
     pub palette: TextEdit,
     pub palette_sel: usize,
     pub key_field: TextEdit,
+    /// The key sheet is answering a sign-in that asked for it, not starting an AI one.
+    pub key_answers_login: bool,
+    /// Sign-ins still to run after this one ("Connect from Google" with more than one picked).
+    pub login_queue: Vec<Channel>,
+    /// What this round of sign-ins has connected so far, for the "Connected" sheet.
+    pub login_done: Vec<Channel>,
     pub theme: ThemePref,
     /// Notifications are held: the hold bar's words.
     pub hold: Option<String>,
@@ -211,6 +297,11 @@ pub struct State {
     app_handle: Option<rune::AppHandle<State>>,
     /// Live top bar / menu bar icon when `prefs.run_in_background` is enabled.
     tray: Option<rune::Tray>,
+    /// Photos shown inline, by attachment remote id (`None`: asked for, or couldn't load).
+    pub images: BTreeMap<String, Option<rune::image::Image>>,
+    pub image_cache: Option<rune::ImageCache>,
+    /// What ran from `/` and the palette, and when: ranks them next time.
+    pub usage: rank::Usage,
 }
 
 impl State {
@@ -220,8 +311,12 @@ impl State {
             accounts: Vec::new(),
             convos: Vec::new(),
             messages: BTreeMap::new(),
+            was_live: BTreeSet::new(),
             selected: None,
+            read_here: None,
             fresh_from: None,
+            spoilers: Default::default(),
+            unfolded: BTreeSet::new(),
             scope: Scope::Inbox,
             scope_open: false,
             searching: false,
@@ -229,7 +324,9 @@ impl State {
             hits: Vec::new(),
             draft: TextEdit::default(),
             draft_ai: false,
+            slash_sel: 0,
             email_open: false,
+            quotes_open: BTreeSet::new(),
             overlay: None,
             expanded_view: false,
             drawer_open: false,
@@ -240,6 +337,9 @@ impl State {
             palette: TextEdit::default(),
             palette_sel: 0,
             key_field: TextEdit::default(),
+            key_answers_login: false,
+            login_queue: Vec::new(),
+            login_done: Vec::new(),
             theme: ThemePref::System,
             hold: None,
             dismissed: BTreeSet::new(),
@@ -257,6 +357,9 @@ impl State {
             loading: false,
             app_handle: None,
             tray: None,
+            images: BTreeMap::new(),
+            image_cache: None,
+            usage: rank::Usage::default(),
         }
     }
 
@@ -289,6 +392,7 @@ impl State {
         }
         s.live = Some(bridge);
         s.app_handle = Some(app_handle);
+        s.usage = rank::Usage::load(dir.join("commands.json"));
         s.loading = true;
         s
     }
@@ -387,16 +491,25 @@ impl State {
     /// An account's label where its channel has more than one account ("work"), else empty.
     pub fn account_label(&self, id: &AccountId) -> String {
         let Some(a) = self.account(id) else { return String::new() };
-        let several = self.accounts.iter().filter(|x| x.channel == a.channel).count() > 1;
+        // AI rows carry the provider's logo, which already says which account it is.
+        let several = a.channel != Channel::Ai && self.accounts.iter().filter(|x| x.channel == a.channel).count() > 1;
         if several { a.label.clone() } else { String::new() }
     }
 
     pub fn unread_total(&self) -> u32 {
-        self.convos.iter().filter(|c| !c.archived && !c.muted).map(|c| c.unread.min(99)).sum()
+        self.convos.iter().filter(|c| c.in_inbox() && !c.muted).map(|c| c.unread.min(99)).sum()
     }
 
     pub fn has_ai(&self) -> bool {
         self.accounts.iter().any(|a| a.channel == Channel::Ai)
+    }
+
+    /// An AI that can write: a Claude, OpenAI or Gemini account. Read-only AI accounts
+    /// (Claude Code, Codex, ChatGPT or Gemini history) don't count.
+    pub fn has_model(&self) -> bool {
+        self.accounts
+            .iter()
+            .any(|a| a.channel == Channel::Ai && shhh_ai::providers::Provider::from_key(a.id.who()).is_some())
     }
 
     pub fn first_run(&self) -> bool {
@@ -405,8 +518,18 @@ impl State {
 
     // ---- opening ---------------------------------------------------------------------------
 
-    /// Selects a conversation without UI side effects (scenes and tests use it too).
+    /// Selects a conversation and marks it read (scenes and tests use it too).
     pub fn select(&mut self, id: ThreadId) {
+        self.show(id, true);
+    }
+
+    /// Selects a conversation without marking it read yet: the backend marks it read once it
+    /// has stayed on screen for a moment (see `live::DWELL`).
+    pub fn peek(&mut self, id: ThreadId) {
+        self.show(id, false);
+    }
+
+    fn show(&mut self, id: ThreadId, read: bool) {
         self.save_draft();
         let Some(c) = self.convo(&id).cloned() else { return };
         if self.selected.as_ref() != Some(&id) {
@@ -420,15 +543,21 @@ impl State {
             self.draft_ai = false;
             self.email_open = false;
         }
-        if let Some(c) = self.convo_mut(&id) {
-            c.unread = 0;
+        let already = self.read_here.as_ref() == Some(&id);
+        if read || already {
+            if let Some(c) = self.convo_mut(&id) {
+                c.unread = 0;
+            }
+            self.read_here = Some(id.clone());
+        } else {
+            self.read_here = None;
         }
         self.selected = Some(id.clone());
         self.error = None;
         if !matches!(&self.summary, Some((t, _)) if t == &id) {
             self.summary = None;
         }
-        self.cmd(live::Cmd::Open(id));
+        self.cmd(live::Cmd::Open(id, read && !already));
     }
 
     pub fn open(&mut self, id: ThreadId, tx: &mut Tx) {
@@ -438,7 +567,17 @@ impl State {
         self.ai_answer = None;
         self.status_note = None;
         self.scope_open = false;
-        tx.scroll_to_bottom_instant("conv/scroll");
+        self.scroll_conv(tx);
+    }
+
+    /// Puts a freshly shown conversation at its start: an email at the top, so it reads from
+    /// the greeting rather than the footer; a chat at its latest message.
+    fn scroll_conv(&self, tx: &mut Tx) {
+        if self.current().is_some_and(|c| c.is_email()) {
+            tx.scroll_to_y("conv/scroll", 0.0);
+        } else {
+            tx.scroll_to_bottom_instant("conv/scroll");
+        }
     }
 
     /// Promotes from thin composer + drawers to the expanded 2-pane view, or collapses back,
@@ -531,9 +670,9 @@ impl State {
             None => 0,
         };
         let id = ids[next].clone();
-        self.select(id.clone());
+        self.peek(id.clone());
         tx.scroll_into_view_in("rows/scroll", format!("row/{}", id.as_str()));
-        tx.scroll_to_bottom_instant("conv/scroll");
+        self.scroll_conv(tx);
     }
 
     pub fn set_scope(&mut self, scope: Scope, tx: &mut Tx) {
@@ -584,14 +723,15 @@ impl State {
         }
         if let Some(next) = next {
             match next {
-                Some(n) => self.select(n),
+                Some(n) => self.peek(n),
                 None => self.selected = None,
             }
-            tx.scroll_to_bottom_instant("conv/scroll");
+            self.scroll_conv(tx);
         }
         if action == Action::MarkUnread && self.selected.as_ref() == Some(id) {
             self.save_draft();
             self.selected = None;
+            self.read_here = None;
         }
     }
 
@@ -630,6 +770,14 @@ impl State {
     }
 
     pub fn send(&mut self, tx: &mut Tx) {
+        if self.slash_query().is_some() {
+            let items = self.slash_items();
+            if !items.is_empty() {
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                self.run_slash(cmd, tx);
+                return;
+            }
+        }
         let body = self.draft.text.trim().to_owned();
         if body.is_empty() {
             return;
@@ -729,6 +877,10 @@ impl State {
     /// ⌘J: AI writes a reply into the composer, in amber, for you to edit or send.
     pub fn ai_draft(&mut self, tx: &mut Tx) {
         let Some(id) = self.selected.clone() else { return };
+        if self.live.is_some() && !self.has_model() {
+            self.pick(Channel::Ai, tx);
+            return;
+        }
         if self.live.is_some() {
             self.cmd(live::Cmd::AiDraft(id));
         } else {
@@ -739,8 +891,17 @@ impl State {
     }
 
     /// "Catch up": what came in, in a few lines from AI.
+    /// Without an AI it opens "Connect AI" and leaves the list and read state alone. With one it
+    /// shows Unread but opens nothing, so nothing is marked read behind the person's back.
     pub fn catch_up(&mut self, tx: &mut Tx) {
-        self.set_scope(Scope::Unread, tx);
+        if self.live.is_some() && !self.has_model() {
+            self.pick(Channel::Ai, tx);
+            return;
+        }
+        self.scope = Scope::Unread;
+        self.scope_open = false;
+        self.close_search();
+        tx.scroll_to_y("rows/scroll", 0.0);
         if self.live.is_some() {
             self.catch_up = Some("Catching up.".into());
             self.cmd(live::Cmd::CatchUp);
@@ -807,7 +968,7 @@ impl State {
             k => {
                 if let Some(a) = self.accounts.iter().find(|a| a.id.as_str() == k).cloned() {
                     match a.state {
-                        AccountState::NeedsSignIn(_) => self.sign_in(a.channel, tx),
+                        AccountState::NeedsSignIn(_) => self.sign_in_account(&a.id, tx),
                         _ if a.channel == Channel::Discord => {
                             let _ = tx.open_url("https://discord.com/app");
                         }
@@ -828,9 +989,48 @@ impl State {
 
     /// The fix for the open conversation's account: sign in again.
     pub fn fix_account(&mut self, tx: &mut Tx) {
-        if let Some(c) = self.current().map(|c| c.channel) {
-            self.sign_in(c, tx);
+        if let Some(id) = self.current().map(|c| c.account.clone()) {
+            self.sign_in_account(&id, tx);
         }
+    }
+
+    // ---- starting conversations -------------------------------------------------------------
+
+    /// A new conversation with `to` (an email address, a phone number) from `account`.
+    pub fn start_conversation(&mut self, account: AccountId, to: String, tx: &mut Tx) {
+        self.overlay = None;
+        if self.live.is_some() {
+            self.cmd(live::Cmd::Compose(account, vec![to]));
+            return;
+        }
+        let Some(channel) = self.account(&account).map(|a| a.channel) else { return };
+        let kind = if channel == Channel::Email { ThreadKind::EmailThread } else { ThreadKind::Direct };
+        let id = ThreadId::scoped(&account, &shhh_core::new_thread_id());
+        self.convos.push(Convo::started(id.clone(), account, channel, kind, &to, self.now));
+        self.started(id, tx);
+    }
+
+    /// A new chat with the assistant behind `account`, asking `text` right away when given.
+    pub fn new_chat(&mut self, account: AccountId, text: String, tx: &mut Tx) {
+        self.overlay = None;
+        if self.live.is_some() {
+            self.cmd(live::Cmd::NewChat(account, text));
+            return;
+        }
+        let id = ThreadId::scoped(&account, &shhh_core::local_id());
+        self.convos.push(Convo::started(id.clone(), account, Channel::Ai, ThreadKind::AiChat, "New chat", self.now));
+        self.started(id, tx);
+        if !text.trim().is_empty() {
+            self.draft.replace_text(text.trim());
+            self.send(tx);
+        }
+    }
+
+    /// Opens a conversation that was just started, ready to write in.
+    fn started(&mut self, id: ThreadId, tx: &mut Tx) {
+        self.scope = Scope::Inbox;
+        self.open(id, tx);
+        tx.focus("composer", false);
     }
 
     // ---- overlays --------------------------------------------------------------------------
@@ -856,6 +1056,9 @@ impl State {
         if let Some(Overlay::Connect(_)) = &self.overlay {
             self.cmd(live::Cmd::CancelLogin);
         }
+        self.key_answers_login = false;
+        self.login_queue.clear();
+        self.login_done.clear();
         self.overlay = None;
         if self.selected.is_some() {
             tx.focus("composer", false);
@@ -879,11 +1082,13 @@ impl State {
         self.overlay = Some(Overlay::Connect(match c {
             Channel::Email | Channel::GoogleMessages | Channel::GoogleFi => Connect::Google {
                 mail: c == Channel::Email,
-                messages: c == Channel::GoogleMessages,
-                fi: c == Channel::GoogleFi,
+                messages: c != Channel::Email,
             },
             Channel::Discord => Connect::DiscordRisk,
-            Channel::Ai => Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() },
+            Channel::Ai => {
+                self.key_answers_login = false;
+                ai_key()
+            }
             Channel::Other => {
                 self.begin_login(Channel::Other, None, tx);
                 return;
@@ -900,6 +1105,48 @@ impl State {
         }
     }
 
+    /// Signs one account in again. Claude Code and Codex have nothing to sign in to: they're
+    /// added again straight away.
+    pub fn sign_in_account(&mut self, id: &AccountId, tx: &mut Tx) {
+        // AI accounts that read a website (or Claude Code) go straight back to that sign-in.
+        let web = match id.as_str().strip_prefix("ai:") {
+            Some("claude-projects") => Some("claude-projects"),
+            Some("gemini-ultra") => Some("gemini-ultra"),
+            Some("chatgpt-web") => Some("chatgpt-web"),
+            _ => None,
+        };
+        if let Some(v) = web {
+            self.begin_login(Channel::Ai, Some(v), tx);
+        } else if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
+            self.begin_login(Channel::Ai, Some(a.key()), tx);
+        } else if let Some(c) = id.channel() {
+            self.sign_in(c, tx);
+        }
+    }
+
+    /// "Continue with Google": runs one sign-in per thing picked, Gmail first. Google
+    /// Messages and Google Fi share one pairing (Fi texts come through Google Messages).
+    pub fn continue_google(&mut self, mail: bool, messages: bool, fi: bool, tx: &mut Tx) {
+        let mut plan = Vec::new();
+        if mail {
+            plan.push(Channel::Email);
+        }
+        if messages || fi {
+            plan.push(Channel::GoogleMessages);
+        }
+        if fi {
+            // Not a sign-in of its own: marks the Messages pairing as carrying Fi too.
+            plan.push(Channel::GoogleFi);
+        }
+        if plan.is_empty() {
+            return;
+        }
+        let first = plan.remove(0);
+        self.login_done.clear();
+        self.login_queue = plan;
+        self.begin_login(first, None, tx);
+    }
+
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
         let step = match (c, variant) {
@@ -909,7 +1156,11 @@ impl State {
                 Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c }
             }
             (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
-            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini Ultra".into() },
+            (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini".into() },
+            (Channel::Ai, Some("chatgpt-web")) => Connect::Waiting { who: "ChatGPT".into() },
+            (Channel::Ai, Some(k)) if shhh_ai::agents::Agent::from_key(k).is_some() => {
+                Connect::Waiting { who: shhh_ai::agents::Agent::from_key(k).map_or("", |a| a.name()).into() }
+            }
             _ => Connect::Waiting { who: "the network".into() },
         };
         self.overlay = Some(Overlay::Connect(step));
@@ -923,15 +1174,16 @@ impl State {
         if key.is_empty() {
             return;
         }
-        let provider = if key.starts_with("sk-ant-") {
-            "claude"
-        } else if key.starts_with("sk-") {
-            "openai"
-        } else {
-            "gemini"
-        };
+        if std::mem::take(&mut self.key_answers_login) {
+            self.key_field.clear();
+            self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }));
+            self.cmd(live::Cmd::LoginSecret(key));
+            return;
+        }
+        // Not a key we can place: leave it in the field, where the line under it says why.
+        let Some((provider, name)) = key_provider(&key) else { return };
         self.key_field.clear();
-        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "your AI provider".into() }));
+        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: name.into() }));
         if self.live.is_some() {
             self.cmd(live::Cmd::LoginKey(provider, key));
         } else {
@@ -950,6 +1202,65 @@ impl State {
     }
 
     // ---- keys ------------------------------------------------------------------------------
+
+    /// Ctrl+N / Ctrl+P move down and up whatever list is open (palette, `/` commands, the scope
+    /// menu, any dialog's rows); with nothing open they cycle chats. Tab / Shift+Tab cycle chats
+    /// too while nothing is focused (or only an empty composer is) and nothing is open.
+    pub fn nav_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if let Some(by) = ctrl_np(ev) {
+            if self.cmd_open {
+                let n = commands::query_commands(self, &self.palette.text, self.cmd_new).len();
+                if n > 0 {
+                    self.palette_sel = wrap(self.palette_sel.min(n - 1), by, n);
+                }
+            } else if let Some(o) = &self.overlay {
+                let scope = format!("overlay/{}", ui::screens::overlay_tag(o));
+                if by > 0 { tx.focus_next_in(scope, true) } else { tx.focus_previous_in(scope, true) }
+            } else if self.scope_open {
+                if by > 0 { tx.focus_next_in("scope/menu", true) } else { tx.focus_previous_in("scope/menu", true) }
+            } else if self.slash_query().is_some() {
+                let n = self.slash_items().len();
+                if n > 0 {
+                    self.slash_sel = wrap(self.slash_sel.min(n - 1), by, n);
+                }
+            } else {
+                self.cycle(by, tx);
+            }
+            return true;
+        }
+        if ev.key != Key::Tab || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        let free = match tx.focused() {
+            None => true,
+            Some("composer") => self.draft.text.trim().is_empty(),
+            _ => false,
+        };
+        if !free || self.overlay.is_some() || self.scope_open || self.slash_query().is_some() {
+            return false;
+        }
+        self.cycle(if ev.mods.shift { -1 } else { 1 }, tx);
+        true
+    }
+
+    /// Moves to the next (`1`) or previous (`-1`) chat in the list, wrapping at either end.
+    pub fn cycle(&mut self, by: i32, tx: &mut Tx) {
+        let ids: Vec<ThreadId> = self.visible().iter().map(|c| c.id.clone()).collect();
+        let n = ids.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|s| ids.iter().position(|i| i == s));
+        let next = match at {
+            Some(i) => wrap(i, by, n),
+            None if by < 0 => n - 1,
+            None => 0,
+        };
+        let id = ids[next].clone();
+        self.peek(id.clone());
+        tx.scroll_into_view_in("rows/scroll", format!("row/{}", id.as_str()));
+        self.scroll_conv(tx);
+    }
 
     /// Window-wide shortcuts. Letters (J, K, E, U, P, M, R) only work outside text fields.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -994,19 +1305,8 @@ impl State {
             return true;
         }
         if let Key::Command(c) = ev.key
-            && let Some(d) = c.to_digit(10)
-            && (1..=8).contains(&d)
+            && let Some(scope) = c.to_digit(10).and_then(menus::scope_for)
         {
-            let scope = match d {
-                1 => Scope::Inbox,
-                2 => Scope::Unread,
-                3 => Scope::Channel(Channel::GoogleMessages),
-                4 => Scope::Channel(Channel::GoogleFi),
-                5 => Scope::Channel(Channel::Discord),
-                6 => Scope::Channel(Channel::Email),
-                7 => Scope::Channel(Channel::Ai),
-                _ => Scope::Archived,
-            };
             self.set_scope(scope, tx);
             return true;
         }
@@ -1053,9 +1353,10 @@ impl State {
             self.scope_open = false;
         } else if self.searching {
             self.close_search();
-        } else if self.draft_ai {
+        } else if self.draft_ai || self.slash_query().is_some() {
             self.draft.clear();
             self.draft_ai = false;
+            self.slash_sel = 0;
         } else if !self.expanded_view && (self.ai_answer.is_some() || self.drawer_open) {
             self.close_drawer();
         } else if !self.expanded_view && self.status_note.is_some() {
@@ -1066,6 +1367,87 @@ impl State {
             self.narrow_conv = false;
         } else {
             return false;
+        }
+        true
+    }
+
+    // ---- `/` commands in the composer, as in mini mode --------------------------------------
+
+    /// What follows `/` while the composer holds only a command being typed.
+    pub fn slash_query(&self) -> Option<String> {
+        let t = self.draft.text.as_str();
+        (t.starts_with('/') && !t.contains(char::is_whitespace)).then(|| t[1..].to_lowercase())
+    }
+
+    /// The commands `/` offers here, filtered by what was typed after it.
+    pub fn slash_items(&self) -> Vec<SlashItem> {
+        let Some(q) = self.slash_query() else { return Vec::new() };
+        let ai = self.has_ai();
+        let conv = self.selected.is_some();
+        let held = self.hold.is_some();
+        let all = [
+            ("summarize", "Summarize", "AI sums up this conversation", "", ui::icons::Glyph::Ai, Slash::Summarize, ai && conv),
+            ("draft", "Draft a reply", "AI writes, you send", "⌘J", ui::icons::Glyph::Ai, Slash::Draft, ai && conv),
+            ("catchup", "Catch up", "AI sums up what you missed", "", ui::icons::Glyph::Ai, Slash::CatchUp, ai),
+            ("hold", if held { "Stop holding" } else { "Hold" }, if held { "Notifications come through again" } else { "Hold notifications; everything still arrives" }, "⌘⇧H", ui::icons::Glyph::Hold, Slash::Hold, true),
+            ("archive", "Archive", "Put this conversation away until something new arrives", "", ui::icons::Glyph::Archive, Slash::Archive, conv),
+            ("new", "New message", "Pick who it goes to", "⌘N", ui::icons::Glyph::Plus, Slash::New, true),
+            ("settings", "Settings", "Accounts and settings", "⌘,", ui::icons::Glyph::More, Slash::Settings, true),
+        ];
+        let now = self.now;
+        let mut ranked: Vec<(f32, SlashItem)> = all
+            .into_iter()
+            .filter(|(.., on)| *on)
+            .filter_map(|(id, label, sub, key, glyph, cmd, _)| {
+                // Context: what acts on the open conversation leads while one is open.
+                let context = match cmd {
+                    Slash::Summarize | Slash::Draft | Slash::Archive => 0.5,
+                    _ => 0.0,
+                };
+                let score = self.usage.score(id, &q, &[label, id, sub], context, now)?;
+                Some((score, SlashItem { id, label, sub, key, glyph, cmd }))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.into_iter().map(|(_, it)| it).collect()
+    }
+
+    pub fn run_slash(&mut self, cmd: Slash, tx: &mut Tx) {
+        let q = self.slash_query().unwrap_or_default();
+        if let Some(it) = self.slash_items().into_iter().find(|it| it.cmd == cmd) {
+            self.usage.record(it.id, &q, now_unix());
+        }
+        self.draft.clear();
+        self.slash_sel = 0;
+        match cmd {
+            Slash::Summarize => self.summarize(tx),
+            Slash::Draft => self.ai_draft(tx),
+            Slash::CatchUp => self.catch_up(tx),
+            Slash::Hold => self.toggle_hold(),
+            Slash::Archive => {
+                if let Some(id) = self.selected.clone() {
+                    self.act(&id, Action::Archive, tx);
+                }
+            }
+            Slash::New => self.open_palette(true, tx),
+            Slash::Settings => self.open_settings(),
+        }
+    }
+
+    /// Arrows move through the `/` list, Enter or Tab runs the highlighted command.
+    pub fn slash_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.slash_query().is_none() {
+            return false;
+        }
+        let items = self.slash_items();
+        match ev.key {
+            Key::Down => self.slash_sel = (self.slash_sel + 1).min(items.len().saturating_sub(1)),
+            Key::Up => self.slash_sel = self.slash_sel.saturating_sub(1),
+            Key::Enter | Key::Tab if !items.is_empty() => {
+                let cmd = items[self.slash_sel.min(items.len() - 1)].cmd;
+                self.run_slash(cmd, tx);
+            }
+            _ => return false,
         }
         true
     }
@@ -1099,9 +1481,14 @@ impl State {
                 self.loading = false;
                 self.now = now_unix();
                 // Keep what this window changed and the backend hasn't seen yet: the open
-                // conversation is read here.
-                let open = self.selected.clone();
+                // conversation is read here, once it counts as read.
+                let open = self.read_here.clone().filter(|r| self.selected.as_ref() == Some(r));
                 self.accounts = accounts;
+                for a in &self.accounts {
+                    if a.state == AccountState::Live {
+                        self.was_live.insert(a.id.clone());
+                    }
+                }
                 self.convos = convos;
                 if let Some(id) = &open
                     && let Some(c) = self.convo_mut(id)
@@ -1111,7 +1498,7 @@ impl State {
                 if self.selected.is_none()
                     && let Some(id) = self.visible().first().map(|c| c.id.clone())
                 {
-                    self.select(id);
+                    self.peek(id);
                 }
                 if let Some(Overlay::Connect(Connect::Waiting { .. })) = &self.overlay
                     && !self.accounts.is_empty()
@@ -1121,11 +1508,41 @@ impl State {
                 self.sync_tray();
             }
             U::Messages { thread, msgs } => {
+                // Photos show inline: ask for each one's bytes once.
+                for f in msgs.iter().flat_map(|m| &m.files) {
+                    if f.image && !f.remote.is_empty() && !self.images.contains_key(&f.remote) {
+                        self.images.insert(f.remote.clone(), None);
+                        self.cmd(live::Cmd::Fetch(thread.clone(), f.remote.clone()));
+                    }
+                }
+                let first = !self.messages.contains_key(&thread);
                 let at_end = self.messages.get(&thread).map(Vec::len) != Some(msgs.len());
                 self.messages.insert(thread.clone(), msgs);
                 self.refresh_failed();
                 if at_end && self.selected.as_ref() == Some(&thread) {
-                    tx.scroll_to_bottom("conv/scroll");
+                    // An email stays where you are reading it; a chat follows what comes in.
+                    if !self.current().is_some_and(|c| c.is_email()) {
+                        tx.scroll_to_bottom("conv/scroll");
+                    } else if first {
+                        tx.scroll_to_y("conv/scroll", 0.0);
+                    }
+                }
+            }
+            U::Blob { remote, bytes } => {
+                let img = match (bytes, &self.image_cache) {
+                    (Some(b), Some(cache)) => {
+                        Some(cache.load_resized(b, [280.0, 360.0], 2.0, rune::SurfaceFit::Fit))
+                    }
+                    _ => None,
+                };
+                self.images.insert(remote, img);
+            }
+            U::Read(thread) => {
+                if self.selected.as_ref() == Some(&thread) {
+                    self.read_here = Some(thread.clone());
+                    if let Some(c) = self.convo_mut(&thread) {
+                        c.unread = 0;
+                    }
                 }
             }
             U::Hits { query, hits } => {
@@ -1150,17 +1567,52 @@ impl State {
                     L::Confirming { who } => Some(Connect::Waiting { who }),
                     L::WebSignIn { url, .. } => Some(Connect::Waiting {
                         who: if url.contains("chatgpt.com") {
-                            "ChatGPT".into()
-                        } else if url.contains("gemini.google.com") {
-                            "Gemini".into()
+                            "ChatGPT"
+                        } else if url.contains("claude.ai") {
+                            "Claude"
+                        } else if url.contains("gemini.google") {
+                            "Gemini"
+                        } else if url.contains("messages.google") {
+                            "Google Messages"
+                        } else if url.contains("discord.com") {
+                            // Discord hides its token from a logged-in tab; reading the session
+                            // needs the tab closed (live.rs polls the browser, no window).
+                            "you to close your Discord tab"
                         } else {
-                            "Google".into()
-                        },
+                            "Google"
+                        }
+                        .into(),
                     }),
                     L::ConfirmEmoji { emoji } => Some(Connect::Emoji { emoji }),
-                    L::AskSecret { label, hint, .. } => Some(Connect::Key { label, hint }),
-                    L::Done(_) => None,
-                    L::Failed { reason } => Some(Connect::Failed { reason }),
+                    L::AskSecret { label, hint, url } => {
+                        // Where to make the thing it asks for (a Google Cloud client).
+                        if let Some(url) = url {
+                            let _ = tx.open_url_redacted(&url);
+                        }
+                        self.key_answers_login = true;
+                        Some(Connect::Key { label, hint })
+                    }
+                    L::Done(acct) => {
+                        let ch = if acct.channel == Channel::GoogleMessages && self.login_queue.contains(&Channel::GoogleFi) {
+                            self.login_queue.retain(|c| *c != Channel::GoogleFi);
+                            self.login_done.push(Channel::GoogleMessages);
+                            Channel::GoogleFi
+                        } else {
+                            acct.channel
+                        };
+                        self.login_done.push(ch);
+                        if let Some(c) = (!self.login_queue.is_empty()).then(|| self.login_queue.remove(0)) {
+                            self.begin_login(c, None, tx);
+                            return;
+                        }
+                        let done = std::mem::take(&mut self.login_done);
+                        Some(connected_sheet(&done))
+                    }
+                    L::Failed { reason } => {
+                        self.login_queue.clear();
+                        self.login_done.clear();
+                        Some(Connect::Failed { reason })
+                    }
                 };
                 self.overlay = next.map(Overlay::Connect);
             }
@@ -1178,7 +1630,14 @@ impl State {
                 Ok(_) => {}
                 Err(e) => self.error = Some(e),
             },
-            U::CatchUp(r) => self.catch_up = Some(r.unwrap_or_else(|e| e)),
+            // No usable AI (none added, or its key is gone): ask for one rather than show the error.
+            U::CatchUp(Err(e)) if e.starts_with("Add ") => {
+                self.catch_up = None;
+                self.pick(Channel::Ai, tx);
+            }
+            U::CatchUp(r) => {
+                self.catch_up = Some(r.unwrap_or_else(|e| plain::plain(None, &e, plain::Context::App)));
+            }
             U::AiAnswer { question, result } => {
                 self.drawer_open = true;
                 self.ai_answer = Some(match result {
@@ -1202,6 +1661,16 @@ impl State {
                 }
             }
             U::Error(e) => self.error = Some(e),
+            U::Show => rune_notify::bring_to_front(),
+            U::Started(id) => self.started(id, tx),
+            U::Moved { from, to } => {
+                if let Some(m) = self.messages.remove(&from) {
+                    self.messages.entry(to.clone()).or_insert(m);
+                }
+                if self.selected.as_ref() == Some(&from) {
+                    self.selected = Some(to);
+                }
+            }
         }
     }
 }
@@ -1230,11 +1699,30 @@ pub fn app_spec() -> AppSpec<State> {
             ("dark", |s| s.theme = ThemePref::Dark),
             ("group", |s| select_remote(s, "family")),
             ("email", |s| select_remote(s, "priya")),
+            ("email-receipt", |s| select_remote(s, "northwind")),
+            ("email-digest", |s| select_remote(s, "digest")),
+            ("email-quoted", |s| {
+                select_remote(s, "priya");
+                s.quotes_open.insert("p2".into());
+            }),
             ("email-open", |s| {
                 select_remote(s, "priya");
                 s.email_open = true;
             }),
             ("ai", |s| select_remote(s, "meal")),
+            ("agent", |s| select_remote(s, "cc-build")),
+            ("agent-open", |s| {
+                select_remote(s, "cc-build");
+                let ids: Vec<String> = s.messages.values().flatten().filter(|m| ["b2", "b3", "b6", "b7"].iter().any(|x| m.id.ends_with(x))).map(|m| m.id.clone()).collect();
+                for id in ids {
+                    s.unfolded.insert(format!("g/{id}"));
+                    s.unfolded.insert(format!("o/{id}"));
+                }
+            }),
+            ("slash", |s| {
+                select_remote(s, "jordan");
+                s.draft.replace_text("/");
+            }),
             ("discord", |s| select_remote(s, "help")),
             ("voicemail", |s| select_remote(s, "pharmacy")),
             ("draft", |s| {
@@ -1286,14 +1774,17 @@ pub fn app_spec() -> AppSpec<State> {
                 s.expanded = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone());
             }),
             ("connect", |s| s.overlay = Some(Overlay::Connect(Connect::Pick))),
-            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true, fi: false }))),
+            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true }))),
             ("waiting", |s| s.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }))),
             ("discord-risk", |s| s.overlay = Some(Overlay::Connect(Connect::DiscordRisk))),
             ("qr", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Qr { data: "https://discord.com/ra/abcdefghijklmnop".into(), channel: Channel::Discord }))
             }),
             ("emoji", |s| s.overlay = Some(Overlay::Connect(Connect::Emoji { emoji: "🦊".into() }))),
-            ("key", |s| s.overlay = Some(Overlay::Connect(Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() }))),
+            ("key", |s| s.overlay = Some(Overlay::Connect(ai_key()))),
+            ("connected", |s| {
+                s.overlay = Some(Overlay::Connect(connected_sheet(&[Channel::GoogleMessages, Channel::GoogleFi])))
+            }),
             ("failed", |s| {
                 s.overlay = Some(Overlay::Connect(Connect::Failed {
                     reason: "Google closed the window before you approved. Nothing was connected.".into(),
@@ -1310,6 +1801,11 @@ pub fn app_spec() -> AppSpec<State> {
                     }
                 }
                 select_remote(s, "priya");
+            }),
+            ("errors", raw_errors),
+            ("errors-settings", |s| {
+                raw_errors_more(s);
+                s.overlay = Some(Overlay::Settings);
             }),
             ("attention", |s| {
                 for a in &mut s.accounts {
@@ -1357,6 +1853,7 @@ pub fn app_spec() -> AppSpec<State> {
         poll: Some(|s, _, tx| s.poll(tx)),
         on_key: Some(|s, ev, tx| s.key(ev, tx)),
         setup: Some(|s, waker| {
+            s.image_cache = Some(rune::ImageCache::new(waker.clone()));
             if let Some(b) = &s.live {
                 b.set_waker(waker);
             }
@@ -1379,5 +1876,60 @@ impl State {
     }
 }
 
+/// Scene state: accounts failing the way the real networks do, with their raw words.
+fn raw_errors(s: &mut State) {
+    for a in &mut s.accounts {
+        match (a.channel, a.label.as_str()) {
+            (Channel::Email, "home") => {
+                a.state = AccountState::Degraded(
+                    "Quota exceeded for quota metric 'Total Query Cost' and limit 'Total Query Cost per minute per user' \
+                     of service 'gmail.googleapis.com' for consumer 'project_number:1234567890'."
+                        .into(),
+                )
+            }
+            (Channel::Ai, _) => {
+                a.label = "Claude Projects".into();
+                a.state = AccountState::NeedsSignIn("Claude Projects session expired".into());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`raw_errors`] plus a third failing account, for the Settings list.
+fn raw_errors_more(s: &mut State) {
+    raw_errors(s);
+    let mut gemini = s.accounts.iter().find(|a| a.channel == Channel::Ai).cloned().expect("an AI account");
+    gemini.id = AccountId("ai:gemini".into());
+    gemini.label = "Gemini".into();
+    gemini.state = AccountState::Degraded("gemini.google.com returned HTTP 503".into());
+    s.accounts.push(gemini);
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod menu_tests;
+
+/// `i` moved by `by` in a list of `n`, wrapping at either end.
+fn wrap(i: usize, by: i32, n: usize) -> usize {
+    (i as i64 + by as i64).rem_euclid(n as i64) as usize
+}
+
+/// Ctrl+N (`1`) or Ctrl+P (`-1`), the Emacs list keys. On macOS only, where Ctrl is not the
+/// shortcut key; elsewhere Ctrl+N stays New message.
+pub fn ctrl_np(ev: &KeyEvent) -> Option<i32> {
+    if !cfg!(target_os = "macos") || !ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+        return None;
+    }
+    let c = match &ev.key {
+        Key::Command(c) => c.to_ascii_lowercase(),
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next()?.to_ascii_lowercase(),
+        _ => return None,
+    };
+    match c {
+        'n' | '\u{e}' => Some(1),
+        'p' | '\u{10}' => Some(-1),
+        _ => None,
+    }
+}

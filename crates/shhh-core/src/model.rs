@@ -185,12 +185,42 @@ pub enum Part {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
+    /// A link preview or bot card (Discord embeds).
+    Embed {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+        /// The site or author line above the title.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        site: String,
+        /// The card's accent, 0xRRGGBB.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<u32>,
+        /// (name, value) pairs of a bot card.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<(String, String)>,
+        /// Carries a picture or video.
+        #[serde(default)]
+        image: bool,
+    },
 }
 
 impl Part {
     pub fn text(s: impl Into<String>) -> Self {
         Part::Text { text: s.into() }
     }
+}
+
+/// Starts the body of a coding agent's tool call ("Ran cargo build"; see `shhh_ai::agents`).
+/// Such messages never count as unread, never become the row's preview, and aren't indexed.
+pub const TOOL_MARK: char = '\u{2063}';
+
+/// Whether a message body is a coding agent's tool call.
+pub fn is_tool_call(text: &str) -> bool {
+    text.starts_with(TOOL_MARK)
 }
 
 /// Plain text of a body, for previews, search and AI context.
@@ -201,6 +231,11 @@ pub fn plain_text(parts: &[Part]) -> String {
             Part::Text { text } => text.as_str(),
             Part::Attachment { name, .. } => name.as_str(),
             Part::Html { .. } => continue,
+            // A card speaks for a message only when it has no words of its own.
+            Part::Embed { title, description, .. } if !parts.iter().any(|p| matches!(p, Part::Text { .. })) => {
+                if title.is_empty() { description.as_str() } else { title.as_str() }
+            }
+            Part::Embed { .. } => continue,
         };
         if !out.is_empty() && !piece.is_empty() {
             out.push('\n');
@@ -272,6 +307,21 @@ pub fn local_id() -> String {
         .map_or(0, |d| d.as_millis() as u64);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) & 0x3F_FFFF;
     (((ms.saturating_sub(DISCORD_EPOCH_MS)) << 22) | seq).to_string()
+}
+
+/// Remote ids of threads started here that the network doesn't know yet (a new email or text)
+/// begin with this. The first send creates the real thread; until then the outbox hands the
+/// connector [`Outgoing::recipients`](crate::Outgoing::recipients) to address it.
+pub const NEW_THREAD: &str = "new:";
+
+/// A fresh remote id for a thread that starts here.
+pub fn new_thread_id() -> String {
+    format!("{NEW_THREAD}{}", local_id())
+}
+
+/// Whether `remote` is a thread that starts here and hasn't reached the network yet.
+pub fn is_new_thread(remote: &str) -> bool {
+    remote.starts_with(NEW_THREAD)
 }
 
 #[cfg(test)]

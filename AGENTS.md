@@ -1,6 +1,14 @@
 # AGENTS.md
 
-Shhh is a native Rust desktop unified messaging & AI app built on **Rune** (`anomalyco/rune`).
+Working rules for anyone (human or agent) building Shhh — a native Rust desktop unified messaging & AI app built on **Rune** (`anomalyco/rune`).
+
+**Goal: maximum productivity and iteration speed. Get from request to the running app as fast as possible.**
+
+## Product rules
+
+- **Never describe Shhh as quiet or calm.** The name is ironic. Not in copy, docs or design.
+- **Never use sparkle icons.** Show the real source logo (Claude, OpenAI, Gemini, Gmail, Discord, Messages) instead.
+- **Follow the Seven Years design system** for everything: components, type, colour, spacing. Its tokens are converted to Rune in `crates/shhh-app/src/ui/theme.rs`.
 
 ## Workspace layout
 
@@ -20,7 +28,7 @@ Rune comes from `anomalyco/rune` as a git dependency pinned in the workspace roo
   - `scripts/folder-shape.sh`: enforces prefix-family subfolders and folder breadth (`> 40` warn, `> 60` error).
   - `scripts/guardrails/text-clip.mjs`: catches high-signal Rune descender-clipping patterns (tight monospace `TextStyle` under `.truncate_fade`/`.live_text`, `.single_line()` inputs with `.truncate_fade` missing `lh >= 20`, and 2D `.clip_fade_linear(l, 0.0, r, 0.0)` / tight `row().clip_soft(0.0)` hugging `text(...)`).
   - `scripts/guardrails/private-strings.mjs`: keeps private tailnet hostnames (`*.ts.net`, except `*.example.ts.net`), CGNAT/Tailscale `100.64.0.0/10` IPs, personal `/Users/<name>` or `C:\Users\<name>` paths, and machine hostname guards out of scripts and config files.
-- **Compile, lint & test checks (run separately):**
+- **Compile, lint & verification:**
   - `scripts/clippy.sh`: zero clippy diagnostics (`-D warnings`) across the workspace (`scripts/clippy.sh -p shhh-app` for a single crate).
   - `cargo test --workspace` (or `cargo test -p shhh-app --lib` during focused iteration).
   - Visual verification via headless Rune snapshots: `cargo run -p shhh-app -- --snap <path.png> --scene <scene> --theme dark|light`.

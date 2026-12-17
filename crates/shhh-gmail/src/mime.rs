@@ -191,51 +191,7 @@ fn walk(p: &Payload, text: &mut Vec<String>, html: &mut Vec<String>, files: &mut
     }
 }
 
-/// Very small HTML-to-text for previews and search when a message has no plain part.
-pub fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut tag = String::new();
-    let mut skip = false;
-    for c in html.chars() {
-        match (in_tag, c) {
-            (false, '<') => {
-                in_tag = true;
-                tag.clear();
-            }
-            (true, '>') => {
-                in_tag = false;
-                let t = tag.trim_start_matches('/').split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if t == "style" || t == "script" || t == "head" {
-                    skip = !tag.starts_with('/');
-                }
-                if matches!(t.as_str(), "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3") {
-                    out.push('\n');
-                }
-            }
-            (true, c) => tag.push(c),
-            (false, c) if !skip => out.push(c),
-            _ => {}
-        }
-    }
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    decoded
-        .lines()
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .split("\n\n\n")
-        .collect::<Vec<_>>()
-        .join("\n\n")
-        .trim()
-        .to_owned()
-}
+pub use crate::html::html_to_text;
 
 /// Drops quoted history ("On Tue, Ada wrote:" and `>` lines) so a reply reads like a chat
 /// message. The full text stays in the HTML part.
@@ -264,17 +220,25 @@ pub fn to_message(m: &GmailMessage, me: &str) -> MessageUpsert {
     }
     let from = m.header("From").map(parse_address).unwrap_or_default();
     let from_me = m.is_sent() || from.1.eq_ignore_ascii_case(me);
-    let body = if !text.is_empty() {
-        text.join("\n")
+    // The plain part, unless it was machine-made from the HTML (link soup); then our own
+    // rendering of the HTML reads better.
+    let plain = text.join("\n");
+    let body = if !plain.trim().is_empty() && (html.is_empty() || !crate::html::looks_generated(&plain)) {
+        crate::html::tidy(&plain)
     } else if !html.is_empty() {
         html_to_text(&html.join("\n"))
     } else {
-        m.snippet.clone()
+        crate::html::tidy(&m.snippet)
     };
     let mut parts = vec![Part::text(strip_quoted(&body))];
     if let Some(h) = html.first() {
         parts.push(Part::Html {
+            // Class, id and style stay: the reader needs them to find quoted history,
+            // signatures, buttons and content the sender hid.
             html: ammonia::Builder::default()
+                .add_generic_attributes(["class", "id", "style"])
+                .add_tag_attributes("blockquote", ["type"])
+                .add_clean_content_tags(["title"])
                 .link_rel(Some("noopener noreferrer"))
                 .clean(h)
                 .to_string(),
@@ -378,6 +342,20 @@ pub fn reply_recipients(last: &GmailMessage, me: &str) -> (Vec<String>, Vec<Stri
     (primary, copy)
 }
 
+/// A new email's subject: its first line, cut at a word near 72 characters.
+pub fn first_line_subject(body: &str) -> String {
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line.chars().count() <= 72 {
+        return line.to_owned();
+    }
+    let cut: String = line.chars().take(72).collect();
+    let cut = match cut.rfind(' ') {
+        Some(i) if i > 40 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end_matches([',', ';', ':', ' ']))
+}
+
 /// A plain-text reply as RFC 822, base64url-encoded for `messages.send`.
 pub fn build_reply(
     me: &str,
@@ -392,9 +370,11 @@ pub fn build_reply(
         Some(m) => reply_recipients(m, me),
         None => (fallback_to.to_vec(), Vec::new()),
     };
-    let subject = {
-        let s = last.and_then(|m| m.header("Subject")).unwrap_or(subject);
-        if s.to_ascii_lowercase().starts_with("re:") { s.to_owned() } else { format!("Re: {s}") }
+    let subject = match last.and_then(|m| m.header("Subject")).or((!subject.is_empty()).then_some(subject)) {
+        Some(s) if s.to_ascii_lowercase().starts_with("re:") => s.to_owned(),
+        Some(s) => format!("Re: {s}"),
+        // A first email: its first line is the subject.
+        None => first_line_subject(body),
     };
     let mut h = String::new();
     let from = if my_name.is_empty() || my_name == me {
@@ -510,6 +490,38 @@ mod tests {
         });
         m.payload.as_mut().unwrap().headers.retain(|h| h.name != "Message-ID");
         assert_eq!(to_message(&m, "ada@gmail.com").local_id.as_deref(), Some("987654321"));
+    }
+
+    #[test]
+    fn a_first_email_takes_its_subject_from_the_first_line() {
+        let raw = build_reply("ada@gmail.com", "Ada", None, &["bob@x.org".into()], "", "\nLunch Friday?\nNoon works.", "77");
+        let text = String::from_utf8(URL_SAFE.decode(raw).unwrap()).unwrap();
+        assert!(text.contains("To: bob@x.org\r\n"));
+        assert!(text.contains("Subject: Lunch Friday?\r\n"));
+        assert!(!text.contains("In-Reply-To"));
+        let long = "word ".repeat(30);
+        let s = first_line_subject(&long);
+        assert!(s.ends_with('…') && s.chars().count() <= 73, "{s}");
+    }
+
+    #[test]
+    fn link_soup_plain_part_gives_way_to_html() {
+        let b64 = |s: &str| URL_SAFE.encode(s);
+        let part = |mime: &str, body: &str| Payload {
+            mime_type: mime.into(),
+            body: Body { data: Some(b64(body)), ..Body::default() },
+            ..Payload::default()
+        };
+        let mut m = sample();
+        let p = m.payload.as_mut().unwrap();
+        p.mime_type = "multipart/alternative".into();
+        p.body = Body::default();
+        p.parts = vec![
+            part("text/plain", "Your Orders\n\nhttps://a.example/o\n\nBuy Again\n\nhttps://a.example/b\n\ntransactional-holiday-shop\n\nhttps://a.example/h\n"),
+            part("text/html", "<table><tr><td><a href=\"https://a.example/o\">Your Orders</a></td><td><a href=\"https://a.example/b\">Buy Again</a></td></tr></table><p>Thanks for your order!</p>"),
+        ];
+        let up = to_message(&m, "ada@gmail.com");
+        assert_eq!(shhh_core::model::plain_text(&up.parts[..1]), "Your Orders Buy Again\n\nThanks for your order!");
     }
 
     #[test]

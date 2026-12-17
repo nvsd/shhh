@@ -16,6 +16,7 @@ pub struct WebWindow {
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    session: Vec<(String, String, String)>,
 }
 
 /// `SHHH_WEB_BIN`, next to the running executable (or one level up, for test binaries), or on
@@ -51,7 +52,13 @@ impl WebWindow {
             .map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
-        Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines() })
+        Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines(), session: Vec::new() })
+    }
+
+    /// Cookies (name, value, domain) set in the window before every page it opens: a session
+    /// picked up from the person's own browser.
+    pub fn set_session(&mut self, cookies: Vec<(String, String, String)>) {
+        self.session = cookies;
     }
 
     /// Shows `url` until the wanted cookies are set, or, with `extract_js`, runs it in the page
@@ -65,7 +72,12 @@ impl WebWindow {
         extract_js: Option<&str>,
         visible: bool,
     ) -> Result<BTreeMap<String, String>, String> {
-        let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js, "visible": visible });
+        let set: Vec<Value> = self
+            .session
+            .iter()
+            .map(|(name, value, domain)| json!({ "name": name, "value": value, "domain": domain }))
+            .collect();
+        let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js, "visible": visible, "set_cookies": set });
         let line = format!("{job}\n");
         self.stdin.write_all(line.as_bytes()).await.map_err(|_| "the sign-in window closed".to_owned())?;
         self.stdin.flush().await.map_err(|_| "the sign-in window closed".to_owned())?;

@@ -18,6 +18,9 @@
 //! `{"error": "closed"}`. Cookies stay in this process between jobs, so a second job sees the
 //! first job's sign-in. The process ends when stdin closes.
 //!
+//! A job may carry `"set_cookies": [{"name", "value", "domain"}]`, set before the page loads
+//! (a session Shhh picked up from the person's own browser).
+//!
 //! Cookie values are written to stdout for Shhh and nowhere else: never logged.
 
 #[cfg(any(target_os = "macos", windows))]
@@ -188,6 +191,21 @@ mod real {
                             required: c["required"].as_bool().unwrap_or(true),
                         })
                         .collect();
+                    // A session picked up from the person's own browser, put in place first.
+                    for c in v["set_cookies"].as_array().into_iter().flatten() {
+                        let (Some(name), Some(value), Some(domain)) =
+                            (c["name"].as_str(), c["value"].as_str(), c["domain"].as_str())
+                        else {
+                            continue;
+                        };
+                        let cookie = wry::cookie::Cookie::build((name.to_owned(), value.to_owned()))
+                            .domain(domain.to_owned())
+                            .path("/")
+                            .secure(true)
+                            .http_only(true)
+                            .build();
+                        let _ = webview.set_cookie(&cookie);
+                    }
                     if let Some(js) = v["extract_js"].as_str().filter(|s| !s.trim().is_empty()) {
                         let js = js.trim().trim_end_matches(';').to_owned();
                         let limit = if visible { SIGN_IN_TIMEOUT } else { SCRIPT_TIMEOUT };

@@ -16,6 +16,7 @@ approved. Until then `shhh-cli` drives the backend from a terminal.
 | `shhh-gm` | Google Messages and Google Fi texts, through the `shhh-gm` Go helper in `bridge/gm`. |
 | `shhh-ai` | Claude, ChatGPT and Gemini as channels, plus draft reply, summarise and ask-your-inbox. `agents.rs`: Claude Code and Codex sessions on this computer as AI threads (herdr-style status, replies through `claude -p --resume` / `codex exec resume`), added automatically when `~/.claude/projects` or `~/.codex/sessions` exists. |
 | `shhh-app` | The window, `backend.rs` (keychain, data folder, registry of connectors) and `shhh-cli`. |
+| `shhh-auth` | The sign-in keeper: a long-lived process that owns the keychain and reads sessions from your own browsers (Chromium family, Firefox, Safari). JSON lines over a Unix socket. macOS. |
 | `shhh-web` | The sign-in window: a small web view (wry) that a sign-in opens when a network only lets people in through its own web page (Google Messages). JSON lines on stdin/stdout; driven by `shhh-app/src/web_window.rs`. macOS and Windows only. |
 
 Ids: an account is `{channel}:{who}` (`email:ada@example.com`, `discord:4242`,
@@ -29,11 +30,31 @@ No forms beyond what each network forces.
 | Network | How you sign in | What's kept in the keychain |
 | --- | --- | --- |
 | Gmail | **Sign in with Google** in the browser (OAuth, `https://mail.google.com/`). Repeat to add more addresses. | Refresh + access token |
-| Discord | **Scan a QR code** with the Discord phone app (Settings, Scan QR Code). | User token |
-| Google Messages / Fi | Google sign-in in a small window, then **tap the matching emoji** on the phone. | libgm session |
+| Discord | Sign in at discord.com in the sign-in window; Shhh reads the token it stores there. (`SHHH_DISCORD_QR=1` uses the old phone-QR flow, which Discord often blocks with a CAPTCHA.) | User token |
+| Google Messages / Fi | Your Google session from your own browser (opens messages.google.com there if you're not signed in), then **tap the matching emoji** on the phone. | libgm session |
+| Gemini (your chats) | Your Google session from your own browser. | Google cookies |
+| ChatGPT (your chats) | Your chatgpt.com session from your own browser; read in a hidden web view. | Session cookie |
+| Claude Projects | Claude Code's own sign-in on this computer (never refreshed by Shhh, which would sign Claude Code out). | Org id only |
 | Claude | Paste an API key (Anthropic allows no subscription sign-in for other apps). | Key |
 | ChatGPT | Paste an API key for now. "Sign in with ChatGPT" needs a client ID from OpenAI; the flow slots in as an `OpenBrowser` step once there is one. | Key |
 | Gemini | Sign in with Google (same client as Gmail) when the build has a Google Cloud project, else an API key. | Token or key |
+
+**Browser sessions.** A sign-in that only needs a website's cookies takes them from the browser
+you already use: the default browser first, then any other (Chrome, Arc, Dia, Brave, Edge,
+Vivaldi, Comet, Chromium, Firefox, Zen; Safari only with Full Disk Access). If you aren't signed
+in, the page opens in your default browser and Shhh waits (up to 10 minutes) until the cookies
+appear. Chromium browsers encrypt cookies with a keychain key, so the first time macOS asks to
+let `shhh-auth` use "Chrome Safe Storage" (choose Always Allow). Where browsers can't be read
+(Windows), the built-in `shhh-web` window is the fallback.
+
+**`shhh-auth`, the sign-in keeper.** On macOS saved logins go through a small separate process,
+`shhh-auth` (crate `shhh-auth`), that the app starts on first use and leaves running. It owns the
+keychain items and reads browser cookies, over a Unix socket in the data folder (`auth.sock`,
+same user only). Because it's rebuilt rarely, rebuilding, updating or crashing the app never
+signs anyone out or brings up keychain prompts; an app rebuild keeps talking to the keeper that
+is already running. The first time the keeper reads items the app wrote before, macOS asks once
+per item. `SHHH_NO_AUTH_KEEPER=1` keeps secrets in-process; `SHHH_AUTH_BIN` points at a keeper
+built elsewhere.
 
 Secrets never touch the database, logs or config: connectors hand refreshed tokens to the
 engine, which writes them straight to the keychain (`app.shhh` service, account id as the
@@ -52,10 +73,18 @@ cargo test --workspace
   still works and Google Messages says the helper is missing. `SHHH_SKIP_GO=1` skips it on purpose;
   `SHHH_GM_BIN` points at a helper built elsewhere.
 - `scripts/bundle-mac.sh` always rebuilds, then copies `shhh`, `shhh-cli`, `shhh-gm` and
-  `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle.
-- **Google sign-in** needs a Desktop OAuth client, baked in at build time. Put it in
-  `.env.google` at the repo root (git ignores it) and every `cargo build`/`cargo run` picks it
-  up; exported variables of the same names win:
+  `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle. On a Mac without
+  Go it downloads `shhh-gm` from the latest GitHub release instead (`shhh-gm-macos-arm64`, checked
+  against `SHA256SUMS.txt`, or taken out of `Shhh-macos-arm64.tar.gz` on older releases);
+  `SHHH_NO_FETCH=1` turns that off.
+- **Google sign-in** uses each person's own Desktop OAuth client. Release builds carry none.
+  The first time someone adds Gmail (or Gemini with Google sign-in), Shhh opens Google Cloud's
+  "create client" page and asks for one field: paste the downloaded `client_secret_….json`
+  (or the client ID, a space, and the secret). It goes in the keychain under
+  `google-oauth-client` and is used from then on.
+
+  For your own dev builds, `.env.google` at the repo root (git ignored) still bakes a client in,
+  and exported variables of the same names win over both:
 
   ```sh
   SHHH_GOOGLE_CLIENT_ID=…apps.googleusercontent.com
@@ -63,7 +92,8 @@ cargo test --workspace
   SHHH_GOOGLE_PROJECT=my-project     # optional: lets Gemini use Google sign-in instead of a key
   ```
 
-  `shhh-cli doctor` says whether the build has it.
+  Order: environment, then the pasted client, then `.env.google`. CI never writes `.env.google`.
+  `shhh-cli doctor` says whether a client is set.
 
   Setup in Google Cloud Console: create a project, enable the Gmail API (and the Generative
   Language API for Gemini), set up the OAuth consent screen with the `https://mail.google.com/`
@@ -114,9 +144,15 @@ points it at another database (the default is the app's).
 accounts stay connected and an agent can send something, then `wait_for_events` to see what
 came back.
 
-The repo's `.mcp.json` registers it for Claude Code, using `.shhh-dev/` as its data folder so
-testing never touches the real inbox. To work against the real accounts instead:
-`claude mcp add shhh -- /path/to/shhh-cli mcp`.
+While the Shhh app is open it serves the same tools on `mcp.sock` in its data folder, and
+`shhh-cli mcp` just relays stdio to it, so an agent drives the app's own engine (no second set of
+connections, no double sends, changes show in the window). With the app closed, `shhh-cli mcp`
+starts its own engine on the same data. `shhh-cli mcp --sandbox` uses `./.shhh-dev` instead.
+
+The repo's `.mcp.json` registers two servers through `scripts/shhh-mcp.sh`, which runs an
+already-built `shhh-cli` (so Claude Code doesn't time out waiting for cargo): `shhh` (real data,
+the open app) and `shhh-sandbox` (`.shhh-dev/`). Build once with
+`cargo build --release -p shhh-app --bin shhh-cli`; `SHHH_CLI` picks a specific binary.
 
 ### The sandbox network
 

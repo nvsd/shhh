@@ -193,7 +193,7 @@ impl Connector for Sandbox {
                 let _ = sink.emit(incoming(&thread, reply_id, &who, &text, now_unix(), false)).await;
             });
         }
-        Ok(SendReceipt { remote_id: Some(id), sent_at: now_unix() })
+        Ok(SendReceipt { thread: None, remote_id: Some(id), sent_at: now_unix() })
     }
 
     async fn backfill(&self, thread: &str, _before: Option<&str>, limit: u32) -> Result<Backfill, ConnectorError> {

@@ -20,12 +20,20 @@ use shhh_core::{Channel, now_unix};
 
 /// Sessions untouched for longer than this aren't loaded at start.
 const RECENT: Duration = Duration::from_secs(30 * 24 * 3600);
-/// At most this many sessions at start, newest first.
+/// At most this many sessions are read, newest first.
 const MAX_SESSIONS: usize = 80;
 /// Messages per session loaded at start; older ones come with "load older".
-const START_MESSAGES: usize = 40;
+const START_MESSAGES: usize = 160;
+/// A first read of a longer transcript takes only its end (Codex sessions reach hundreds of MB).
+const TAIL_BYTES: u64 = 4 << 20;
+/// The most read for a transcript's first line.
+const HEAD_BYTES: u64 = 4 << 20;
 /// A session whose transcript changed this recently, mid-turn, counts as working.
 const WORKING_WINDOW: u64 = 120;
+/// A finished turn waits on you for this long; after that the session is idle.
+const WAITING_WINDOW: u64 = 24 * 3600;
+/// How long agents wait before their first read, so mail and messages reconnect first.
+const STARTUP_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
@@ -45,6 +53,11 @@ impl Agent {
 
     pub fn from_key(k: &str) -> Option<Agent> {
         Agent::ALL.into_iter().find(|a| a.key() == k)
+    }
+
+    /// The agent an AI account id names (`ai:claude-code`, `ai:codex`).
+    pub fn from_account(id: &shhh_core::AccountId) -> Option<Agent> {
+        (id.channel() == Some(Channel::Ai)).then(|| Agent::from_key(id.who())).flatten()
     }
 
     pub fn name(self) -> &'static str {
@@ -127,6 +140,12 @@ impl Activity {
             Activity::Idle => "idle",
         }
     }
+
+    /// The activity a session's subtitle ends with ("shhh · main · waiting on you").
+    pub fn from_subtitle(subtitle: &str) -> Option<Activity> {
+        let last = subtitle.rsplit(" · ").next()?;
+        [Activity::Working, Activity::Waiting, Activity::Idle].into_iter().find(|a| a.label() == last)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,11 +169,17 @@ pub struct Session {
     pub last_at: u64,
     lines: u64,
     offset: u64,
+    /// Byte position of `partial`'s start, and of the line being read: line ids come from it,
+    /// so they stay the same wherever reading started.
+    line_at: u64,
+    this_line_at: u64,
     partial: String,
     /// Every message so far, for "load older".
     pub entries: Vec<Entry>,
     /// What was last told to the engine, to send thread changes only.
     shown: Option<(String, String)>,
+    /// Tool calls (and their results) read from the current line, in order.
+    tools: Vec<Entry>,
 }
 
 impl Session {
@@ -164,29 +189,76 @@ impl Session {
 
     /// Feeds bytes appended to the transcript; returns the new messages.
     pub fn feed(&mut self, agent: Agent, bytes: &str) -> Vec<Entry> {
-        self.partial.push_str(bytes);
+        // Walk the lines in place: draining each one off the front would copy the rest of a
+        // half-gigabyte transcript once per line.
+        let mut buf = std::mem::take(&mut self.partial);
+        buf.push_str(bytes);
+        let mut start = 0;
         let mut out = Vec::new();
-        while let Some(i) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=i).collect();
+        while let Some(i) = buf[start..].find('\n') {
+            let line = &buf[start..start + i];
+            self.this_line_at = self.line_at + start as u64;
+            start += i + 1;
             self.lines += 1;
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let line = line.trim();
+            // Some writers put a record number before the JSON; read from the first brace.
+            let Some(v) = serde_json::from_str::<Value>(line)
+                .ok()
+                .or_else(|| serde_json::from_str(&line[line.find('{')?..]).ok())
+            else {
+                continue;
+            };
             let entry = match agent {
                 Agent::ClaudeCode => self.claude_line(&v),
                 Agent::Codex => self.codex_line(&v),
             };
-            if let Some(e) = entry {
+            let tools = std::mem::take(&mut self.tools);
+            for e in entry.into_iter().chain(tools) {
                 if e.from_me && self.first_prompt.is_none() {
                     self.first_prompt = Some(e.text.clone());
                 }
-                self.entries.push(e.clone());
-                out.push(e);
+                // A tool's result arrives after its call: it updates the call's message.
+                match self.entries.iter_mut().rev().take(400).find(|x| x.id == e.id) {
+                    Some(old) => *old = e.clone(),
+                    None => self.entries.push(e.clone()),
+                }
+                match out.iter_mut().rev().find(|x: &&mut Entry| x.id == e.id) {
+                    Some(old) => *old = e,
+                    None => out.push(e),
+                }
             }
         }
+        self.line_at += start as u64;
+        self.partial = buf[start..].to_owned();
         out
     }
 
     fn line_id(&self) -> String {
-        format!("{}:{}", self.id, self.lines)
+        format!("{}:{}", self.id, self.this_line_at)
+    }
+
+    /// Starts a first read of a long transcript: its first `HEAD_BYTES` for the session's
+    /// details and first prompt (the title), then only its last `TAIL_BYTES` for messages.
+    fn read_tail(&mut self, agent: Agent, path: &Path, len: u64) -> Vec<Entry> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = f.take(HEAD_BYTES).read_to_end(&mut head);
+        }
+        let mut probe = Session::new(self.id.clone());
+        probe.feed(agent, &String::from_utf8_lossy(&head));
+        self.id = probe.id;
+        self.cwd = probe.cwd;
+        self.branch = probe.branch;
+        self.title = probe.title;
+        self.first_prompt = probe.first_prompt;
+        let from = len - TAIL_BYTES;
+        let bytes = read_from(path, from);
+        let skip = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+        self.offset = from + bytes.len() as u64;
+        self.line_at = from + skip as u64;
+        self.partial.clear();
+        self.feed(agent, &String::from_utf8_lossy(&bytes[skip..]))
     }
 
     fn claude_line(&mut self, v: &Value) -> Option<Entry> {
@@ -216,7 +288,18 @@ impl Session {
             }
             "user" => {
                 self.mid_turn = true;
-                if v["isMeta"].as_bool() == Some(true) {
+                for b in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+                    let Some(tid) = b["tool_use_id"].as_str() else { continue };
+                    let output = match &b["content"] {
+                        Value::String(s) => s.clone(),
+                        c => content_text(c, &["text"]),
+                    };
+                    self.tool_result(tid, &output, b["is_error"].as_bool() == Some(true));
+                }
+                if v["isMeta"].as_bool() == Some(true)
+                    || v["isCompactSummary"].as_bool() == Some(true)
+                    || v["isVisibleInTranscriptOnly"].as_bool() == Some(true)
+                {
                     return None;
                 }
                 let text = content_text(&v["message"]["content"], &["text"]);
@@ -237,6 +320,16 @@ impl Session {
                     .is_some_and(|b| b.iter().any(|b| b["type"] == "tool_use"));
                 let stop = v["message"]["stop_reason"].as_str();
                 self.mid_turn = uses_tool || stop == Some("tool_use");
+                for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                    let Some(tid) = b["id"].as_str() else { continue };
+                    let (verb, detail) = claude_tool(b["name"].as_str().unwrap_or("Tool"), &b["input"], self.cwd.as_deref());
+                    self.tools.push(Entry {
+                        id: tid.to_owned(),
+                        from_me: false,
+                        text: tool_body(&verb, &detail, ""),
+                        at: at.unwrap_or(self.last_at),
+                    });
+                }
                 let text = content_text(content, &["text"]);
                 let text = text.trim();
                 if text.is_empty() {
@@ -248,7 +341,36 @@ impl Session {
         }
     }
 
+    /// Whether `text` from that side already arrived in this turn. Codex writes each message
+    /// twice in some versions (an `event_msg` and a `response_item`) and once in others (Codex
+    /// Desktop), so both are read and the second copy dropped.
+    fn said_this_turn(&self, from_me: bool, text: &str) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|e| e.from_me == from_me)
+            .any(|e| e.text.trim() == text.trim())
+    }
+
     fn codex_line(&mut self, v: &Value) -> Option<Entry> {
+        // Codex Desktop numbers its records ("ordinal") and may wrap the record in an envelope.
+        let v = if v["type"].is_string() {
+            v
+        } else {
+            ["item", "record", "rollout_item", "entry", "line"]
+                .iter()
+                .map(|k| &v[*k])
+                .find(|x| x["type"].is_string())
+                .unwrap_or(v)
+        };
+        let entry = self.codex_record(v)?;
+        if self.said_this_turn(entry.from_me, &entry.text) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn codex_record(&mut self, v: &Value) -> Option<Entry> {
         let p = &v["payload"];
         let at = v["timestamp"].as_str().and_then(iso_time);
         if let Some(t) = at {
@@ -262,6 +384,18 @@ impl Session {
                 }
                 self.cwd = p["cwd"].as_str().map(str::to_owned).or(self.cwd.take());
                 self.branch = p["git"]["branch"].as_str().map(str::to_owned).or(self.branch.take());
+                None
+            }
+            // A goal or name set for the thread is its best title.
+            ("event_msg", "thread_goal_updated") | ("event_msg", "thread_name_updated") | ("event_msg", "thread_renamed") => {
+                let t = ["title", "name", "goal", "thread_name"]
+                    .iter()
+                    .find_map(|k| p[*k].as_str().or_else(|| p[*k]["text"].as_str()).or_else(|| p[*k]["title"].as_str()))
+                    .map(|t| decode_entities(t).trim().to_owned())
+                    .filter(|t| !t.is_empty());
+                if t.is_some() {
+                    self.title = t;
+                }
                 None
             }
             ("event_msg", "task_started") => {
@@ -291,19 +425,109 @@ impl Session {
                 }
                 Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
             }
+            ("response_item", "message") => {
+                let from_me = match p["role"].as_str() {
+                    Some("user") => true,
+                    Some("assistant") => false,
+                    _ => return None,
+                };
+                // Codex Desktop labels each piece: only "user.text" is the person; AGENTS.md and
+                // other instructions also arrive as role "user".
+                let kinds = &p["internal_chat_message_metadata_passthrough"]["content_item_kinds"];
+                if from_me
+                    && let Some(k) = kinds.as_array()
+                    && !k.iter().any(|k| k == "user.text")
+                {
+                    return None;
+                }
+                let text = content_text(&p["content"], &["input_text", "output_text", "text"]);
+                let text = text.trim();
+                if text.is_empty() || is_injected(text) || text.starts_with("# AGENTS.md instructions") {
+                    return None;
+                }
+                if from_me {
+                    self.mid_turn = true;
+                    let text = spoken(text);
+                    if text.is_empty() {
+                        return None;
+                    }
+                    return Some(Entry { id, from_me, text, at: at.unwrap_or(self.last_at) });
+                }
+                Some(Entry { id, from_me, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            // Codex Desktop also reports finished items as events.
+            ("event_msg", "item_completed") => {
+                let item = &p["item"];
+                let from_me = match item["type"].as_str() {
+                    Some("UserMessage") => true,
+                    Some("AgentMessage") => false,
+                    _ => return None,
+                };
+                let text = content_text(&item["content"], &["text", "Text", "input_text", "output_text"]);
+                let text = text.trim();
+                if text.is_empty() || is_injected(text) {
+                    return None;
+                }
+                let text = if from_me { spoken(text) } else { text.to_owned() };
+                if text.is_empty() {
+                    return None;
+                }
+                if from_me {
+                    self.mid_turn = true;
+                }
+                Some(Entry { id, from_me, text, at: at.unwrap_or(self.last_at) })
+            }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
                 self.mid_turn = true;
+                let call = p["call_id"].as_str().or(p["id"].as_str())?;
+                let input = match (&p["arguments"], &p["input"]) {
+                    (Value::String(a), _) => serde_json::from_str(a).unwrap_or_else(|_| Value::String(a.clone())),
+                    (Value::Null, i) => i.clone(),
+                    (a, _) => a.clone(),
+                };
+                let (verb, detail) = codex_tool(p["name"].as_str().unwrap_or("tool"), &input, self.cwd.as_deref());
+                self.tools.push(Entry { id: format!("{}:{call}", self.id), from_me: false, text: tool_body(&verb, &detail, ""), at: at.unwrap_or(self.last_at) });
+                None
+            }
+            ("response_item", "function_call_output") | ("response_item", "custom_tool_call_output") => {
+                let call = p["call_id"].as_str()?;
+                let raw = match &p["output"] {
+                    Value::String(s) => s.clone(),
+                    o => o["output"].as_str().or(o["content"].as_str()).map(str::to_owned).unwrap_or_default(),
+                };
+                // Some versions wrap the output in JSON with its exit code.
+                let (out, failed) = match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v["output"].is_string() => (
+                        v["output"].as_str().unwrap_or_default().to_owned(),
+                        v["metadata"]["exit_code"].as_i64().is_some_and(|c| c != 0),
+                    ),
+                    _ => (raw, false),
+                };
+                let id = format!("{}:{call}", self.id);
+                self.tool_result(&id, &out, failed);
                 None
             }
             _ => None,
         }
     }
 
+    /// Puts a tool's output on its call's message.
+    fn tool_result(&mut self, id: &str, output: &str, failed: bool) {
+        let Some(call) = self.entries.iter().rev().take(400).chain(self.tools.iter()).find(|e| e.id == id) else { return };
+        let Some(t) = tool_call(&call.text) else { return };
+        let verb = if failed { format!("{}!", t.verb.trim_end_matches('!')) } else { t.verb.to_owned() };
+        let text = tool_body(&verb, t.detail, output);
+        let e = Entry { text, ..call.clone() };
+        self.tools.push(e);
+    }
+
     pub fn activity(&self, modified: u64, now: u64) -> Activity {
-        let fresh = now.saturating_sub(modified) < WORKING_WINDOW;
-        match (self.mid_turn, fresh) {
+        let age = now.saturating_sub(modified);
+        match (self.mid_turn, age < WORKING_WINDOW) {
             (true, true) => Activity::Working,
-            (false, _) if self.entries.last().is_some_and(|e| !e.from_me) => Activity::Waiting,
+            (false, _) if age < WAITING_WINDOW && self.entries.last().is_some_and(|e| !e.from_me) => {
+                Activity::Waiting
+            }
             _ => Activity::Idle,
         }
     }
@@ -328,6 +552,128 @@ impl Session {
     }
 }
 
+/// Marks a message body as one tool call of a coding agent, which the window draws as a compact
+/// row: `TOOL_MARK verb TAB detail`, then the tool's output on the lines after. A verb ending in
+/// `!` failed. The preview of such a message reads "Ran cargo build".
+pub const TOOL_MARK: char = shhh_core::model::TOOL_MARK;
+
+/// One tool call, read back from a message body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolCall<'a> {
+    /// "Ran", "Read", "Edited", "Searched", or the tool's own name.
+    pub verb: &'a str,
+    /// The command, file or pattern.
+    pub detail: &'a str,
+    pub output: &'a str,
+    pub failed: bool,
+}
+
+/// The tool call a message body holds, if it is one.
+pub fn tool_call(body: &str) -> Option<ToolCall<'_>> {
+    let rest = body.strip_prefix(TOOL_MARK)?;
+    let (head, output) = rest.split_once('\n').unwrap_or((rest, ""));
+    let (verb, detail) = head.split_once('\t').unwrap_or((head, ""));
+    let failed = verb.ends_with('!');
+    Some(ToolCall { verb: verb.trim_end_matches('!'), detail, output, failed })
+}
+
+/// Longest tool output kept: its head and tail.
+const TOOL_HEAD: usize = 6000;
+const TOOL_TAIL: usize = 2000;
+
+fn tool_body(verb: &str, detail: &str, output: &str) -> String {
+    let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+    let output = output.trim_end();
+    let output = if output.len() > TOOL_HEAD + TOOL_TAIL {
+        let head = output.char_indices().take_while(|(i, _)| *i < TOOL_HEAD).last().map_or(0, |(i, c)| i + c.len_utf8());
+        let mut tail = output.len() - TOOL_TAIL;
+        while !output.is_char_boundary(tail) {
+            tail += 1;
+        }
+        let cut = output[head..tail].lines().count();
+        format!("{}\n… {cut} more lines …\n{}", &output[..head], &output[tail..])
+    } else {
+        output.to_owned()
+    };
+    if output.is_empty() { format!("{TOOL_MARK}{verb}\t{detail}") } else { format!("{TOOL_MARK}{verb}\t{detail}\n{output}") }
+}
+
+/// A path as the session sees it: relative to its folder when inside it.
+fn short_path(p: &str, cwd: Option<&str>) -> String {
+    if let Some(c) = cwd
+        && let Some(rest) = p.strip_prefix(c)
+        && let Some(rest) = rest.strip_prefix('/')
+    {
+        return rest.to_owned();
+    }
+    p.to_owned()
+}
+
+/// What a Claude Code tool call did, in a word, and on what.
+fn claude_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String) {
+    let s = |k: &str| input[k].as_str().unwrap_or_default().to_owned();
+    let path = |k: &str| short_path(input[k].as_str().unwrap_or_default(), cwd);
+    let name = name.rsplit("__").next().unwrap_or(name);
+    match name {
+        "Bash" | "BashOutput" => ("Ran".into(), s("command")),
+        "Read" => ("Read".into(), path("file_path")),
+        "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited".into(), if input["file_path"].is_string() { path("file_path") } else { path("notebook_path") }),
+        "Write" => ("Wrote".into(), path("file_path")),
+        "Grep" => ("Searched".into(), s("pattern")),
+        "Glob" => ("Listed".into(), s("pattern")),
+        "LS" => ("Listed".into(), path("path")),
+        "WebFetch" => ("Fetched".into(), s("url")),
+        "WebSearch" => ("Searched the web".into(), s("query")),
+        "Task" | "Agent" => ("Started an agent".into(), s("description")),
+        "TodoWrite" => ("Updated the plan".into(), String::new()),
+        "Skill" => ("Used skill".into(), s("skill")),
+        _ => {
+            let first = input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
+            (name.replace('_', " "), first.to_owned())
+        }
+    }
+}
+
+/// What a Codex tool call did, in a word, and on what.
+fn codex_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String) {
+    let command = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => {
+                let parts: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                // ["bash", "-lc", "the command"] is the command itself.
+                match parts.as_slice() {
+                    [sh, flag, cmd] if sh.ends_with("sh") && flag.starts_with('-') => (*cmd).to_owned(),
+                    _ => parts.join(" "),
+                }
+            }
+            _ => String::new(),
+        }
+    };
+    match name {
+        "shell" | "exec_command" | "shell_command" | "local_shell" | "container.exec" => {
+            let c = [&input["command"], &input["cmd"]].into_iter().find(|v| !v.is_null()).map(command).unwrap_or_default();
+            ("Ran".into(), c)
+        }
+        "apply_patch" => {
+            let patch = input.as_str().map(str::to_owned).unwrap_or_else(|| command(&input["input"]));
+            let files: Vec<String> = patch
+                .lines()
+                .filter_map(|l| ["*** Update File: ", "*** Add File: ", "*** Delete File: "].iter().find_map(|p| l.strip_prefix(p)))
+                .map(|f| short_path(f.trim(), cwd))
+                .collect();
+            ("Edited".into(), files.join(", "))
+        }
+        "read_file" | "view_image" => ("Read".into(), short_path(input["path"].as_str().unwrap_or_default(), cwd)),
+        "update_plan" => ("Updated the plan".into(), String::new()),
+        "web_search" => ("Searched the web".into(), input["query"].as_str().unwrap_or_default().to_owned()),
+        _ => {
+            let first = input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())).unwrap_or_default();
+            (name.rsplit('.').next().unwrap_or(name).replace('_', " "), first.to_owned())
+        }
+    }
+}
+
 /// Text blocks of a message's content (a string, or an array of typed blocks).
 fn content_text(content: &Value, kinds: &[&str]) -> String {
     match content {
@@ -347,7 +693,8 @@ fn content_text(content: &Value, kinds: &[&str]) -> String {
 /// those elements; anything else wrapped in tags is reduced to its text. Plain prompts come back
 /// unchanged.
 pub fn spoken(text: &str) -> String {
-    let text = text.trim();
+    let decoded = unwrap_harness(&decode_entities(text));
+    let text = decoded.trim();
     if !text.starts_with('<') {
         return text.to_owned();
     }
@@ -380,6 +727,77 @@ pub fn spoken(text: &str) -> String {
         strip_tags(text)
     } else {
         said.join("\n\n")
+    }
+}
+
+/// HTML entities decoded, also when encoded more than once (`&amp;amp;#34;`).
+fn decode_entities(text: &str) -> String {
+    let mut s = text.to_owned();
+    for _ in 0..4 {
+        if !s.contains('&') {
+            break;
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let end = tail[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '#').map(|e| e + 1);
+            let decoded = end.filter(|e| tail[*e..].starts_with(';')).and_then(|e| {
+                let name = &tail[1..e];
+                let c = match name {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
+                        Some(h) => u32::from_str_radix(h, 16).ok(),
+                        None => n.parse().ok(),
+                    })
+                    .and_then(char::from_u32),
+                };
+                c.map(|c| (c, e + 1))
+            });
+            match decoded {
+                Some((c, len)) => {
+                    out.push(c);
+                    rest = &tail[len..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        if out == s {
+            break;
+        }
+        s = out;
+    }
+    s
+}
+
+/// A prompt without the lines a harness put in front of what the person asked:
+/// `[Local: work on my computer in "/Users/…"]`, `Local session (from a project …)`.
+fn unwrap_harness(text: &str) -> String {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("[Local:") {
+            match rest.find(']') {
+                Some(e) => rest = rest[e + 1..].trim_start(),
+                None => return String::new(),
+            }
+        } else if rest.starts_with("Local session (from a project") {
+            rest = match rest.find('\n') {
+                Some(e) => rest[e + 1..].trim_start(),
+                None => "",
+            };
+        } else {
+            return rest.to_owned();
+        }
     }
 }
 
@@ -422,7 +840,10 @@ fn strip_tags(text: &str) -> String {
 
 /// Text the agent or its harness put in the user's turn, not something the person typed.
 fn is_injected(text: &str) -> bool {
-    const TAGS: [&str; 9] = [
+    const TAGS: [&str; 12] = [
+        "This session is being continued from a previous conversation",
+        "The summarized conversation",
+        "Summary of the conversation so far",
         "<command-",
         "<local-command",
         "<system-reminder>",
@@ -522,18 +943,44 @@ impl AgentConnector {
         out
     }
 
-    /// Reads what changed since the last look and tells the engine.
-    async fn scan(&self, first: bool) -> Result<(), ConnectorError> {
+    /// Reads what changed since the last look and tells the engine. The reading is plain file
+    /// work, so it runs off the async workers and never holds up other accounts.
+    async fn scan(self: &Arc<Self>) -> Result<(), ConnectorError> {
+        let me = self.clone();
+        let events = tokio::task::spawn_blocking(move || me.collect())
+            .await
+            .map_err(|e| ConnectorError::Fatal(format!("Couldn't read {}'s sessions: {e}", self.agent.name())))?;
+        for (i, e) in events.into_iter().enumerate() {
+            self.sink.emit(e).await?;
+            if i % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The events for what changed since the last look.
+    fn collect(&self) -> Vec<Event> {
         let now = now_unix();
         let files = self.transcripts();
         let mut events = Vec::new();
+        let (found, mut old, mut beyond, mut added, mut empty) = (files.len(), 0, 0, 0, 0);
+        let first_look = self.sessions.lock().unwrap().is_empty();
         {
             let mut sessions = self.sessions.lock().unwrap();
             for (i, (path, modified)) in files.into_iter().enumerate() {
                 let known = sessions.contains_key(&path);
-                if !known && first && (i >= MAX_SESSIONS || now.saturating_sub(modified) > RECENT.as_secs()) {
+                // Only the newest sessions, on every look: an old transcript is never taken in
+                // later just because it wasn't read at the start.
+                if !known && now.saturating_sub(modified) > RECENT.as_secs() {
+                    old += 1;
                     continue;
                 }
+                if !known && i >= MAX_SESSIONS {
+                    beyond += 1;
+                    continue;
+                }
+
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
                 let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
                     session: Session::new(stem_id(&path)),
@@ -546,7 +993,9 @@ impl AgentConnector {
                     // Rewritten from the start: read it again.
                     t.session = Session::new(stem_id(&path));
                 }
-                if len > t.session.offset {
+                if t.session.offset == 0 && len > TAIL_BYTES + HEAD_BYTES {
+                    fresh = t.session.read_tail(self.agent, &t.path, len);
+                } else if len > t.session.offset {
                     let bytes = read_from(&t.path, t.session.offset);
                     t.session.offset += bytes.len() as u64;
                     fresh = t.session.feed(self.agent, &String::from_utf8_lossy(&bytes));
@@ -557,27 +1006,16 @@ impl AgentConnector {
                 }
                 let s = &mut t.session;
                 if s.entries.is_empty() {
+                    if !known {
+                        empty += 1;
+                    }
                     continue;
                 }
-                let activity = s.activity(modified, now);
-                let shown = (s.title(), s.subtitle(activity));
-                if s.shown.as_ref() != Some(&shown) || !fresh.is_empty() {
-                    events.push(Event::Thread(ThreadUpsert {
-                        remote_id: s.id.clone(),
-                        kind: ThreadKind::AiChat,
-                        title: Some(shown.0.clone()),
-                        subtitle: Some(shown.1.clone()),
-                        participants: vec![Participant {
-                            remote_id: self.agent.key().into(),
-                            name: self.agent.name().into(),
-                            handle: None,
-                            is_me: false,
-                        }],
-                        last_activity: Some(s.last_at.max(1)),
-                        ..Default::default()
-                    }));
-                    s.shown = Some(shown);
+                if !known {
+                    added += 1;
                 }
+                let had_fresh = !fresh.is_empty();
+                // Messages before the thread, so the newest one becomes the row's preview.
                 for e in fresh {
                     let local_id = if e.from_me { self.take_pending(&s.id, &e.text) } else { None };
                     events.push(Event::Message(MessageUpsert {
@@ -595,12 +1033,40 @@ impl AgentConnector {
                         ..Default::default()
                     }));
                 }
+                let activity = s.activity(modified, now);
+                let shown = (s.title(), s.subtitle(activity));
+                if s.shown.as_ref() != Some(&shown) || had_fresh {
+                    events.push(Event::Thread(ThreadUpsert {
+                        remote_id: s.id.clone(),
+                        kind: ThreadKind::AiChat,
+                        title: Some(shown.0.clone()),
+                        subtitle: Some(shown.1.clone()),
+                        participants: vec![Participant {
+                            remote_id: self.agent.key().into(),
+                            name: self.agent.name().into(),
+                            handle: None,
+                            is_me: false,
+                        }],
+                        last_activity: Some(s.last_at.max(1)),
+                        ..Default::default()
+                    }));
+                    s.shown = Some(shown);
+                }
             }
         }
-        for e in events {
-            self.sink.emit(e).await?;
+        if first_look || added > 0 {
+            tracing::info!(
+                agent = self.agent.key(),
+                found,
+                added,
+                empty,
+                skipped_old = old,
+                skipped_over_cap = beyond,
+                events = events.len(),
+                "read agent sessions"
+            );
         }
-        Ok(())
+        events
     }
 
     fn take_pending(&self, thread: &str, text: &str) -> Option<String> {
@@ -636,9 +1102,12 @@ fn read_from(path: &Path, offset: u64) -> Vec<u8> {
     {
         let _ = f.read_to_end(&mut buf);
     }
-    // Only whole UTF-8: keep a cut multi-byte character for the next read.
-    while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-        buf.pop();
+    // Only whole UTF-8: keep a character cut at the end for the next read. A bad byte inside
+    // stays (it's read lossily) rather than throwing away everything after it.
+    if let Err(e) = std::str::from_utf8(&buf)
+        && e.error_len().is_none()
+    {
+        buf.truncate(e.valid_up_to());
     }
     buf
 }
@@ -681,10 +1150,11 @@ impl Connector for AgentConnector {
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
-        self.scan(true).await?;
+        tokio::time::sleep(STARTUP_DELAY).await;
+        self.scan().await?;
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            self.scan(false).await?;
+            self.scan().await?;
         }
     }
 
@@ -730,7 +1200,7 @@ impl Connector for AgentConnector {
                 }))
                 .await;
         });
-        Ok(SendReceipt { remote_id: None, sent_at: now_unix() })
+        Ok(SendReceipt { thread: None, remote_id: None, sent_at: now_unix() })
     }
 
     async fn backfill(
@@ -769,6 +1239,7 @@ impl Connector for AgentConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn wrapped_prompts_give_what_was_said() {
@@ -778,6 +1249,13 @@ mod tests {
         assert_eq!(spoken(relay), "Build the \"mini\" mode.");
         assert_eq!(spoken("<foo>hello</foo> world").split_whitespace().collect::<Vec<_>>(), ["hello", "world"]);
         assert_eq!(spoken("fix the build"), "fix the build");
+        assert_eq!(
+            spoken("[Local: work on my computer in &amp;amp;#34;/Users/z/app&amp;amp;#34;]\nmake the logo &amp;quot;louder&amp;quot;"),
+            "make the logo \"louder\""
+        );
+        assert_eq!(spoken("Local session (from a project chat)\nship it"), "ship it");
+        assert_eq!(spoken("Tom &amp; Jerry &#x41; &bogus; & more"), "Tom & Jerry A &bogus; & more");
+        assert!(is_injected("This session is being continued from a previous conversation that ran out of context."));
         let mut s = Session::new("s".into());
         let line = serde_json::json!({"type":"user","uuid":"u","message":{"content": wake}}).to_string() + "\n";
         s.feed(Agent::ClaudeCode, &line);
@@ -842,6 +1320,124 @@ mod tests {
         assert_eq!(s.title(), "add a test");
         assert_eq!(s.activity(0, 10), Activity::Waiting);
         assert_eq!(s.subtitle(Activity::Waiting), "app · dev · waiting on you");
+    }
+
+    #[test]
+    fn reads_a_codex_desktop_rollout() {
+        // Codex Desktop (0.177.1): numbered records; each message as a response item and an
+        // item_completed event; AGENTS.md arrives as role "user".
+        let t = [
+            r##"{"timestamp":"2026-12-17T08:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"d-1","session_id":"d-1","cwd":"/Users/z/app","originator":"Codex Desktop","cli_version":"0.177.1","account_scoped":true,"creator_user_id":"u","source":"vscode"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"be good"}]}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /Users/z/app"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:02Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the build"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:02Z","ordinal":5,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"m1","content":[{"type":"text","text":"fix the build"}]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:03Z","ordinal":6,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c","name":"exec","input":"ls"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:09Z","ordinal":7,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Fixed."}],"phase":"final"}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:09Z","ordinal":8,"type":"response_item","payload":{"type":"message","role":"assistant","status":"completed","phase":"final","content":[{"type":"output_text","text":"Fixed.","annotations":[]}]}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:10Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete"}}"##,
+        ];
+        let mut s = Session::new("x".into());
+        let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
+        assert_eq!(s.id, "d-1");
+        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "fix the build"), (false, "Fixed.")]);
+        assert_eq!(s.title(), "fix the build");
+        assert_eq!(s.activity(0, 10), Activity::Waiting);
+        assert_eq!(s.subtitle(Activity::Waiting), "app · waiting on you");
+    }
+
+    #[test]
+    fn codex_messages_written_twice_show_once() {
+        let t = [
+            r#"{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"c-2"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:02Z","type":"event_msg","payload":{"type":"agent_message","message":"Done."}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
+            r#"7 {"timestamp":"2026-12-17T08:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+        ];
+        let mut s = Session::new("x".into());
+        let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
+        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "continue"), (false, "Done."), (true, "continue")]);
+    }
+
+    #[test]
+    fn old_sessions_stay_out_on_later_looks_too() {
+        let root = std::env::temp_dir().join(format!("shhh-agents-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let line = |id: &str| {
+            format!(
+                "{{\"timestamp\":\"2026-12-17T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-17T08:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"hi {id}\"}}}}\n"
+            )
+        };
+        let fresh = day.join("rollout-new.jsonl");
+        std::fs::write(&fresh, line("new")).unwrap();
+        let old = day.join("rollout-old.jsonl");
+        std::fs::write(&old, line("old")).unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(90 * 24 * 3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(long_ago).unwrap();
+        // A bad byte inside a transcript doesn't hide the rest of it.
+        let mut bytes = line("bad").into_bytes();
+        bytes.splice(40..40, [0xff]);
+        std::fs::write(day.join("rollout-bad.jsonl"), bytes).unwrap();
+
+        let (sink, _rx) = EventSink::channel(shhh_core::AccountId::new(Channel::Ai, "codex"), 64);
+        let c = AgentConnector { agent: Agent::Codex, root: root.clone(), sink, sessions: Mutex::default(), pending: Mutex::default() };
+        let threads = |ev: Vec<Event>| {
+            let mut t: Vec<String> = ev
+                .into_iter()
+                .filter_map(|e| if let Event::Thread(t) = e { Some(t.remote_id) } else { None })
+                .collect();
+            t.sort();
+            t
+        };
+        assert_eq!(threads(c.collect()), ["new", "rollout-bad"]);
+        assert!(threads(c.collect()).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_huge_transcript_is_read_from_its_end() {
+        let root = std::env::temp_dir().join(format!("shhh-agents-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut body = String::from(r#"{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"big","cwd":"/Users/z/app"}}"#);
+        body.push('\n');
+        let pad = "x".repeat(1000);
+        let mut n = 0;
+        while body.len() < 12 << 20 {
+            n += 1;
+            body += &format!(
+                "{{\"timestamp\":\"2026-12-17T08:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"ask {n}\"}}}}\n\
+                 {{\"timestamp\":\"2026-12-17T08:00:02Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"pad\":\"{pad}\"}}}}\n"
+            );
+        }
+        let path = root.join("rollout-big.jsonl");
+        std::fs::write(&path, &body).unwrap();
+        let (sink, _rx) = EventSink::channel(shhh_core::AccountId::new(Channel::Ai, "codex"), 64);
+        let c = AgentConnector { agent: Agent::Codex, root: root.clone(), sink, sessions: Mutex::default(), pending: Mutex::default() };
+        let started = std::time::Instant::now();
+        let ev = c.collect();
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        let texts: Vec<String> = ev
+            .iter()
+            .filter_map(|e| if let Event::Message(m) = e { Some(shhh_core::model::plain_text(&m.parts)) } else { None })
+            .collect();
+        assert_eq!(texts.len(), START_MESSAGES);
+        assert_eq!(texts.last().unwrap(), &format!("ask {n}"));
+        assert!(ev.iter().any(|e| matches!(e, Event::Thread(t) if t.remote_id == "big" && t.title.as_deref() == Some("ask 1"))));
+        // Appending later is read from where it left off, with ids by byte position.
+        let at = body.len();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(br#"{"timestamp":"2026-12-17T09:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}}"#).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\n").unwrap();
+        let ev = c.collect();
+        let ids: Vec<String> = ev.iter().filter_map(|e| if let Event::Message(m) = e { Some(m.remote_id.clone()) } else { None }).collect();
+        assert_eq!(ids, [format!("big:{at}")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

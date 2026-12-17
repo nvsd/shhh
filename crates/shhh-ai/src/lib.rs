@@ -101,14 +101,20 @@ impl ConnectorFactory for AiFactory {
     }
 
     fn build(&self, init: ConnectorInit) -> Result<Arc<dyn Connector>, ConnectorError> {
+        // Coding agents on this computer (`ai:claude-code`, `ai:codex`) go by the account id,
+        // never by what the keychain holds: they have no key, and a missing or stray entry must
+        // not send them down the API-key path ("Add the key again").
+        if let Some(agent) = agents::Agent::from_account(&init.account) {
+            return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
+        }
         let raw: serde_json::Value = serde_json::from_slice(&init.secret).unwrap_or_default();
-        // Coding agents on this computer (`ai:claude-code`, `ai:codex`).
         if let Some(agent) = raw["agent"].as_str().and_then(agents::Agent::from_key) {
             return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
         }
         // Existing chats read from the provider's website (`ai:chatgpt-web`).
         if raw["web"].as_str() == Some(web_chats::CHATGPT_KEY) {
-            return Ok(Arc::new(web_chats::ChatGptConnector::new(init.sink)));
+            let session = web_chats::session_cookies(&raw);
+            return Ok(Arc::new(web_chats::ChatGptConnector::new(init.sink).with_session(session)));
         }
         let secret: AiSecret = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Add the key again".into()))?;
@@ -126,6 +132,11 @@ impl ConnectorFactory for AiFactory {
             model: Box::new(client),
             sink: init.sink,
         }))
+    }
+
+    /// Coding agents read files on this computer; they start without a keychain entry.
+    fn needs_secret_for(&self, account: &shhh_core::AccountId) -> bool {
+        agents::Agent::from_account(account).is_none()
     }
 
     /// `variant` is the provider key: `claude`, `claude-projects`, `gemini-ultra`, `openai` or
@@ -322,7 +333,7 @@ impl Connector for AiConnector {
                 ..Default::default()
             }))
             .await?;
-        Ok(SendReceipt { remote_id: Some(out.local_id), sent_at: now })
+        Ok(SendReceipt { thread: None, remote_id: Some(out.local_id), sent_at: now })
     }
 }
 

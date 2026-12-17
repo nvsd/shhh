@@ -50,6 +50,8 @@ pub struct Changes {
     pub secrets: Vec<(AccountId, Vec<u8>)>,
     /// Incoming messages that are new and unread, for notifications.
     pub fresh: Vec<MessageId>,
+    /// Threads started here that now live under the network's id: (old, new).
+    pub moved: Vec<(ThreadId, ThreadId)>,
 }
 
 impl Changes {
@@ -59,6 +61,7 @@ impl Changes {
             && self.gone.is_empty()
             && self.typing.is_empty()
             && self.secrets.is_empty()
+            && self.moved.is_empty()
     }
 
     pub fn merge(&mut self, other: Changes) {
@@ -68,6 +71,7 @@ impl Changes {
         self.typing.extend(other.typing);
         self.secrets.extend(other.secrets);
         self.fresh.extend(other.fresh);
+        self.moved.extend(other.moved);
     }
 }
 
@@ -208,7 +212,22 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        self.migrate()
+        self.migrate()?;
+        self.drop_echoed_copies()
+    }
+
+    /// Earlier builds could keep both our copy of a sent message and the network's echo of it
+    /// (the echo carried no tmp id). Drops our copy wherever the echo is already here.
+    fn drop_echoed_copies(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM messages WHERE from_me = 1 AND remote_id LIKE 'local:%' AND status != 'failed'
+               AND EXISTS (SELECT 1 FROM messages e WHERE e.thread_id = messages.thread_id
+                   AND e.from_me = 1 AND e.remote_id NOT LIKE 'local:%'
+                   AND e.body_text = messages.body_text AND abs(e.sent_at - messages.sent_at) <= 300);
+             DELETE FROM outbox WHERE state != 'queued'
+               AND local_id NOT IN (SELECT local_id FROM messages WHERE local_id IS NOT NULL);",
+        )?;
+        Ok(())
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -488,6 +507,64 @@ impl Store {
         Ok(Some(ThreadId(thread)))
     }
 
+    /// A thread started here reached the network as `remote`: everything in it moves to the
+    /// network's thread (made from this one when it isn't here yet), and this one goes. Returns
+    /// the thread's new id, or `None` when `local` is gone or already is `remote`.
+    pub fn adopt_thread(&mut self, local: &ThreadId, remote: &str) -> Result<Option<ThreadId>> {
+        let tx = self.conn.transaction()?;
+        let account: Option<String> = tx
+            .query_row("SELECT account_id FROM threads WHERE id = ?1", params![local.0], |r| r.get(0))
+            .optional()?;
+        let Some(account) = account else { return Ok(None) };
+        let to = ThreadId::scoped(&AccountId(account), remote);
+        if &to == local {
+            return Ok(None);
+        }
+        let exists = tx
+            .query_row("SELECT 1 FROM threads WHERE id = ?1", params![to.0], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !exists {
+            // A copy of the row under the new id; foreign keys keep the old one until it's empty.
+            let cols: Vec<String> = tx
+                .prepare("SELECT name FROM pragma_table_info('threads')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let picks: Vec<&str> = cols
+                .iter()
+                .map(|c| match c.as_str() {
+                    "id" => "?2",
+                    "remote_id" => "?3",
+                    other => other,
+                })
+                .collect();
+            tx.execute(
+                &format!(
+                    "INSERT INTO threads ({}) SELECT {} FROM threads WHERE id = ?1",
+                    cols.join(", "),
+                    picks.join(", ")
+                ),
+                params![local.0, to.0, remote],
+            )?;
+        }
+        tx.execute("UPDATE messages SET thread_id = ?2 WHERE thread_id = ?1", params![local.0, to.0])?;
+        tx.execute("UPDATE outbox SET thread_id = ?2 WHERE thread_id = ?1", params![local.0, to.0])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO participants (thread_id, remote_id, name, handle, is_me, person_id)
+             SELECT ?2, remote_id, name, handle, is_me, person_id FROM participants WHERE thread_id = ?1",
+            params![local.0, to.0],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO drafts (thread_id, body, ai, spans)
+             SELECT ?2, body, ai, spans FROM drafts WHERE thread_id = ?1",
+            params![local.0, to.0],
+        )?;
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![local.0])?;
+        refresh_preview(&tx, &to.0)?;
+        tx.commit()?;
+        Ok(Some(to))
+    }
+
     /// The send failed. With `retry`, it goes back in the queue; otherwise the message shows
     /// red with `reason` and waits for a retry tap ([`Store::retry_send`]).
     pub fn mark_send_failed(
@@ -733,7 +810,7 @@ impl Store {
                     m.from_me, m.sent_at, m.body_text
              FROM messages m
              JOIN threads t ON t.id = m.thread_id
-             WHERE m.seq > ?1
+             WHERE m.seq > ?1 AND substr(m.body_text, 1, 1) != char(8291)
              ORDER BY m.seq ASC
              LIMIT ?2",
         )?;
@@ -1062,10 +1139,31 @@ impl Store {
         Ok(hash)
     }
 
+    /// A downloaded attachment, filed under its network id (`blobs/r-<sha256 of remote>`).
+    pub fn put_remote_blob(&self, remote: &str, bytes: &[u8]) -> Result<Option<PathBuf>> {
+        let Some(dir) = &self.blobs else { return Ok(None) };
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(remote_blob_name(remote));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(Some(path))
+    }
+
+    pub fn remote_blob(&self, remote: &str) -> Option<PathBuf> {
+        let p = self.blobs.as_ref()?.join(remote_blob_name(remote));
+        p.exists().then_some(p)
+    }
+
     pub fn blob_path(&self, sha256: &str) -> Option<PathBuf> {
         let p = self.blobs.as_ref()?.join(sha256);
         p.exists().then_some(p)
     }
+}
+
+fn remote_blob_name(remote: &str) -> String {
+    let h: String = Sha256::digest(remote.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("r-{h}")
 }
 
 fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
@@ -1229,7 +1327,8 @@ fn apply_one(tx: &Transaction<'_>, env: &Envelope, ch: &mut Changes) -> Result<(
                 tx.execute(
                     "UPDATE threads SET read_at = max(read_at, min(?2, last_activity)),
                          unread = (SELECT count(*) FROM messages m WHERE m.thread_id = ?1
-                                   AND m.from_me = 0 AND m.sent_at > ?2)
+                                   AND m.from_me = 0 AND m.sent_at > ?2
+                                   AND substr(m.body_text, 1, 1) != char(8291))
                      WHERE id = ?1",
                     params![tid.0, at],
                 )?;
@@ -1348,8 +1447,24 @@ fn upsert_message(
     let parts = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
     let id = MessageId::scoped(account, &m.remote_id);
 
-    // Our own send echoed back: adopt the pending row instead of adding a second one.
-    if let Some(local) = &m.local_id {
+    // Our own send echoed back: adopt the pending row instead of adding a second one. Some
+    // networks drop our tmp id on the echo; then the same text from us in the same thread
+    // within five minutes is the match.
+    let echo_of: Option<String> = match (&m.local_id, m.from_me) {
+        (Some(l), _) => Some(l.clone()),
+        (None, true) => tx
+            .query_row(
+                "SELECT local_id FROM messages WHERE thread_id = ?1 AND from_me = 1
+                     AND remote_id LIKE 'local:%' AND local_id IS NOT NULL AND body_text = ?2
+                     AND abs(sent_at - ?3) <= 300 AND id != ?4
+                 ORDER BY seq LIMIT 1",
+                params![thread.0, text, m.sent_at as i64, id.0],
+                |r| r.get(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    if let Some(local) = &echo_of {
         let pending: Option<String> = tx
             .query_row(
                 "SELECT id FROM messages WHERE local_id = ?1 AND account_id = ?2",
@@ -1363,9 +1478,11 @@ fn upsert_message(
                     "DELETE FROM messages WHERE id = ?1 AND local_id IS NULL",
                     params![id.0],
                 )?;
+                // The echo also says which thread it went to: a first email or text sent
+                // from a thread started here lands in the network's new thread.
                 tx.execute(
-                    "UPDATE messages SET id = ?2, remote_id = ?3, sent_at = ?4 WHERE id = ?1",
-                    params![pid, id.0, m.remote_id, m.sent_at as i64],
+                    "UPDATE messages SET id = ?2, remote_id = ?3, sent_at = ?4, thread_id = ?5 WHERE id = ?1",
+                    params![pid, id.0, m.remote_id, m.sent_at as i64, thread.0],
                 )?;
             }
             tx.execute("DELETE FROM outbox WHERE local_id = ?1", params![local])?;
@@ -1437,6 +1554,14 @@ fn upsert_message(
             m.ai,
         ],
     )?;
+    // A coding agent's tool call moves the thread but isn't news: no unread, no preview.
+    if shhh_core::model::is_tool_call(&text) {
+        tx.execute(
+            "UPDATE threads SET last_activity = max(last_activity, ?2) WHERE id = ?1",
+            params![thread.0, m.sent_at as i64],
+        )?;
+        return Ok(None);
+    }
     bump_thread(tx, &thread.0, m.sent_at, &text, m.from_me)?;
 
     if m.from_me && !m.historical {
@@ -1490,6 +1615,7 @@ fn refresh_preview(tx: &Transaction<'_>, thread: &str) -> rusqlite::Result<()> {
     let newest: Option<(String, bool, i64)> = tx
         .query_row(
             "SELECT body_text, from_me, sent_at FROM messages WHERE thread_id = ?1
+               AND substr(body_text, 1, 1) != char(8291)
              ORDER BY sent_at DESC, seq DESC LIMIT 1",
             params![thread],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

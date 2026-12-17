@@ -30,7 +30,7 @@ pub use inbox::{Filter, Inbox};
 pub use login::{Login, LoginInput, LoginStep, NewAccount};
 pub use model::{
     Account, AccountId, AccountState, HistoryTurn, MessageId, MessageStatus, Part, Participant,
-    Reaction, ThreadKind, local_id,
+    Reaction, ThreadKind, local_id, NEW_THREAD, new_thread_id, is_new_thread,
 };
 pub use secrets::{MemorySecrets, SecretStore};
 pub use time::{now_unix, relative_label};

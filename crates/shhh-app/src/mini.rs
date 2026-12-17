@@ -473,6 +473,13 @@ impl Mini {
     /// Keys the composer takes before the text field does.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let count = self.options().len();
+        if let Some(by) = crate::ctrl_np(ev)
+            && self.menu_open()
+            && count > 0
+        {
+            self.sel = (self.sel + count).wrapping_add_signed(by as isize) % count;
+            return true;
+        }
         match ev.key {
             Key::Down if self.menu_open() && count > 0 => self.sel = (self.sel + 1) % count,
             Key::Up if self.menu_open() && count > 0 => self.sel = (self.sel + count - 1) % count,

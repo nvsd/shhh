@@ -14,9 +14,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -50,7 +53,14 @@ type helper struct {
 	// Pairing in progress.
 	pairAuth *libgm.AuthData
 	pairSess *libgm.PairingSession
-	fullSync bool
+
+	// Connection state. libgm never sends ClientReady: the session is usable once Google
+	// sends a BROWSER_ACTIVE alert, and that is when the conversation list is fetched.
+	fullSync  bool
+	ready     bool
+	syncedAny bool
+	syncing   sync.Mutex
+	sims      []*gmproto.SIMCard
 }
 
 func main() {
@@ -143,6 +153,8 @@ func (h *helper) handle(req request) {
 		}
 	case "backfill":
 		result, err = h.backfill(ctx, req.Params)
+	case "media":
+		result, err = h.media(ctx, req.Params)
 	case "logout":
 		if h.client != nil {
 			err = h.client.UnpairGaia(ctx)
@@ -216,6 +228,7 @@ func (h *helper) start(ctx context.Context, params json.RawMessage) (any, error)
 		}
 		return nil, err
 	}
+	go h.syncIfStillEmpty()
 	return map[string]any{"email": h.client.Config.GetDeviceInfo().GetEmail()}, nil
 }
 
@@ -301,15 +314,27 @@ func (h *helper) loginWait(ctx context.Context) (any, error) {
 func (h *helper) onEvent(evt any) {
 	switch e := evt.(type) {
 	case *events.ClientReady:
-		h.emit("status", map[string]any{"state": "live"})
-		h.saveSession()
+		// Older libgm sent this; the current one doesn't. Kept so either works.
 		for _, c := range e.Conversations {
 			h.conversation(c)
 		}
-		if h.fullSync {
-			h.fullSync = false
-			go h.initialSync(e.Conversations)
+		h.becameActive()
+	case *gmproto.UserAlertEvent:
+		h.alert(e.GetAlertType())
+	case *events.HackySetActiveMayFail:
+		go h.retryActive()
+	case *gmproto.Settings:
+		h.mu.Lock()
+		h.sims = e.GetSIMCards()
+		h.mu.Unlock()
+		var sims []map[string]any
+		for _, c := range e.GetSIMCards() {
+			sims = append(sims, map[string]any{
+				"carrier": c.GetSIMData().GetCarrierName(),
+				"number":  c.GetSIMData().GetFormattedPhoneNumber(),
+			})
 		}
+		h.emit("settings", map[string]any{"sims": sims})
 	case *events.AuthTokenRefreshed:
 		h.saveSession()
 	case *gmproto.Conversation:
@@ -326,7 +351,13 @@ func (h *helper) onEvent(evt any) {
 	case *events.PhoneNotResponding:
 		h.emit("status", map[string]any{"state": "phone_offline", "detail": "Phone offline"})
 	case *events.PhoneRespondingAgain, *events.ListenRecovered:
-		h.emit("status", map[string]any{"state": "live"})
+		// Live only once Google has made this the active session; before that the
+		// connection is up but nothing can be read.
+		if h.isReady() {
+			h.emit("status", map[string]any{"state": "live"})
+		} else {
+			h.emit("status", map[string]any{"state": "connecting"})
+		}
 	case *events.ListenTemporaryError:
 		h.emit("status", map[string]any{"state": "degraded", "detail": e.Error.Error()})
 	case *events.ListenFatalError:
@@ -342,25 +373,119 @@ func (h *helper) onEvent(evt any) {
 	}
 }
 
-func (h *helper) initialSync(convs []*gmproto.Conversation) {
-	if len(convs) == 0 {
-		resp, err := h.client.ListConversations(h.ctx, &gmproto.ListConversationsRequest{
-			Count: 50, Folder: gmproto.ListConversationsRequest_INBOX,
-		})
-		if err != nil {
-			h.log.Err(err).Msg("listing conversations failed")
-			return
-		}
-		convs = resp.GetConversations()
-		for _, c := range convs {
-			h.conversation(c)
-		}
+// becameActive runs when Google says this session is the active one: say so, and fetch the
+// conversation list (with recent messages on the first run after pairing).
+func (h *helper) becameActive() {
+	h.mu.Lock()
+	h.ready = true
+	full := h.fullSync
+	h.fullSync = false
+	h.mu.Unlock()
+	h.emit("status", map[string]any{"state": "live"})
+	h.saveSession()
+	go h.sync(full)
+}
+
+func (h *helper) alert(t gmproto.AlertType) {
+	switch t {
+	case gmproto.AlertType_BROWSER_ACTIVE:
+		h.becameActive()
+	case gmproto.AlertType_BROWSER_INACTIVE:
+		h.mu.Lock()
+		h.ready = false
+		h.mu.Unlock()
+		h.emit("status", map[string]any{"state": "degraded", "detail": "Google Messages is open in another browser"})
+	case gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT, gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
+		h.mu.Lock()
+		h.ready = false
+		h.mu.Unlock()
+		h.emit("status", map[string]any{"state": "connecting"})
+		go func() {
+			time.Sleep(2 * time.Second)
+			if err := h.client.SetActiveSession(h.ctx); err != nil {
+				h.log.Warn().Err(err).Msg("re-activating the session failed")
+			}
+		}()
+	case gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE:
+		go h.sync(false)
 	}
-	for i, c := range convs {
-		if i >= 40 {
+}
+
+func (h *helper) isReady() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready
+}
+
+// retryActive is what mautrix-gmessages does when the phone was slow to answer at connect:
+// ask to be the active session again, then sync anyway.
+func (h *helper) retryActive() {
+	time.Sleep(7 * time.Second)
+	if h.isReady() {
+		return
+	}
+	h.log.Warn().Msg("not active yet; asking again")
+	if err := h.client.SetActiveSession(h.ctx); err != nil {
+		h.log.Warn().Err(err).Msg("re-activating the session failed")
+	}
+}
+
+// syncIfStillEmpty fetches the conversation list even if Google never says the session is
+// active, so a slow phone can't leave the list empty.
+func (h *helper) syncIfStillEmpty() {
+	time.Sleep(20 * time.Second)
+	h.mu.Lock()
+	done := h.syncedAny
+	full := h.fullSync
+	h.fullSync = false
+	h.mu.Unlock()
+	if !done {
+		h.log.Warn().Msg("no active-session signal yet; fetching conversations anyway")
+		h.sync(full)
+	}
+}
+
+// sync lists recent conversations. A full sync (first run after pairing) also fetches the
+// last 25 messages of the 40 newest; a light one fetches the last 10 of the 10 newest, which
+// catches what arrived while Shhh was closed.
+func (h *helper) sync(full bool) {
+	h.syncing.Lock()
+	defer h.syncing.Unlock()
+	count, deep, per := int64(25), 10, int64(10)
+	if full {
+		count, deep, per = 75, 40, 25
+	}
+	var resp *gmproto.ListConversationsResponse
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err = h.client.ListConversations(h.ctx, &gmproto.ListConversationsRequest{
+			Count: count, Folder: gmproto.ListConversationsRequest_INBOX,
+		})
+		if err == nil {
 			break
 		}
-		resp, err := h.client.FetchMessages(h.ctx, c.GetConversationID(), 25, nil)
+		h.log.Warn().Err(err).Int("attempt", attempt+1).Msg("listing conversations failed")
+		time.Sleep(time.Duration(5*(attempt+1)) * time.Second)
+	}
+	if err != nil {
+		h.emit("status", map[string]any{"state": "degraded", "detail": "Couldn't load your texts; is your phone online?"})
+		return
+	}
+	convs := resp.GetConversations()
+	h.log.Info().Int("count", len(convs)).Bool("full", full).Msg("syncing conversations")
+	h.mu.Lock()
+	h.syncedAny = true
+	h.mu.Unlock()
+	// The phone answered, so texts are flowing even if Google never sent BROWSER_ACTIVE.
+	h.emit("status", map[string]any{"state": "live"})
+	for _, c := range convs {
+		h.conversation(c)
+	}
+	for i, c := range convs {
+		if i >= deep {
+			break
+		}
+		resp, err := h.client.FetchMessages(h.ctx, c.GetConversationID(), per, nil)
 		if err != nil {
 			h.log.Warn().Err(err).Str("conversation", c.GetConversationID()).Msg("fetching messages failed")
 			continue
@@ -370,7 +495,9 @@ func (h *helper) initialSync(convs []*gmproto.Conversation) {
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	h.emit("synced", map[string]any{})
+	if full {
+		h.emit("synced", map[string]any{})
+	}
 }
 
 type participant struct {
@@ -394,6 +521,14 @@ func (h *helper) conversation(c *gmproto.Conversation) {
 		})
 	}
 	sim := c.GetSimCard().GetSIMData()
+	if sim.GetCarrierName() == "" {
+		// Some conversations carry no SIM; with one SIM on the phone, it's that one.
+		h.mu.Lock()
+		if len(h.sims) == 1 {
+			sim = h.sims[0].GetSIMData()
+		}
+		h.mu.Unlock()
+	}
 	h.emit("conversation", map[string]any{
 		"id":           c.GetConversationID(),
 		"name":         c.GetName(),
@@ -413,6 +548,8 @@ type media struct {
 	Name string `json:"name"`
 	Mime string `json:"mime"`
 	Size int64  `json:"size"`
+	// Hex decryption key: the "media" method needs it to fetch the bytes.
+	Key string `json:"key,omitempty"`
 }
 
 func (h *helper) message(m *gmproto.Message, old bool) {
@@ -426,7 +563,7 @@ func (h *helper) message(m *gmproto.Message, old bool) {
 			text = append(text, mc.GetContent())
 		}
 		if md := info.GetMediaContent(); md != nil {
-			files = append(files, media{ID: md.GetMediaID(), Name: md.GetMediaName(), Mime: md.GetMimeType(), Size: md.GetSize()})
+			files = append(files, media{ID: md.GetMediaID(), Name: md.GetMediaName(), Mime: md.GetMimeType(), Size: md.GetSize(), Key: hex.EncodeToString(md.GetDecryptionKey())})
 		}
 	}
 	status := m.GetMessageStatus().GetStatus().String()
@@ -462,13 +599,25 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 		Text           string `json:"text"`
 		TmpID          string `json:"tmp_id"`
 		ReplyTo        string `json:"reply_to"`
+		// Phone numbers for a conversation that doesn't exist yet (a new text from Shhh).
+		To []string `json:"to"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
 	c := h.need()
+	var conv *gmproto.Conversation
+	if len(p.To) > 0 {
+		var err error
+		if conv, err = h.startConversation(ctx, p.To); err != nil {
+			return nil, err
+		}
+		p.ConversationID = conv.GetConversationID()
+	}
 	h.mu.Lock()
-	conv := h.convs[p.ConversationID]
+	if conv == nil {
+		conv = h.convs[p.ConversationID]
+	}
 	h.mu.Unlock()
 	if conv == nil {
 		var err error
@@ -501,7 +650,57 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 	if resp.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
 		return nil, fmt.Errorf("Google Messages refused the send (%s)", resp.GetStatus().String())
 	}
-	return map[string]any{"tmp_id": tmp}, nil
+	return map[string]any{"tmp_id": tmp, "conversation_id": p.ConversationID}, nil
+}
+
+// startConversation finds or creates the conversation with these numbers, and reports it
+// so Shhh has the thread before the first message's echo arrives.
+func (h *helper) startConversation(ctx context.Context, numbers []string) (*gmproto.Conversation, error) {
+	req := &gmproto.GetOrCreateConversationRequest{}
+	for _, n := range numbers {
+		req.Numbers = append(req.Numbers, &gmproto.ContactNumber{MysteriousInt: 2, Number: n, Number2: n})
+	}
+	c := h.need()
+	resp, err := c.GetOrCreateConversation(ctx, req)
+	if err == nil && resp.GetStatus() == gmproto.GetOrCreateConversationResponse_CREATE_RCS {
+		yes, name := true, ""
+		req.CreateRCSGroup, req.RCSGroupName = &yes, &name
+		resp, err = c.GetOrCreateConversation(ctx, req)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("couldn't start the conversation: %w", err)
+	}
+	conv := resp.GetConversation()
+	if conv.GetConversationID() == "" {
+		return nil, fmt.Errorf("Google Messages didn't start the conversation (%s)", resp.GetStatus().String())
+	}
+	h.conversation(conv)
+	return conv, nil
+}
+
+// media downloads and decrypts one attachment, returned as base64.
+func (h *helper) media(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		ID  string `json:"id"`
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(p.Key)
+	if err != nil {
+		return nil, err
+	}
+	r, err := h.need().DownloadMedia(ctx, p.ID, key)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"data": base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 func (h *helper) backfill(ctx context.Context, params json.RawMessage) (any, error) {

@@ -218,7 +218,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::Summarize(t) => {
                         tokio::spawn(async move {
-                            let ops = Ops { engine: e };
+                            let ops = Ops::new(e);
                             let result = ops.summarise(t.as_str(), None).await
                                 .map(|v| v["summary"].as_str().unwrap_or("").to_owned());
                             o.send(Update::Summary { thread: t, result });
@@ -227,7 +227,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::AiDraft(t) => {
                         tokio::spawn(async move {
-                            let ops = Ops { engine: e };
+                            let ops = Ops::new(e);
                             let result = ops.draft(t.as_str(), None, None).await
                                 .map(|v| v["draft"].as_str().unwrap_or("").to_owned());
                             o.send(Update::Draft { thread: t, result });
@@ -236,7 +236,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::CatchUp => {
                         tokio::spawn(async move {
-                            let ops = Ops { engine: e };
+                            let ops = Ops::new(e);
                             let result = ops.ask("What came in that I haven't read yet? Answer in two or three short sentences.", None).await
                                 .map(|v| v["answer"].as_str().unwrap_or("").to_owned());
                             o.send(Update::CatchUp(result));

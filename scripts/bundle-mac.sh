@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$ROOT/target/release/Shhh.app"
+BIN="$ROOT/target/release/shhh"
+CLI="$ROOT/target/release/shhh-cli"
+GM="$ROOT/target/release/shhh-gm"
+ICNS="$ROOT/crates/shhh-app/assets/icon/AppIcon.icns"
+
+if [[ ! -x "$BIN" ]]; then
+  echo "Building release binaries..."
+  (cd "$ROOT" && cargo build --release --workspace)
+fi
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+cp "$BIN" "$APP/Contents/MacOS/shhh"
+[[ -x "$CLI" ]] && cp "$CLI" "$APP/Contents/MacOS/shhh-cli"
+[[ -x "$GM" ]] && cp "$GM" "$APP/Contents/MacOS/shhh-gm"
+cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
+
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Shhh</string>
+  <key>CFBundleDisplayName</key>
+  <string>Shhh</string>
+  <key>CFBundleIdentifier</key>
+  <string>app.shhh.desktop</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleExecutable</key>
+  <string>shhh</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+PLIST
+
+codesign --force --deep --sign - "$APP"
+echo "Bundled: $APP"

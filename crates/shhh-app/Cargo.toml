@@ -13,7 +13,9 @@ path = "src/main.rs"
 [dependencies]
 shhh-core.workspace = true
 shhh-index.workspace = true
-rune = { workspace = true, default-features = true }
+# `tooling` keeps Rune's headless flags (`--snap`, `--list-scenes`, …) in release builds too:
+# without it only debug builds read them, and a release `shhh --list-scenes` opens a window.
+rune = { workspace = true, default-features = true, features = ["tooling"] }
 shhh-sync = { workspace = true, features = ["sqlcipher"] }
 shhh-store.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

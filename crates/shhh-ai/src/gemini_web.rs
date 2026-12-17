@@ -43,6 +43,7 @@ const DETAIL_TURNS_LIMIT: u32 = 25;
 /// Persisted in Shhh's keychain for a `gemini-ultra` account.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiWebSecret {
+    #[serde(default)]
     pub psid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psidts: Option<String>,
@@ -52,6 +53,10 @@ pub struct GeminiWebSecret {
     /// (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `OSID`, etc.).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cookies: std::collections::BTreeMap<String, String>,
+    /// True when the signed-in session lives inside `shhh-web`'s WKWebView store
+    /// (used whenever macOS blocks reading Chrome's cookies).
+    #[serde(default)]
+    pub web_window: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 }
@@ -116,6 +121,7 @@ pub struct GeminiWebClient {
     base_url: String,
     secret: GeminiWebSecret,
     session: Mutex<Option<SessionTokens>>,
+    web: Mutex<Option<shhh_sync::web_window::WebWindow>>,
     req_id: AtomicU64,
 }
 
@@ -133,8 +139,50 @@ impl GeminiWebClient {
             base_url,
             secret,
             session: Mutex::new(None),
+            web: Mutex::new(None),
             req_id: AtomicU64::new(100_000),
         }
+    }
+
+    async fn web_fetch(&self, js: &str) -> Result<String, ConnectorError> {
+        let answer = {
+            let mut guard = self.web.lock().await;
+            let fresh = guard.is_none();
+            if fresh {
+                let w = shhh_sync::web_window::WebWindow::open().map_err(ConnectorError::Fatal)?;
+                *guard = Some(w);
+            }
+            let w = guard.as_mut().expect("opened");
+            let url = if fresh { format!("{}/app", self.base_url) } else { String::new() };
+            match w.ask("Gemini", &url, &[], Some(js), false).await {
+                Ok(a) => a,
+                Err(e) => {
+                    *guard = None;
+                    return Err(ConnectorError::Transient(format!("Gemini: {e}")));
+                }
+            }
+        };
+        if answer.get("signed_out").map(String::as_str) == Some("1") {
+            return Err(ConnectorError::NeedsSignIn(
+                "Gemini session expired. Sign in to Google again.".into(),
+            ));
+        }
+        if let Some(status) = answer.get("status").and_then(|s| s.parse::<u16>().ok()) {
+            if status == 401 || status == 403 {
+                return Err(ConnectorError::NeedsSignIn(
+                    "Gemini session expired. Sign in to Google again.".into(),
+                ));
+            }
+            if !(200..300).contains(&status) {
+                return Err(ConnectorError::transient(format!(
+                    "gemini.google.com returned HTTP {status}"
+                )));
+            }
+        }
+        answer
+            .get("body")
+            .cloned()
+            .ok_or_else(|| ConnectorError::transient("Gemini returned an empty response"))
     }
 
     fn next_req_id(&self) -> u64 {
@@ -230,6 +278,34 @@ impl GeminiWebClient {
     }
 
     async fn batch_execute(&self, rpc_id: &str, payload: &Value) -> Result<Value, ConnectorError> {
+        if self.secret.web_window {
+            let reqid = self.next_req_id();
+            let inner_payload = serde_json::to_string(payload).map_err(ConnectorError::fatal)?;
+            let f_req = serde_json::to_string(&json!([[[rpc_id, inner_payload, Value::Null, "generic"]]]))
+                .map_err(ConnectorError::fatal)?;
+            let js = format!(
+                r#"(async () => {{
+                    const at = window.WIZ_global_data?.SNlM0e;
+                    if (!at) return {{ signed_out: "1" }};
+                    const bl = window.WIZ_global_data?.cfb2h;
+                    const fsid = window.WIZ_global_data?.FdrFJe;
+                    const qs = new URLSearchParams({{ rpcids: {rpc}, "source-path": "/app", hl: "en", _reqid: "{reqid}", rt: "c" }});
+                    if (bl) qs.set("bl", bl);
+                    if (fsid) qs.set("f.sid", fsid);
+                    const r = await fetch("/_/BardChatUi/data/batchexecute?" + qs, {{
+                        method: "POST",
+                        headers: {{ "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" }},
+                        body: new URLSearchParams({{ "f.req": {freq}, at }}),
+                        credentials: "include",
+                    }});
+                    return {{ status: String(r.status), body: await r.text() }};
+                }})()"#,
+                rpc = serde_json::to_string(rpc_id).unwrap_or_default(),
+                freq = serde_json::to_string(&f_req).unwrap_or_default(),
+            );
+            let body = self.web_fetch(&js).await?;
+            return parse_batchexecute(&body, rpc_id);
+        }
         for attempt in 0..2 {
             let tok = self.session_tokens(attempt > 0).await?;
             let reqid = self.next_req_id();
@@ -330,6 +406,44 @@ impl GeminiWebClient {
         rid: Option<&str>,
         rcid: Option<&str>,
     ) -> Result<GeneratedReply, ConnectorError> {
+        if self.secret.web_window {
+            let reqid = self.next_req_id();
+            let meta_cid = cid
+                .and_then(canonical_id)
+                .map(|c| format!("c_{c}"))
+                .unwrap_or_default();
+            let meta_rid = rid.unwrap_or_default();
+            let meta_rcid = rcid.unwrap_or_default();
+            let inner_req = json!([
+                [prompt, 0, Value::Null, Value::Null, Value::Null, Value::Null, 0],
+                ["en"],
+                [meta_cid, meta_rid, meta_rcid, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, ""]
+            ]);
+            let inner_str = serde_json::to_string(&inner_req).map_err(ConnectorError::fatal)?;
+            let f_req = serde_json::to_string(&json!([Value::Null, inner_str]))
+                .map_err(ConnectorError::fatal)?;
+            let js = format!(
+                r#"(async () => {{
+                    const at = window.WIZ_global_data?.SNlM0e;
+                    if (!at) return {{ signed_out: "1" }};
+                    const bl = window.WIZ_global_data?.cfb2h;
+                    const fsid = window.WIZ_global_data?.FdrFJe;
+                    const qs = new URLSearchParams({{ hl: "en", _reqid: "{reqid}", rt: "c" }});
+                    if (bl) qs.set("bl", bl);
+                    if (fsid) qs.set("f.sid", fsid);
+                    const r = await fetch("/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?" + qs, {{
+                        method: "POST",
+                        headers: {{ "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" }},
+                        body: new URLSearchParams({{ at, "f.req": {freq} }}),
+                        credentials: "include",
+                    }});
+                    return {{ status: String(r.status), body: await r.text() }};
+                }})()"#,
+                freq = serde_json::to_string(&f_req).unwrap_or_default(),
+            );
+            let body = self.web_fetch(&js).await?;
+            return parse_stream_generate(&body);
+        }
         for attempt in 0..2 {
             let tok = self.session_tokens(attempt > 0).await?;
             let reqid = self.next_req_id();
@@ -884,6 +998,18 @@ impl Connector for GeminiWebConnector {
 
 // ── Login ───────────────────────────────────────────────────────────────────────────────────
 
+/// Waits inside `shhh-web` until the page is signed in on `gemini.google.com` with `SNlM0e`.
+const GEMINI_SIGN_IN_JS: &str = r#"new Promise((resolve) => {
+    const check = () => {
+        if (location.hostname === "gemini.google.com" && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+            resolve({ web_session: "1" });
+            return;
+        }
+        setTimeout(check, 400);
+    };
+    check();
+})"#;
+
 pub struct GeminiWebLogin {
     asked: bool,
     base_url: Option<String>,
@@ -913,6 +1039,21 @@ impl Login for GeminiWebLogin {
         match input {
             Some(LoginInput::Cancel) => LoginStep::Failed { reason: "Cancelled".into() },
             Some(LoginInput::Cookies(map)) if self.asked => {
+                if map.get("web_session").map(String::as_str) == Some("1") {
+                    let secret = GeminiWebSecret {
+                        web_window: true,
+                        base_url: self.base_url.clone(),
+                        ..Default::default()
+                    };
+                    return LoginStep::Done(NewAccount {
+                        channel: Channel::Ai,
+                        who: ACCOUNT_WHO.into(),
+                        label: "Gemini Ultra".into(),
+                        handle: "gemini.google.com".into(),
+                        secret: serde_json::to_vec(&crate::AiSecret::gemini_web(secret))
+                            .unwrap_or_default(),
+                    });
+                }
                 let psid = map
                     .get("__Secure-1PSID")
                     .map(|s| s.trim().to_owned())
@@ -932,6 +1073,7 @@ impl Login for GeminiWebLogin {
                     psidts: map.get("__Secure-1PSIDTS").cloned().filter(|s| !s.is_empty()),
                     psidcc: map.get("__Secure-1PSIDCC").cloned().filter(|s| !s.is_empty()),
                     cookies,
+                    web_window: false,
                     base_url: self.base_url.clone(),
                 };
                 let client = GeminiWebClient::new(crate::providers::http(), secret.clone());
@@ -981,7 +1123,7 @@ impl Login for GeminiWebLogin {
                             required: false,
                         },
                     ],
-                    extract_js: None,
+                    extract_js: Some(GEMINI_SIGN_IN_JS.into()),
                     local_storage: Vec::new(),
                     visible: true,
                 }

@@ -36,12 +36,12 @@ pub enum Tone {
 /// assistive technology.
 pub fn channel(b: impl Into<Brand>, tone: Tone, size: f32, t: &Theme) -> El {
     let b = b.into();
-    let color = match tone {
-        Tone::Color => t.brand(b),
-        Tone::Muted => t.ink3,
-        Tone::Tone => t.ink,
+    let (mark, color) = match tone {
+        Tone::Color => (b.mark(), t.brand(b)),
+        Tone::Muted => (b.mark_mono(), t.ink3),
+        Tone::Tone => (b.mark_mono(), t.ink),
     };
-    rune_icon(b.mark(), size).color(color).role("img").label(b.name())
+    rune_icon(mark, size).color(color).role("img").label(b.name())
 }
 
 /// Puts one of Seven Years' elevations on an element.

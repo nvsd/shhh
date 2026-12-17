@@ -21,3 +21,6 @@ tracing.workspace = true
 flate2 = "1"
 rsa = { version = "0.9", features = ["sha2"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+discord_client_gateway = { git = "https://github.com/UwUDev/discord-client-rs", branch = "master" }
+discord_client_rest = { git = "https://github.com/UwUDev/discord-client-rs", branch = "master" }
+discord_client_structs = { git = "https://github.com/UwUDev/discord-client-rs", branch = "master" }

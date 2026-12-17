@@ -140,10 +140,21 @@ impl DiscordLogin {
     }
 
     async fn finish(&self, token: String, id: String, username: String) -> LoginStep {
-        // Confirm the token works and pick up the display name.
-        let mut rest = Rest::with_base(&self.endpoints.api, Some(token.clone()));
-        rest.refresh_build_number().await;
-        let me = rest.get("/users/@me").await;
+        // Confirm the token works and pick up the display name, using Phoenix's wire client
+        // against real Discord so the token isn't flagged on first use.
+        let me = if self.endpoints.api.starts_with("https://discord.com") {
+            match discord_client_rest::rest::RestClient::connect(token.clone(), None, None, None, None).await {
+                Ok(client) => client
+                    .get::<Value>("users/@me", None, None)
+                    .await
+                    .map_err(|e| ConnectorError::Fatal(e.to_string())),
+                Err(e) => Err(ConnectorError::Fatal(e.to_string())),
+            }
+        } else {
+            let mut rest = Rest::with_base(&self.endpoints.api, Some(token.clone()));
+            rest.refresh_build_number().await;
+            rest.get("/users/@me").await
+        };
         let (id, username, label) = match me {
             Ok(u) => {
                 let username = u["username"].as_str().unwrap_or(&username).to_owned();
@@ -243,6 +254,8 @@ pub struct DiscordConnector {
     secret: DiscordSecret,
     sink: EventSink,
     rest: tokio::sync::RwLock<Rest>,
+    /// Phoenix wire-emulated REST client (TLS/H2 impersonation + shared ClientSession) for real Discord.
+    phoenix: tokio::sync::RwLock<Option<Arc<discord_client_rest::rest::RestClient>>>,
     endpoints: Endpoints,
     state: Mutex<State>,
 }
@@ -265,6 +278,7 @@ impl DiscordConnector {
             secret,
             sink,
             rest: tokio::sync::RwLock::new(rest),
+            phoenix: tokio::sync::RwLock::new(None),
             endpoints,
             state: Mutex::new(State { users, ..Default::default() }),
         }
@@ -272,6 +286,35 @@ impl DiscordConnector {
 
     async fn rest(&self) -> Rest {
         self.rest.read().await.clone()
+    }
+
+    async fn api_get(&self, path: &str) -> Result<Value, ConnectorError> {
+        if let Some(client) = self.phoenix.read().await.clone() {
+            let trimmed = path.trim_start_matches('/');
+            let (base, query) = match trimmed.split_once('?') {
+                Some((p, qs)) => {
+                    let map: HashMap<String, String> = qs
+                        .split('&')
+                        .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+                        .collect();
+                    (p, Some(map))
+                }
+                None => (trimmed, None),
+            };
+            return client.get::<Value>(base, query, None).await.map_err(map_phoenix_err);
+        }
+        self.rest().await.get(path).await
+    }
+
+    async fn api_post(&self, path: &str, body: &Value) -> Result<Value, ConnectorError> {
+        if let Some(client) = self.phoenix.read().await.clone() {
+            let trimmed = path.trim_start_matches('/');
+            return client
+                .post::<Value, Value>(trimmed, Some(body.clone()), None)
+                .await
+                .map_err(map_phoenix_err);
+        }
+        self.rest().await.post(path, body).await
     }
 
     /// One gateway dispatch.
@@ -286,7 +329,7 @@ impl DiscordConnector {
                 let known = self.state.lock().unwrap().channels.contains(&channel);
                 if !known {
                     // A brand-new DM: fetch the channel so the thread has its people.
-                    if let Ok(c) = self.rest().await.get(&format!("/channels/{channel}")).await {
+                    if let Ok(c) = self.api_get(&format!("/channels/{channel}")).await {
                         if map::is_private(&c) {
                             let th = {
                                 let mut s = self.state.lock().unwrap();
@@ -428,7 +471,6 @@ impl DiscordConnector {
             .collect();
         let me = self.clone();
         tokio::spawn(async move {
-            let rest = me.rest().await;
             for (i, channel) in wanted.iter().enumerate() {
                 if i > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(700)).await;
@@ -437,7 +479,7 @@ impl DiscordConnector {
                     Some(s) => format!("/channels/{channel}/messages?limit=50&after={s}"),
                     None => format!("/channels/{channel}/messages?limit={CATCH_UP_MESSAGES}"),
                 };
-                let Ok(list) = rest.get(&q).await else { continue };
+                let Ok(list) = me.api_get(&q).await else { continue };
                 let msgs: Vec<_> = {
                     let mut s = me.state.lock().unwrap();
                     list.as_array()
@@ -482,6 +524,9 @@ impl Connector for DiscordConnector {
     async fn run(self: Arc<Self>, cursor: Option<String>) -> Result<(), ConnectorError> {
         if let Some(c) = cursor.as_deref().and_then(|c| c.parse().ok()) {
             self.state.lock().unwrap().newest = c;
+        }
+        if self.endpoints.gateway == gateway::GATEWAY {
+            return self.run_phoenix().await;
         }
         self.rest.write().await.refresh_build_number().await;
         let build = self.rest.read().await.build_number();
@@ -537,7 +582,7 @@ impl Connector for DiscordConnector {
             body["message_reference"] = json!({ "channel_id": out.thread, "message_id": r });
         }
         let m = if out.attachments.is_empty() {
-            self.rest().await.post(&format!("/channels/{}/messages", out.thread), &body).await?
+            self.api_post(&format!("/channels/{}/messages", out.thread), &body).await?
         } else {
             let mut files = Vec::new();
             for a in &out.attachments {
@@ -558,9 +603,7 @@ impl Connector for DiscordConnector {
     }
 
     async fn mark_read(&self, thread: &str, up_to: &str) -> Result<(), ConnectorError> {
-        self.rest()
-            .await
-            .post(&format!("/channels/{thread}/messages/{up_to}/ack"), &json!({ "token": null }))
+        self.api_post(&format!("/channels/{thread}/messages/{up_to}/ack"), &json!({ "token": null }))
             .await
             .map(|_| ())
     }
@@ -571,7 +614,7 @@ impl Connector for DiscordConnector {
         if let Some(b) = before {
             q.push_str(&format!("&before={b}"));
         }
-        let list = self.rest().await.get(&q).await?;
+        let list = self.api_get(&q).await?;
         let messages: Vec<_> = {
             let mut s = self.state.lock().unwrap();
             list.as_array().into_iter().flatten().map(|m| map::to_message(m, &mut s.users, true)).collect()
@@ -588,11 +631,158 @@ impl Connector for DiscordConnector {
     }
 
     async fn sign_out(&self) -> Result<(), ConnectorError> {
-        self.rest()
-            .await
-            .post("/auth/logout", &json!({ "provider": null, "voip_provider": null }))
+        self.api_post("/auth/logout", &json!({ "provider": null, "voip_provider": null }))
             .await
             .map(|_| ())
+    }
+}
+
+impl DiscordConnector {
+    /// Connects to real Discord using `discord-client-rs` (Phoenix TLS/H2 impersonation,
+    /// zstd-stream gateway, shared `ClientSession` between REST and Gateway).
+    async fn run_phoenix(self: Arc<Self>) -> Result<(), ConnectorError> {
+        use discord_client_gateway::events::Event as GwEvent;
+        use discord_client_gateway::gateway::GatewayClient;
+        use discord_client_gateway::subscriptions::GuildSelection;
+        use discord_client_rest::rest::RestClient;
+        use discord_client_structs::structs::client::ClientSession;
+
+        self.sink.emit(Event::Account { state: AccountState::Connecting }).await?;
+        let session = ClientSession::new();
+        tracing::info!(user_id = %self.secret.user_id, "discord phoenix: connecting REST client");
+        let rest_client = RestClient::connect(
+            self.secret.token.clone(),
+            None,
+            None,
+            Some(session.clone()),
+            None,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            tracing::warn!(error = %msg, "discord phoenix REST connect failed");
+            map_phoenix_err(e)
+        })?;
+        *self.phoenix.write().await = Some(Arc::new(rest_client));
+
+        tracing::info!(user_id = %self.secret.user_id, "discord phoenix: connecting gateway");
+        let mut gw = GatewayClient::builder(self.secret.token.clone())
+            .client_session(session)
+            .subscribe_guilds(GuildSelection::None)
+            .connect()
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                tracing::warn!(error = %msg, "discord phoenix gateway connect failed");
+                map_phoenix_err(e)
+            })?;
+        tracing::info!(user_id = %self.secret.user_id, "discord phoenix: gateway connected");
+
+        let mut consecutive_errs = 0u32;
+        loop {
+            match gw.next_event().await {
+                Ok(ev) => {
+                    consecutive_errs = 0;
+                    if let GwEvent::ParseError(pe) = &ev {
+                        tracing::debug!(event_type = %pe.event_type, path = %pe.path, error = %pe.error, "discord phoenix parse error");
+                        continue;
+                    }
+                    if let Some((t, d)) = phoenix_event_to_dispatch(ev) {
+                        self.dispatch(t, &d).await?;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    tracing::warn!(error = %msg, "discord phoenix gateway error");
+                    if msg.contains("Authentication failed") || msg.contains("4004") || msg.contains("Invalid token") {
+                        let rest_ok = self.api_get("/users/@me").await.is_ok();
+                        tracing::warn!(user_id = %self.secret.user_id, rest_still_valid = rest_ok, "discord phoenix auth rejected");
+                        return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
+                    }
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 5 {
+                        return Err(ConnectorError::Transient(msg));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    }
+}
+
+fn map_phoenix_err(e: Box<dyn std::error::Error + Send + Sync>) -> ConnectorError {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("invalid token")
+        || lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication failed")
+        || lower.contains("4004")
+    {
+        ConnectorError::NeedsSignIn("Discord signed this device out".into())
+    } else {
+        ConnectorError::Transient(msg)
+    }
+}
+
+fn phoenix_event_to_dispatch(ev: discord_client_gateway::events::Event) -> Option<(&'static str, Value)> {
+    use discord_client_gateway::events::Event as E;
+    match ev {
+        E::Ready(r) => {
+            let read_entries = r
+                .read_state
+                .map(|rs| serde_json::to_value(rs.entries).unwrap_or(Value::Array(Vec::new())))
+                .unwrap_or(Value::Array(Vec::new()));
+            let d = json!({
+                "user": serde_json::to_value(&r.user).unwrap_or(Value::Null),
+                "users": serde_json::to_value(&r.users.unwrap_or_default()).unwrap_or(Value::Array(Vec::new())),
+                "private_channels": serde_json::to_value(&r.private_channels).unwrap_or(Value::Array(Vec::new())),
+                "read_state": { "entries": read_entries },
+            });
+            Some(("READY", d))
+        }
+        E::MessageCreate(m) => {
+            let mut v = serde_json::to_value(&m.message).ok()?;
+            if let Some(gid) = m.guild_id {
+                v["guild_id"] = Value::String(gid.to_string());
+            }
+            Some(("MESSAGE_CREATE", v))
+        }
+        E::MessageUpdate(m) => {
+            let mut v = serde_json::to_value(&m.message).ok()?;
+            if let Some(gid) = m.guild_id {
+                v["guild_id"] = Value::String(gid.to_string());
+            }
+            Some(("MESSAGE_UPDATE", v))
+        }
+        E::MessageDelete(m) => Some((
+            "MESSAGE_DELETE",
+            json!({
+                "id": m.id.to_string(),
+                "channel_id": m.channel_id.to_string(),
+                "guild_id": m.guild_id.map(|g| g.to_string()),
+            }),
+        )),
+        E::ChannelCreate(c) => Some(("CHANNEL_CREATE", serde_json::to_value(&c.channel).ok()?)),
+        E::ChannelUpdate(c) => Some(("CHANNEL_UPDATE", serde_json::to_value(&c.channel).ok()?)),
+        E::ChannelDelete(c) => Some(("CHANNEL_DELETE", serde_json::to_value(&c.channel).ok()?)),
+        E::MessageAck(a) => Some((
+            "MESSAGE_ACK",
+            json!({
+                "channel_id": a.channel_id.to_string(),
+                "message_id": a.message_id.to_string(),
+            }),
+        )),
+        E::TypingStart(t) => Some((
+            "TYPING_START",
+            json!({
+                "channel_id": t.channel_id.to_string(),
+                "user_id": t.user_id.to_string(),
+                "guild_id": t.guild_id.map(|g| g.to_string()),
+            }),
+        )),
+        E::UserUpdate(u) => Some(("USER_UPDATE", u.inner)),
+        _ => None,
     }
 }
 

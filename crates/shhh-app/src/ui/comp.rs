@@ -1769,22 +1769,31 @@ pub struct ComposerItem {
     pub send_key_hint: &'static str,
 }
 
-/// The `/` list, as mini mode's bottom drawer: 40 px rows on a menu surface right above the
-/// composer. Arrows move, Enter or Tab runs, Escape clears.
-fn slash_menu(s: &State, t: &Theme) -> El {
-    let items = s.slash_items();
-    let sel = s.slash_sel.min(items.len().saturating_sub(1));
-    let mut list = col().key("slash").role("listbox").label("Commands").w_full().padding(4.0);
-    if items.is_empty() {
-        list = list.child(row().h(40.0).px(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::SM).color(t.ink3)));
+/// How far the `/` drawer tucks behind the composer: half the 48 px pill, so its square end hides.
+const DRAWER_TUCK: f32 = 24.0;
+const DRAWER_OPEN: rune::Curve = rune::Curve::tween(0.2, rune::Easing::cubic(0.2, 0.0, 0.0, 1.0));
+const DRAWER_CLOSE: rune::Curve = rune::Curve::tween(0.15, rune::Easing::cubic(0.4, 0.0, 1.0, 1.0));
+
+/// The `/` list, as mini mode's drawer: it slides up from behind the composer, its square
+/// bottom tucked under the pill and its top corners rounded 24. Rows are 40 px, best match
+/// first (see rank.rs). Arrows move, Enter or Tab runs, Escape clears.
+fn slash_drawer(s: &State, t: &Theme) -> El {
+    let open = s.slash_query().is_some();
+    let items = if open { s.slash_items() } else { Vec::new() };
+    let count = items.len();
+    let sel = s.slash_sel.min(count.saturating_sub(1));
+    let mut list = col().key("slash").role("listbox").label("Commands").w_full().px(4.0).pt(4.0);
+    if open && items.is_empty() {
+        list = list.child(row().key("slash/none").h(40.0).pl(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::UI).color(t.ink3)));
     }
     for (i, it) in items.into_iter().enumerate() {
         let cmd = it.cmd;
+        let active = i == sel;
         let mut r = row()
             .key(format!("slash/{}", it.id))
             .role("option")
             .label(it.label)
-            .checked(i == sel)
+            .checked(active)
             .cursor(Cursor::Pointer)
             .w_full()
             .h(40.0)
@@ -1793,21 +1802,36 @@ fn slash_menu(s: &State, t: &Theme) -> El {
             .gap(8.0)
             .center_y()
             .radius(12.0)
-            .fill(if i == sel { t.rise } else { Color::TRANSPARENT })
-            .hover_fill(if i == sel { t.rise } else { t.hov })
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.run_slash(cmd, tx);
                 tx.focus("composer", false);
             })
-            .child(icon(it.glyph, 16.0, t.ink2))
+            .child(icon(it.glyph, 16.0, if it.glyph == Glyph::Ai { t.ai } else { t.ink2 }))
             .child(text(it.label).font(ty::UI_500).color(t.ink))
             .child(text(it.sub).font(ty::META).color(t.ink3).truncate().grow(1.0).shrink());
+        r = if active { r.fill(t.osel) } else { r.hover_fill(t.hov) };
         if !it.key.is_empty() {
             r = r.child(key_chip(it.key, t));
         }
         list = list.child(r);
     }
-    col().key("slash/menu").w_full().fill(t.over).border(0.5, t.line2).radius(20.0).lift(2, t).clip_rounded(20.0).child(list)
+    // The tray: surface-3 with an overlay tint, so it reads as behind the composer.
+    let tray = col().w_full().fill(t.hov).pb(DRAWER_TUCK + 4.0).child(list);
+    let drawer = col()
+        .key("slash/menu")
+        .role("group")
+        .label("Commands")
+        .w_full()
+        .corners([24.0, 24.0, 0.0, 0.0])
+        .clip_corners([24.0, 24.0, 0.0, 0.0])
+        .fill(t.over)
+        .border(0.5, t.line2)
+        .lift(2, t)
+        .opacity(if open { 1.0 } else { 0.0 })
+        .opacity_motion(if open { DRAWER_OPEN } else { DRAWER_CLOSE })
+        .frame_motion(if open { DRAWER_OPEN } else { DRAWER_CLOSE })
+        .child(tray);
+    if open { drawer.hit() } else { drawer.h(DRAWER_TUCK).inert() }
 }
 
 pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
@@ -1934,10 +1958,10 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .child(add)
             .child(field)
             .child(send);
-        if s.slash_query().is_some() {
-            c = c.child(slash_menu(s, t));
-        }
-        c = c.child(boxr);
+        // The drawer sits right above the pill and the pill overlaps its bottom by TUCK, so a
+        // closed drawer hides entirely behind it and an open one grows upward only.
+        c = c.child(slash_drawer(s, t));
+        c = c.child(boxr.mt(-(DRAWER_TUCK + 8.0)));
     }
     if it.note.is_some() || it.note_tag.is_some() {
         let mut n = row().key("composer/note").w_full().min_h(18.0).px(16.0).gap(12.0).center_y();

@@ -27,6 +27,7 @@ pub mod plain;
 pub mod presence;
 pub mod sample;
 pub mod sandbox;
+pub mod rank;
 pub mod single;
 pub mod ui;
 pub mod updater;
@@ -232,6 +233,8 @@ pub struct State {
     /// Photos shown inline, by attachment remote id (`None`: asked for, or couldn't load).
     pub images: BTreeMap<String, Option<rune::image::Image>>,
     pub image_cache: Option<rune::ImageCache>,
+    /// What ran from `/` and the palette, and when: ranks them next time.
+    pub usage: rank::Usage,
 }
 
 impl State {
@@ -279,6 +282,7 @@ impl State {
             loading: false,
             images: BTreeMap::new(),
             image_cache: None,
+            usage: rank::Usage::default(),
         }
     }
 
@@ -302,6 +306,7 @@ impl State {
     pub fn live(bridge: live::Bridge) -> State {
         let mut s = State::empty(now_unix());
         s.live = Some(bridge);
+        s.usage = rank::Usage::load(backend::data_dir().join("commands.json"));
         s.loading = true;
         s
     }
@@ -1072,14 +1077,29 @@ impl State {
             ("new", "New message", "Pick who it goes to", "⌘N", ui::icons::Glyph::Plus, Slash::New, true),
             ("settings", "Settings", "Accounts and settings", "⌘,", ui::icons::Glyph::More, Slash::Settings, true),
         ];
-        all.into_iter()
+        let now = self.now;
+        let mut ranked: Vec<(f32, SlashItem)> = all
+            .into_iter()
             .filter(|(.., on)| *on)
-            .filter(|(id, label, ..)| id.starts_with(&q) || label.to_lowercase().contains(&q))
-            .map(|(id, label, sub, key, glyph, cmd, _)| SlashItem { id, label, sub, key, glyph, cmd })
-            .collect()
+            .filter_map(|(id, label, sub, key, glyph, cmd, _)| {
+                // Context: what acts on the open conversation leads while one is open.
+                let context = match cmd {
+                    Slash::Summarize | Slash::Draft | Slash::Archive => 0.5,
+                    _ => 0.0,
+                };
+                let score = self.usage.score(id, &q, &[label, id, sub], context, now)?;
+                Some((score, SlashItem { id, label, sub, key, glyph, cmd }))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.into_iter().map(|(_, it)| it).collect()
     }
 
     pub fn run_slash(&mut self, cmd: Slash, tx: &mut Tx) {
+        let q = self.slash_query().unwrap_or_default();
+        if let Some(it) = self.slash_items().into_iter().find(|it| it.cmd == cmd) {
+            self.usage.record(it.id, &q, now_unix());
+        }
         self.draft.clear();
         self.slash_sel = 0;
         match cmd {

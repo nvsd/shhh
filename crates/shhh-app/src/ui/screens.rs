@@ -598,6 +598,8 @@ enum Pal {
 fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     let q = s.palette.text.trim().to_lowercase();
     let mut out = Vec::new();
+    // One score per row of `out`, in step with it.
+    let mut scores: Vec<f32> = Vec::new();
     let convo = |c: &model::Convo| OptionItem {
         label: c.title.clone(),
         channel: Some(c.brand()),
@@ -628,6 +630,7 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
             .collect();
         let shown = if *email { addr.clone() } else { raw.to_owned() };
         for a in &from {
+            scores.push(100.0);
             out.push((
                 "New".to_owned(),
                 OptionItem {
@@ -642,6 +645,7 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
         }
         if from.is_empty() {
             let what = if *email { "Connect Gmail to email" } else { "Connect Google Messages to text" };
+            scores.push(100.0);
             out.push((
                 "New".to_owned(),
                 OptionItem { label: format!("{what} {shown}"), glyph: Some(Glyph::Plus), tall: true, ..OptionItem::default() },
@@ -649,26 +653,33 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
             ));
         }
     }
-    let mut convos: Vec<&model::Convo> = s
+    // Conversations: how well the name (then who, then what about) matches, how often and
+    // lately you've opened it from here, and how lately it moved.
+    let mut convos: Vec<(f32, &model::Convo)> = s
         .convos
         .iter()
-        .filter(|c| {
-            q.is_empty()
-                || c.title.to_lowercase().contains(&q)
-                || c.subtitle.to_lowercase().contains(&q)
-                || c.subject.to_lowercase().contains(&q)
-                // A typed number finds its conversation however the number is written there.
-                || matches!(&to, Some((n, false)) if {
-                    let d: String = c.subtitle.chars().filter(char::is_ascii_digit).collect();
-                    let n = n.trim_start_matches('+');
-                    d.len() >= 7 && (d.ends_with(n) || n.ends_with(&d))
-                })
-        })
         .filter(|c| !new || c.kind != ThreadKind::Channel)
+        .filter_map(|c| {
+            // A typed number finds its conversation however the number is written there.
+            let number = matches!(&to, Some((n, false)) if {
+                let d: String = c.subtitle.chars().filter(char::is_ascii_digit).collect();
+                let n = n.trim_start_matches('+');
+                d.len() >= 7 && (d.ends_with(n) || n.ends_with(&d))
+            });
+            let age = s.now.saturating_sub(c.last_activity) as f32 / 3_600.0;
+            let lately = 1.5 / (1.0 + age / 24.0);
+            let id = format!("open:{}", c.id.as_str());
+            let score = s
+                .usage
+                .score(&id, &q, &[&c.title, &c.subtitle, &c.subject], lately, s.now)
+                .or_else(|| number.then(|| 9.0 + lately))?;
+            Some((score, c))
+        })
         .collect();
-    convos.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+    convos.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.last_activity.cmp(&a.1.last_activity)));
     let group = if new { "Conversations" } else if q.is_empty() { "Recent" } else { "Conversations" };
-    for c in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
+    for (score, c) in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
+        scores.push(score);
         out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
     }
     // New AI chats: plain, or asking what was typed.
@@ -681,6 +692,8 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
             } else {
                 (format!("Ask {name}"), raw.to_owned(), raw.to_owned())
             };
+            let id = format!("chat:{}", a.id.as_str());
+            scores.push(s.usage.score(&id, &q, &[&label, name], 0.0, s.now).unwrap_or(5.0));
             out.push((
                 "AI".to_owned(),
                 OptionItem { label, channel: Some(Brand::of(Channel::Ai, a.id.as_str())), sub, tall: true, ..OptionItem::default() },
@@ -699,15 +712,59 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
             ("Settings", Glyph::More, "⌘,", Pal::Settings, true),
         ];
         for (label, g, key, act, show) in acts {
-            if show && (q.is_empty() || label.to_lowercase().contains(&q)) {
+            let Some(id) = pal_id(&act) else { continue };
+            if let Some(score) = show.then(|| s.usage.score(&id, &q, &[label, &id], 0.0, s.now)).flatten() {
+                scores.push(score);
                 out.push(("Actions".into(), OptionItem { label: label.into(), glyph: Some(g), key: key.into(), tall: true, ..OptionItem::default() }, act));
             }
         }
     }
-    out
+    // Best first inside each group. With a query, the group holding the best match leads
+    // ("hold" puts Actions on top); a typed address's "New" rows always lead.
+    let mut rows: Vec<(f32, (String, OptionItem, Pal))> = scores.into_iter().zip(out).collect();
+    let mut best: Vec<(String, f32, usize)> = Vec::new();
+    for (i, (sc, (g, ..))) in rows.iter().enumerate() {
+        match best.iter_mut().find(|b| &b.0 == g) {
+            Some(b) => b.1 = b.1.max(*sc),
+            None => best.push((g.clone(), *sc, i)),
+        }
+    }
+    let rank_of = |g: &str| {
+        let b = best.iter().find(|b| b.0 == g).unwrap();
+        if g == "New" {
+            (0, 0.0, 0)
+        } else if q.is_empty() {
+            (1, 0.0, b.2)
+        } else {
+            (1, -b.1, b.2)
+        }
+    };
+    rows.sort_by(|a, b| {
+        let (ra, rb) = (rank_of(&a.1.0), rank_of(&b.1.0));
+        ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1)).then(ra.2.cmp(&rb.2)).then(b.0.total_cmp(&a.0))
+    });
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The id a palette row's uses are counted under; commands share theirs with `/`.
+fn pal_id(p: &Pal) -> Option<String> {
+    Some(match p {
+        Pal::Open(id) => format!("open:{}", id.as_str()),
+        Pal::Chat(a, _) => format!("chat:{}", a.as_str()),
+        Pal::New => "new".into(),
+        Pal::CatchUp => "catchup".into(),
+        Pal::Hold => "hold".into(),
+        Pal::Draft => "draft".into(),
+        Pal::Settings => "settings".into(),
+        Pal::Start(..) | Pal::Connect => return None,
+    })
 }
 
 fn run_pal(s: &mut State, p: Pal, tx: &mut Tx) {
+    if let Some(id) = pal_id(&p) {
+        let q = s.palette.text.trim().to_owned();
+        s.usage.record(&id, &q, shhh_core::now_unix());
+    }
     s.overlay = None;
     match p {
         Pal::Open(id) => {

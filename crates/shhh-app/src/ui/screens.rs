@@ -727,7 +727,19 @@ fn tabs(key: &str, options: &[&str], at: usize, set: fn(&mut State, usize), t: &
 }
 
 fn settings(s: &State, t: &Theme) -> El {
-    let mut c = col().w_full().px(24.0).pb(24.0);
+    // Keyed by the rows it holds: when an account is added, removed or unfolded the content
+    // mounts fresh, so macOS accessibility drops the old row frames instead of keeping them
+    // where the rows used to be (Add account answered as the row that had moved up over it).
+    let layout = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for a in &s.accounts {
+            a.id.as_str().hash(&mut h);
+        }
+        s.expanded.as_ref().map(|e| e.as_str()).hash(&mut h);
+        h.finish()
+    };
+    let mut c = col().key(format!("settings/rows/{layout:x}")).w_full().px(24.0).pb(24.0);
     c = c.child(section("Accounts", t));
     for a in &s.accounts {
         let open = s.expanded.as_ref() == Some(&a.id);

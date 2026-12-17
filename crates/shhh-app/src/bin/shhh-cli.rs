@@ -162,7 +162,7 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             }
             LoginStep::Confirming { who } if !json => println!("Scanned by {who}. Confirm on your phone…"),
             LoginStep::ConfirmEmoji { emoji } if !json => println!("On your phone, tap {emoji}"),
-            LoginStep::WebSignIn { url, cookies, extract_js }
+            LoginStep::WebSignIn { url, cookies, extract_js, visible }
                 if cfg!(any(target_os = "macos", windows)) && shhh_app::web_window::locate().is_some() =>
             {
                 if web.is_none() {
@@ -171,11 +171,11 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
                         println!("Sign in to Google in the window that opened…");
                     }
                 }
-                let map = web.as_mut().expect("opened").ask("Sign in to Google", &url, &cookies, extract_js.as_deref()).await?;
+                let map = web.as_mut().expect("opened").ask("Sign in", &url, &cookies, extract_js.as_deref(), visible).await?;
                 input = Some(LoginInput::Cookies(map));
                 continue;
             }
-            LoginStep::WebSignIn { url, cookies, extract_js } => {
+            LoginStep::WebSignIn { url, cookies, extract_js, .. } => {
                 // The app opens a sign-in window and reads these itself. Here, sign in with a
                 // browser and paste them.
                 if extract_js.is_some() {

@@ -303,7 +303,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
 async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
     let mut answer: Option<LoginInput> = None;
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
-    let mut web: Option<crate::web_window::WebWindow> = None;
+    let mut web: Option<shhh_sync::web_window::WebWindow> = None;
     loop {
         let step = flow.next(answer.take()).await;
         match &step {
@@ -311,10 +311,10 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                 answer = key.take().map(LoginInput::Secret);
                 continue;
             }
-            LoginStep::WebSignIn { url, cookies, extract_js } => {
+            LoginStep::WebSignIn { url, cookies, extract_js, visible } => {
                 out.send(Update::Login(step.clone()));
                 if web.is_none() {
-                    match crate::web_window::WebWindow::open() {
+                    match shhh_sync::web_window::WebWindow::open() {
                         Ok(w) => web = Some(w),
                         Err(reason) => {
                             out.send(Update::Login(LoginStep::Failed { reason }));
@@ -323,7 +323,7 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                     }
                 }
                 let w = web.as_mut().expect("opened");
-                match w.ask("Sign in to Google", url, cookies, extract_js.as_deref()).await {
+                match w.ask(&sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
                     Ok(map) => answer = Some(LoginInput::Cookies(map)),
                     Err(reason) => {
                         out.send(Update::Login(LoginStep::Failed { reason }));
@@ -347,4 +347,17 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
             }
         }
     }
+}
+
+/// The sign-in window's title, from the site it opens.
+fn sign_in_title(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default();
+    let name = if host.ends_with("google.com") {
+        "Google"
+    } else if host.ends_with("chatgpt.com") || host.ends_with("openai.com") {
+        "ChatGPT"
+    } else {
+        host
+    };
+    format!("Sign in to {name}")
 }

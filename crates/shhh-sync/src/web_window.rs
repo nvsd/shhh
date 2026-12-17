@@ -1,5 +1,7 @@
-//! Drives `shhh-web`, the sign-in window (see crates/shhh-web). One window process lives for
-//! one sign-in, so a later step sees the cookies an earlier step signed in with.
+//! Drives `shhh-web`, Shhh's web view (see crates/shhh-web). One process keeps its pages and
+//! cookies for as long as it lives: a sign-in's later steps see what the earlier ones signed in
+//! with, and a connector can keep one open to read a site the way its own page does. What a site
+//! signs in with stays in the web view's own storage, never in Shhh's.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -37,7 +39,7 @@ pub fn locate() -> Option<PathBuf> {
 impl WebWindow {
     pub fn open() -> Result<WebWindow, String> {
         let bin = locate().ok_or(
-            "Shhh's sign-in window (shhh-web) isn't installed next to Shhh. Rebuild with \
+            "Shhh's web window (shhh-web) isn't installed next to Shhh. Rebuild with \
              `cargo build --release --workspace` and bundle again.",
         )?;
         let mut child = Command::new(bin)
@@ -52,16 +54,18 @@ impl WebWindow {
         Ok(WebWindow { _child: child, stdin, lines: BufReader::new(stdout).lines() })
     }
 
-    /// Shows `url` until the wanted cookies are set (or, with `extract_js`, runs it in the page
-    /// out of sight), and returns what came back as one map.
+    /// Shows `url` until the wanted cookies are set, or, with `extract_js`, runs it in the page
+    /// (in sight when `visible`), and returns what came back as one map. An empty `url` runs the
+    /// script on the page already open.
     pub async fn ask(
         &mut self,
         title: &str,
         url: &str,
         cookies: &[CookieWanted],
         extract_js: Option<&str>,
+        visible: bool,
     ) -> Result<BTreeMap<String, String>, String> {
-        let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js });
+        let job = json!({ "title": title, "url": url, "cookies": cookies, "extract_js": extract_js, "visible": visible });
         let line = format!("{job}\n");
         self.stdin.write_all(line.as_bytes()).await.map_err(|_| "the sign-in window closed".to_owned())?;
         self.stdin.flush().await.map_err(|_| "the sign-in window closed".to_owned())?;

@@ -102,6 +102,7 @@ impl GmLogin {
                 url: v["url"].as_str().unwrap_or("https://messages.google.com/web/config").into(),
                 cookies: Vec::new(),
                 extract_js: v["extract_js"].as_str().map(str::to_owned),
+                visible: false,
             },
             Ok(v) if v["step"] == "emoji" => {
                 self.waiting_for_emoji = true;
@@ -173,7 +174,7 @@ impl Login for GmLogin {
                 if helper::locate().is_none() {
                     return LoginStep::Failed { reason: helper::SpawnError::NotFound.to_string() };
                 }
-                LoginStep::WebSignIn { url: SIGN_IN_URL.into(), cookies: wanted_cookies(), extract_js: None }
+                LoginStep::WebSignIn { url: SIGN_IN_URL.into(), cookies: wanted_cookies(), extract_js: None, visible: false }
             }
             None => LoginStep::Failed { reason: "Waiting for the sign-in window".into() },
         }
@@ -471,7 +472,7 @@ mod tests {
     async fn sign_in_starts_with_the_google_window_and_checks_cookies() {
         let mut l = GmLogin::default();
         match l.next(None).await {
-            LoginStep::WebSignIn { url, cookies, extract_js } => {
+            LoginStep::WebSignIn { url, cookies, extract_js, .. } => {
                 assert_eq!(url, SIGN_IN_URL);
                 assert!(cookies.iter().any(|c| c.name == "OSID" && c.required));
                 assert!(extract_js.is_none());

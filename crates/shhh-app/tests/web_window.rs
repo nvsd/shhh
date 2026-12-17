@@ -27,13 +27,13 @@ read job; echo '{"error":"closed"}'
 
     let want = vec![CookieWanted { name: "SID".into(), domain: ".google.com".into(), required: true }];
     let mut w = WebWindow::open().unwrap();
-    let c = w.ask("Sign in", "https://accounts.google.com", &want, None).await.unwrap();
+    let c = w.ask("Sign in", "https://accounts.google.com", &want, None, false).await.unwrap();
     assert_eq!(c["SID"], "s1");
     assert_eq!(c["OSID"], "o1");
-    let v = w.ask("Sign in", "https://messages.google.com/web/config", &[], Some("1")).await.unwrap();
+    let v = w.ask("Sign in", "https://messages.google.com/web/config", &[], Some("1"), false).await.unwrap();
     assert_eq!(v["botguard_token"], r#"{"token":"t"}"#);
-    let e = w.ask("Sign in", "https://x", &want, None).await.unwrap_err();
+    let e = w.ask("Sign in", "https://x", &want, None, false).await.unwrap_err();
     assert_eq!(e, "You closed the sign-in window.");
-    let e = w.ask("Sign in", "https://x", &want, None).await.unwrap_err();
+    let e = w.ask("Sign in", "https://x", &want, None, false).await.unwrap_err();
     assert!(e.contains("quit") || e.contains("closed"), "{e}");
 }

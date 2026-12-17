@@ -16,6 +16,7 @@
 pub mod agents;
 pub mod layer;
 pub mod providers;
+pub mod web_chats;
 
 use std::sync::Arc;
 
@@ -72,12 +73,14 @@ impl ConnectorFactory for AiFactory {
     }
 
     fn build(&self, init: ConnectorInit) -> Result<Arc<dyn Connector>, ConnectorError> {
+        let raw: serde_json::Value = serde_json::from_slice(&init.secret).unwrap_or_default();
         // Coding agents on this computer (`ai:claude-code`, `ai:codex`).
-        if let Some(agent) = serde_json::from_slice::<serde_json::Value>(&init.secret)
-            .ok()
-            .and_then(|v| v["agent"].as_str().and_then(agents::Agent::from_key))
-        {
+        if let Some(agent) = raw["agent"].as_str().and_then(agents::Agent::from_key) {
             return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
+        }
+        // Existing chats read from the provider's website (`ai:chatgpt-web`).
+        if raw["web"].as_str() == Some(web_chats::CHATGPT_KEY) {
+            return Ok(Arc::new(web_chats::ChatGptConnector::new(init.sink)));
         }
         let secret: AiSecret = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Add the key again".into()))?;
@@ -96,6 +99,9 @@ impl ConnectorFactory for AiFactory {
     fn login(&self, variant: Option<&str>) -> Box<dyn Login> {
         if let Some(a) = variant.and_then(agents::Agent::from_key) {
             return Box::new(agents::AgentLogin(a));
+        }
+        if variant == Some(web_chats::CHATGPT_KEY) {
+            return Box::new(web_chats::ChatGptLogin::new());
         }
         Box::new(AiLogin {
             provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),

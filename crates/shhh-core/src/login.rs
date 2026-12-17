@@ -25,11 +25,15 @@ pub enum LoginStep {
     Confirming { who: String },
     /// Open `url` in an embedded sign-in window and, when the person has signed in, answer with
     /// [`LoginInput::Cookies`] holding the named cookies. When `extract_js` is set, also run it
-    /// in the page and put its result in the map under `"botguard_token"`.
+    /// in the page and add the object it produces to the map. With `visible`, the window shows
+    /// while the script runs (the script waits for the person to finish signing in); otherwise
+    /// the script runs out of sight.
     WebSignIn {
         url: String,
         cookies: Vec<CookieWanted>,
         extract_js: Option<String>,
+        #[serde(default)]
+        visible: bool,
     },
     /// Show this emoji; the person taps the same one on the phone. Call `next(None)` to wait.
     ConfirmEmoji { emoji: String },

@@ -11,8 +11,10 @@
 //!
 //! With `cookies`, the window shows `url`, and once every required cookie is set it answers
 //! `{"cookies": {"SID": "..."}}` (optional ones too, when present). With `extract_js`, it loads
-//! `url` without showing the window, runs the script in the page (it may return a promise), and
-//! answers `{"values": <the object the script produced>}`. Closing the window answers
+//! `url` without showing the window (or showing it, with `"visible": true`, for a sign-in the
+//! person finishes while the script waits), runs the script in the page (it may return a
+//! promise), and answers `{"values": <the object the script produced>}`. An empty `url` runs the
+//! script on the page already loaded, without loading it again. Closing the window answers
 //! `{"error": "closed"}`. Cookies stay in this process between jobs, so a second job sees the
 //! first job's sign-in. The process ends when stdin closes.
 //!
@@ -59,6 +61,8 @@ mod real {
 
     /// How long a hidden page script may take.
     const SCRIPT_TIMEOUT: Duration = Duration::from_secs(90);
+    /// How long a visible one (a sign-in the person is doing) may take.
+    const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
     enum Ev {
         Job(Value),
@@ -75,7 +79,7 @@ mod real {
 
     enum Job {
         Cookies(Vec<Wanted>),
-        Script { js: String, started: Instant },
+        Script { js: String, started: Instant, limit: Duration },
     }
 
     fn reply(v: Value) {
@@ -87,6 +91,15 @@ mod real {
     /// The same domain, with or without the leading dot that marks a domain-wide cookie.
     fn domain_matches(have: &str, want: &str) -> bool {
         have.trim_start_matches('.').eq_ignore_ascii_case(want.trim_start_matches('.'))
+    }
+
+    /// Runs `js` (an expression, maybe a promise) and posts its result back over IPC.
+    fn wrap(js: &str) -> String {
+        format!(
+            "Promise.resolve({js}).then(\
+               r => window.ipc.postMessage(JSON.stringify(r ?? null)),\
+               e => window.ipc.postMessage(JSON.stringify({{__error: String(e)}})))"
+        )
     }
 
     pub fn run() {
@@ -142,10 +155,19 @@ mod real {
             match event {
                 Event::UserEvent(Ev::Job(v)) => {
                     let url = v["url"].as_str().unwrap_or_default().to_owned();
+                    let visible = v["visible"].as_bool().unwrap_or(false);
                     if let Some(js) = v["extract_js"].as_str().filter(|s| !s.trim().is_empty()) {
                         let js = js.trim().trim_end_matches(';').to_owned();
-                        job = Some(Job::Script { js, started: Instant::now() });
-                        window.set_visible(false);
+                        let limit = if visible { SIGN_IN_TIMEOUT } else { SCRIPT_TIMEOUT };
+                        if url.is_empty() {
+                            let _ = webview.evaluate_script(&wrap(&js));
+                        }
+                        job = Some(Job::Script { js, started: Instant::now(), limit });
+                        window.set_title(v["title"].as_str().unwrap_or("Sign in"));
+                        window.set_visible(visible);
+                        if visible {
+                            window.set_focus();
+                        }
                     } else {
                         let wanted = v["cookies"]
                             .as_array()
@@ -162,7 +184,7 @@ mod real {
                         window.set_visible(true);
                         window.set_focus();
                     }
-                    if webview.load_url(&url).is_err() {
+                    if !url.is_empty() && webview.load_url(&url).is_err() {
                         job = None;
                         reply(json!({"error": "couldn't open the sign-in page"}));
                     }
@@ -171,17 +193,13 @@ mod real {
                     // Run the script on every finished load: it waits itself until it is on the
                     // right page, and only the first answer counts.
                     if let Some(Job::Script { js, .. }) = &job {
-                        let wrapped = format!(
-                            "Promise.resolve({js}).then(\
-                               r => window.ipc.postMessage(JSON.stringify(r ?? null)),\
-                               e => window.ipc.postMessage(JSON.stringify({{__error: String(e)}})))"
-                        );
-                        let _ = webview.evaluate_script(&wrapped);
+                        let _ = webview.evaluate_script(&wrap(js));
                     }
                 }
                 Event::UserEvent(Ev::Ipc(body)) => {
                     if let Some(Job::Script { .. }) = &job {
                         job = None;
+                        window.set_visible(false);
                         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                         match v {
                             Value::Object(m) if m.contains_key("__error") => {
@@ -209,8 +227,9 @@ mod real {
                             reply(json!({"cookies": found}));
                         }
                     }
-                    Some(Job::Script { started, .. }) if started.elapsed() > SCRIPT_TIMEOUT => {
+                    Some(Job::Script { started, limit, .. }) if started.elapsed() > *limit => {
                         job = None;
+                        window.set_visible(false);
                         reply(json!({"error": "the page check timed out"}));
                     }
                     _ => {}

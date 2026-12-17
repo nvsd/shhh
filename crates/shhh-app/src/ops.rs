@@ -39,7 +39,7 @@ pub fn step_json(step: &LoginStep) -> Value {
         LoginStep::OpenBrowser { url } => json!({"step": "open_browser", "url": url}),
         LoginStep::ShowQr { data, hint } => json!({"step": "show_qr", "data": data, "hint": hint}),
         LoginStep::Confirming { who } => json!({"step": "confirming", "who": who}),
-        LoginStep::WebSignIn { url, cookies, extract_js } => json!({
+        LoginStep::WebSignIn { url, cookies, extract_js, .. } => json!({
             "step": "web_sign_in", "url": url,
             "cookies": cookies.iter().map(|c| json!({"name": c.name, "domain": c.domain, "required": c.required})).collect::<Vec<_>>(),
             "needs_botguard": extract_js.is_some(),
@@ -61,9 +61,10 @@ pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
         "chatgpt" | "openai" => (Channel::Ai, Some("openai")),
         "claude-code" | "claudecode" | "cc" => (Channel::Ai, Some("claude-code")),
         "codex" => (Channel::Ai, Some("codex")),
+        "chatgpt-web" | "chatgpt-history" => (Channel::Ai, Some("chatgpt-web")),
         p => match Provider::from_key(p) {
             Some(p) => (Channel::Ai, Some(p.key())),
-            None => return Err("unknown network: use gmail, discord, messages, claude, openai, gemini, claude-code, codex or sandbox".into()),
+            None => return Err("unknown network: use gmail, discord, messages, claude, openai, gemini, claude-code, codex, chatgpt-history or sandbox".into()),
         },
     })
 }

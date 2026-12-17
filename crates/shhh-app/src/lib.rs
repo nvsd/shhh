@@ -24,7 +24,7 @@ pub mod ops;
 pub mod sample;
 pub mod sandbox;
 pub mod ui;
-pub mod web_window;
+pub use shhh_sync::web_window;
 
 use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
 
@@ -884,7 +884,9 @@ impl State {
                         Some(Connect::Qr { data, channel })
                     }
                     L::Confirming { who } => Some(Connect::Waiting { who }),
-                    L::WebSignIn { .. } => Some(Connect::Waiting { who: "Google".into() }),
+                    L::WebSignIn { url, .. } => Some(Connect::Waiting {
+                        who: if url.contains("chatgpt.com") { "ChatGPT".into() } else { "Google".into() },
+                    }),
                     L::ConfirmEmoji { emoji } => Some(Connect::Emoji { emoji }),
                     L::AskSecret { label, hint, .. } => Some(Connect::Key { label, hint }),
                     L::Done(_) => None,

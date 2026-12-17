@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod oauth;
+pub mod web_window;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

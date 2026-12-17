@@ -14,7 +14,7 @@ approved. Until then `shhh-cli` drives the backend from a terminal.
 | `shhh-gmail` | Gmail, any number of accounts. |
 | `shhh-discord` | Discord DMs and group DMs. |
 | `shhh-gm` | Google Messages and Google Fi texts, through the `shhh-gm` Go helper in `bridge/gm`. |
-| `shhh-ai` | Claude, ChatGPT and Gemini as channels, plus draft reply, summarise and ask-your-inbox. |
+| `shhh-ai` | Claude, ChatGPT and Gemini as channels, plus draft reply, summarise and ask-your-inbox. `agents.rs`: Claude Code and Codex sessions on this computer as AI threads (herdr-style status, replies through `claude -p --resume` / `codex exec resume`), added automatically when `~/.claude/projects` or `~/.codex/sessions` exists. |
 | `shhh-app` | The window, `backend.rs` (keychain, data folder, registry of connectors) and `shhh-cli`. |
 | `shhh-web` | The sign-in window: a small web view (wry) that a sign-in opens when a network only lets people in through its own web page (Google Messages). JSON lines on stdin/stdout; driven by `shhh-app/src/web_window.rs`. macOS and Windows only. |
 

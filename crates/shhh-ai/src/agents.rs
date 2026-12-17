@@ -1,0 +1,753 @@
+//! Coding agents on this computer as AI accounts, the way herdr shows them: every Claude Code
+//! and Codex session is a thread, with what it is doing now (working, waiting on you, idle) under
+//! its title. Shhh reads the transcripts the agents already write (`~/.claude/projects`,
+//! `~/.codex/sessions`) and never changes them. A reply goes through the agent's own command
+//! line (`claude -p --resume`, `codex exec resume`), so it lands in the same session and its
+//! answer shows up here when the agent writes it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use serde_json::Value;
+use shhh_core::connector::{Connector, ConnectorError, EventSink, Outgoing, SendReceipt};
+use shhh_core::event::{Event, MessageUpsert, ThreadUpsert};
+use shhh_core::login::{Login, LoginInput, LoginStep, NewAccount};
+use shhh_core::model::{AccountState, MessageStatus, Part, Participant, ThreadKind};
+use shhh_core::{Channel, now_unix};
+
+/// Sessions untouched for longer than this aren't loaded at start.
+const RECENT: Duration = Duration::from_secs(30 * 24 * 3600);
+/// At most this many sessions at start, newest first.
+const MAX_SESSIONS: usize = 80;
+/// Messages per session loaded at start; older ones come with "load older".
+const START_MESSAGES: usize = 40;
+/// A session whose transcript changed this recently, mid-turn, counts as working.
+const WORKING_WINDOW: u64 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    ClaudeCode,
+    Codex,
+}
+
+impl Agent {
+    pub const ALL: [Agent; 2] = [Agent::ClaudeCode, Agent::Codex];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Agent::ClaudeCode => "claude-code",
+            Agent::Codex => "codex",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Agent> {
+        Agent::ALL.into_iter().find(|a| a.key() == k)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::ClaudeCode => "Claude Code",
+            Agent::Codex => "Codex",
+        }
+    }
+
+    /// Where the agent keeps its transcripts. `SHHH_CLAUDE_PROJECTS` / `SHHH_CODEX_SESSIONS`
+    /// point elsewhere (tests).
+    pub fn root(self) -> Option<PathBuf> {
+        let (var, rel) = match self {
+            Agent::ClaudeCode => ("SHHH_CLAUDE_PROJECTS", ".claude/projects"),
+            Agent::Codex => ("SHHH_CODEX_SESSIONS", ".codex/sessions"),
+        };
+        if let Some(p) = std::env::var_os(var) {
+            return Some(PathBuf::from(p));
+        }
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        Some(PathBuf::from(home).join(rel))
+    }
+
+    /// Agents with transcripts on this computer.
+    pub fn present() -> Vec<Agent> {
+        Agent::ALL.into_iter().filter(|a| a.root().is_some_and(|r| r.is_dir())).collect()
+    }
+
+    /// The command that sends `text` into session `id`.
+    fn reply_args(self, id: &str, text: &str) -> (&'static str, Vec<String>) {
+        match self {
+            Agent::ClaudeCode => ("claude", vec!["-p".into(), "--resume".into(), id.into(), text.into()]),
+            Agent::Codex => ("codex", vec!["exec".into(), "resume".into(), id.into(), text.into()]),
+        }
+    }
+}
+
+// ---- sign-in ---------------------------------------------------------------------------------
+
+/// Nothing to sign in to: the account exists when the agent's transcripts do.
+pub struct AgentLogin(pub Agent);
+
+#[async_trait]
+impl Login for AgentLogin {
+    async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
+        if matches!(input, Some(LoginInput::Cancel)) {
+            return LoginStep::Failed { reason: "Cancelled".into() };
+        }
+        let a = self.0;
+        if !a.root().is_some_and(|r| r.is_dir()) {
+            return LoginStep::Failed { reason: format!("There are no {} sessions on this computer.", a.name()) };
+        }
+        LoginStep::Done(NewAccount {
+            channel: Channel::Ai,
+            who: a.key().into(),
+            label: a.name().into(),
+            handle: "sessions on this computer".into(),
+            secret: serde_json::to_vec(&serde_json::json!({ "agent": a.key() })).unwrap_or_default(),
+        })
+    }
+}
+
+// ---- transcripts -----------------------------------------------------------------------------
+
+/// What a session is doing, from the end of its transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// Mid-turn: the agent is thinking or running tools.
+    Working,
+    /// The agent finished its turn; your move.
+    Waiting,
+    Idle,
+}
+
+impl Activity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Activity::Working => "working",
+            Activity::Waiting => "waiting on you",
+            Activity::Idle => "idle",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub from_me: bool,
+    pub text: String,
+    pub at: u64,
+}
+
+/// One session's transcript, read as it grows.
+#[derive(Default)]
+pub struct Session {
+    pub id: String,
+    pub title: Option<String>,
+    pub first_prompt: Option<String>,
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
+    /// The last thing in the transcript left the turn open.
+    pub mid_turn: bool,
+    pub last_at: u64,
+    lines: u64,
+    offset: u64,
+    partial: String,
+    /// Every message so far, for "load older".
+    pub entries: Vec<Entry>,
+    /// What was last told to the engine, to send thread changes only.
+    shown: Option<(String, String)>,
+}
+
+impl Session {
+    fn new(id: String) -> Session {
+        Session { id, ..Default::default() }
+    }
+
+    /// Feeds bytes appended to the transcript; returns the new messages.
+    pub fn feed(&mut self, agent: Agent, bytes: &str) -> Vec<Entry> {
+        self.partial.push_str(bytes);
+        let mut out = Vec::new();
+        while let Some(i) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=i).collect();
+            self.lines += 1;
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let entry = match agent {
+                Agent::ClaudeCode => self.claude_line(&v),
+                Agent::Codex => self.codex_line(&v),
+            };
+            if let Some(e) = entry {
+                if e.from_me && self.first_prompt.is_none() {
+                    self.first_prompt = Some(e.text.clone());
+                }
+                self.entries.push(e.clone());
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    fn line_id(&self) -> String {
+        format!("{}:{}", self.id, self.lines)
+    }
+
+    fn claude_line(&mut self, v: &Value) -> Option<Entry> {
+        if v["isSidechain"].as_bool() == Some(true) {
+            return None;
+        }
+        if let Some(c) = v["cwd"].as_str() {
+            self.cwd = Some(c.to_owned());
+        }
+        if let Some(b) = v["gitBranch"].as_str().filter(|b| !b.is_empty()) {
+            self.branch = Some(b.to_owned());
+        }
+        let at = v["timestamp"].as_str().and_then(iso_time);
+        if let Some(t) = at {
+            self.last_at = self.last_at.max(t);
+        }
+        let id = v["uuid"].as_str().map(str::to_owned).unwrap_or_else(|| self.line_id());
+        match v["type"].as_str().unwrap_or_default() {
+            "summary" => {
+                self.title = v["summary"].as_str().map(str::to_owned).or(self.title.take());
+                None
+            }
+            "custom-title" | "ai-title" => {
+                let t = ["customTitle", "aiTitle", "title"].iter().find_map(|k| v[*k].as_str());
+                self.title = t.map(str::to_owned).or(self.title.take());
+                None
+            }
+            "user" => {
+                self.mid_turn = true;
+                if v["isMeta"].as_bool() == Some(true) {
+                    return None;
+                }
+                let text = content_text(&v["message"]["content"], &["text"]);
+                let text = text.trim();
+                if text.is_empty() || is_injected(text) {
+                    return None;
+                }
+                Some(Entry { id, from_me: true, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            "assistant" => {
+                let content = &v["message"]["content"];
+                let uses_tool = content
+                    .as_array()
+                    .is_some_and(|b| b.iter().any(|b| b["type"] == "tool_use"));
+                let stop = v["message"]["stop_reason"].as_str();
+                self.mid_turn = uses_tool || stop == Some("tool_use");
+                let text = content_text(content, &["text"]);
+                let text = text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            _ => None,
+        }
+    }
+
+    fn codex_line(&mut self, v: &Value) -> Option<Entry> {
+        let p = &v["payload"];
+        let at = v["timestamp"].as_str().and_then(iso_time);
+        if let Some(t) = at {
+            self.last_at = self.last_at.max(t);
+        }
+        let id = self.line_id();
+        match (v["type"].as_str().unwrap_or_default(), p["type"].as_str().unwrap_or_default()) {
+            ("session_meta", _) => {
+                if let Some(i) = p["id"].as_str() {
+                    self.id = i.to_owned();
+                }
+                self.cwd = p["cwd"].as_str().map(str::to_owned).or(self.cwd.take());
+                self.branch = p["git"]["branch"].as_str().map(str::to_owned).or(self.branch.take());
+                None
+            }
+            ("event_msg", "task_started") => {
+                self.mid_turn = true;
+                None
+            }
+            ("event_msg", "task_complete") | ("event_msg", "turn_aborted") => {
+                self.mid_turn = false;
+                None
+            }
+            ("event_msg", "user_message") => {
+                self.mid_turn = true;
+                let text = p["message"].as_str().unwrap_or_default().trim();
+                if text.is_empty() || is_injected(text) {
+                    return None;
+                }
+                Some(Entry { id, from_me: true, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            ("event_msg", "agent_message") => {
+                let text = p["message"].as_str().unwrap_or_default().trim();
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
+                self.mid_turn = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn activity(&self, modified: u64, now: u64) -> Activity {
+        let fresh = now.saturating_sub(modified) < WORKING_WINDOW;
+        match (self.mid_turn, fresh) {
+            (true, true) => Activity::Working,
+            (false, _) if self.entries.last().is_some_and(|e| !e.from_me) => Activity::Waiting,
+            _ => Activity::Idle,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.title
+            .clone()
+            .or_else(|| self.first_prompt.as_deref().map(crate::title_from))
+            .unwrap_or_else(|| "Session".into())
+    }
+
+    pub fn subtitle(&self, activity: Activity) -> String {
+        let mut parts = Vec::new();
+        if let Some(dir) = self.cwd.as_deref().and_then(|c| Path::new(c).file_name()).and_then(|f| f.to_str()) {
+            parts.push(dir.to_owned());
+        }
+        if let Some(b) = &self.branch {
+            parts.push(b.clone());
+        }
+        parts.push(activity.label().to_owned());
+        parts.join(" · ")
+    }
+}
+
+/// Text blocks of a message's content (a string, or an array of typed blocks).
+fn content_text(content: &Value, kinds: &[&str]) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"].as_str().is_some_and(|t| kinds.contains(&t)))
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
+}
+
+/// Text the agent or its harness put in the user's turn, not something the person typed.
+fn is_injected(text: &str) -> bool {
+    const TAGS: [&str; 9] = [
+        "<command-",
+        "<local-command",
+        "<system-reminder>",
+        "<environment_context>",
+        "<user_instructions>",
+        "<user-prompt-submit-hook>",
+        "<bash-",
+        "Caveat: The messages below",
+        "[Request interrupted",
+    ];
+    TAGS.iter().any(|t| text.starts_with(t))
+}
+
+/// Unix seconds from an RFC 3339 time (`2026-12-17T08:55:02.123Z`, or with an offset).
+pub fn iso_time(s: &str) -> Option<u64> {
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let hms: Vec<i64> = time.get(..8)?.split(':').filter_map(|p| p.parse().ok()).collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let tail = &time[8..];
+    let offset = tail
+        .find(['+', '-'])
+        .map(|i| {
+            let sign = if tail[i..].starts_with('-') { -1 } else { 1 };
+            let mut p = tail[i + 1..].split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+            sign * (p.next().unwrap_or(0) * 3600 + p.next().unwrap_or(0) * 60)
+        })
+        .unwrap_or(0);
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hms[0] * 3600 + hms[1] * 60 + hms[2] - offset;
+    u64::try_from(secs).ok()
+}
+
+// ---- the connector ---------------------------------------------------------------------------
+
+struct Tracked {
+    session: Session,
+    path: PathBuf,
+    modified: u64,
+}
+
+pub struct AgentConnector {
+    agent: Agent,
+    root: PathBuf,
+    sink: EventSink,
+    /// By transcript path.
+    sessions: Mutex<HashMap<PathBuf, Tracked>>,
+    /// Sent from Shhh and not yet seen in the transcript: (thread, text, outbox id).
+    pending: Mutex<Vec<(String, String, String)>>,
+}
+
+impl AgentConnector {
+    pub fn new(agent: Agent, sink: EventSink) -> Result<AgentConnector, ConnectorError> {
+        let root = agent
+            .root()
+            .ok_or_else(|| ConnectorError::Fatal(format!("Couldn't find {}'s sessions", agent.name())))?;
+        Ok(AgentConnector { agent, root, sink, sessions: Mutex::default(), pending: Mutex::default() })
+    }
+
+    /// Transcript files with their modification time, newest first.
+    fn transcripts(&self) -> Vec<(PathBuf, u64)> {
+        fn walk(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, u64)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(md) = e.metadata() else { continue };
+                if md.is_dir() && depth > 0 {
+                    walk(&p, depth - 1, out);
+                } else if md.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
+                    let m = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    out.push((p, m));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        // Claude Code: projects/<dir>/<session>.jsonl. Codex: sessions/YYYY/MM/DD/rollout-*.jsonl.
+        let depth = match self.agent {
+            Agent::ClaudeCode => 1,
+            Agent::Codex => 3,
+        };
+        walk(&self.root, depth, &mut out);
+        out.sort_by_key(|(_, m)| std::cmp::Reverse(*m));
+        out
+    }
+
+    /// Reads what changed since the last look and tells the engine.
+    async fn scan(&self, first: bool) -> Result<(), ConnectorError> {
+        let now = now_unix();
+        let files = self.transcripts();
+        let mut events = Vec::new();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            for (i, (path, modified)) in files.into_iter().enumerate() {
+                let known = sessions.contains_key(&path);
+                if !known && first && (i >= MAX_SESSIONS || now.saturating_sub(modified) > RECENT.as_secs()) {
+                    continue;
+                }
+                let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else { continue };
+                let t = sessions.entry(path.clone()).or_insert_with(|| Tracked {
+                    session: Session::new(stem_id(&path)),
+                    path: path.clone(),
+                    modified,
+                });
+                t.modified = modified;
+                let mut fresh = Vec::new();
+                if len < t.session.offset {
+                    // Rewritten from the start: read it again.
+                    t.session = Session::new(stem_id(&path));
+                }
+                if len > t.session.offset {
+                    let bytes = read_from(&t.path, t.session.offset);
+                    t.session.offset += bytes.len() as u64;
+                    fresh = t.session.feed(self.agent, &String::from_utf8_lossy(&bytes));
+                }
+                let historical = !known;
+                if historical && fresh.len() > START_MESSAGES {
+                    fresh.drain(..fresh.len() - START_MESSAGES);
+                }
+                let s = &mut t.session;
+                if s.entries.is_empty() {
+                    continue;
+                }
+                let activity = s.activity(modified, now);
+                let shown = (s.title(), s.subtitle(activity));
+                if s.shown.as_ref() != Some(&shown) || !fresh.is_empty() {
+                    events.push(Event::Thread(ThreadUpsert {
+                        remote_id: s.id.clone(),
+                        kind: ThreadKind::AiChat,
+                        title: Some(shown.0.clone()),
+                        subtitle: Some(shown.1.clone()),
+                        participants: vec![Participant {
+                            remote_id: self.agent.key().into(),
+                            name: self.agent.name().into(),
+                            handle: None,
+                            is_me: false,
+                        }],
+                        last_activity: Some(s.last_at.max(1)),
+                        ..Default::default()
+                    }));
+                    s.shown = Some(shown);
+                }
+                for e in fresh {
+                    let local_id = if e.from_me { self.take_pending(&s.id, &e.text) } else { None };
+                    events.push(Event::Message(MessageUpsert {
+                        remote_id: e.id,
+                        thread: s.id.clone(),
+                        sender: (!e.from_me).then(|| self.agent.key().to_owned()),
+                        sender_name: if e.from_me { String::new() } else { self.agent.name().into() },
+                        from_me: e.from_me,
+                        sent_at: e.at.max(1),
+                        parts: vec![Part::text(e.text)],
+                        status: MessageStatus::Sent,
+                        ai: !e.from_me,
+                        local_id,
+                        historical,
+                        ..Default::default()
+                    }));
+                }
+            }
+        }
+        for e in events {
+            self.sink.emit(e).await?;
+        }
+        Ok(())
+    }
+
+    fn take_pending(&self, thread: &str, text: &str) -> Option<String> {
+        let mut p = self.pending.lock().unwrap();
+        let i = p.iter().position(|(t, body, _)| t == thread && body.trim() == text.trim())?;
+        Some(p.remove(i).2)
+    }
+
+    fn session_cwd(&self, thread: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|t| t.session.id == thread)
+            .and_then(|t| t.session.cwd.clone())
+    }
+}
+
+fn stem_id(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    // Codex: rollout-2026-12-17T08-55-02-<uuid>; the uuid is the last 36 characters.
+    match stem.strip_prefix("rollout-") {
+        Some(rest) if rest.len() >= 36 => rest[rest.len() - 36..].to_owned(),
+        _ => stem.to_owned(),
+    }
+}
+
+fn read_from(path: &Path, offset: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path)
+        && f.seek(SeekFrom::Start(offset)).is_ok()
+    {
+        let _ = f.read_to_end(&mut buf);
+    }
+    // Only whole UTF-8: keep a cut multi-byte character for the next read.
+    while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
+        buf.pop();
+    }
+    buf
+}
+
+/// Runs `program args…` through the person's login shell, so it finds the same `claude` or
+/// `codex` their terminal does (an app opened from the Finder has a bare PATH).
+/// `SHHH_CLAUDE_BIN` / `SHHH_CODEX_BIN` name the program directly instead.
+fn agent_command(program: &str, args: &[String], cwd: Option<&str>) -> tokio::process::Command {
+    let var = format!("SHHH_{}_BIN", program.to_uppercase());
+    if let Some(bin) = std::env::var_os(&var) {
+        let mut c = tokio::process::Command::new(bin);
+        c.args(args);
+        if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
+            c.current_dir(dir);
+        }
+        c.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        return c;
+    }
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/sh".into() }
+    });
+    let mut c = tokio::process::Command::new(shell);
+    c.arg("-lc").arg(format!("exec {program} \"$@\"")).arg(program).args(args);
+    if let Some(dir) = cwd.filter(|d| Path::new(d).is_dir()) {
+        c.current_dir(dir);
+    }
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    c
+}
+
+#[async_trait]
+impl Connector for AgentConnector {
+    fn channel(&self) -> Channel {
+        Channel::Ai
+    }
+
+    async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
+        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        self.scan(true).await?;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            self.scan(false).await?;
+        }
+    }
+
+    async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
+        let cwd = self.session_cwd(&out.thread);
+        let (program, args) = self.agent.reply_args(&out.thread, &out.body);
+        let mut child = agent_command(program, &args, cwd.as_deref())
+            .spawn()
+            .map_err(|e| ConnectorError::Fatal(format!("Couldn't start {}: {e}", self.agent.name())))?;
+        self.pending.lock().unwrap().push((out.thread.clone(), out.body.clone(), out.local_id.clone()));
+        // The answer arrives through the transcript. Only a failure is reported from here.
+        let sink = self.sink.clone();
+        let (agent, thread, local) = (self.agent, out.thread.clone(), out.local_id.clone());
+        tokio::spawn(async move {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = e.read_to_string(&mut err).await;
+            }
+            let Ok(status) = child.wait().await else { return };
+            if status.success() {
+                return;
+            }
+            tracing::warn!(agent = agent.key(), code = ?status.code(), "agent reply command failed");
+            let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no details");
+            let first: String = first.chars().take(240).collect();
+            let missing = status.code() == Some(127);
+            let text = if missing {
+                format!("Couldn't find the `{}` command. Is {} installed?", agent.reply_args("", "").0, agent.name())
+            } else {
+                format!("{} didn't take that message: {first}", agent.name())
+            };
+            let _ = sink
+                .emit(Event::Message(MessageUpsert {
+                    remote_id: format!("{local}-error"),
+                    thread,
+                    sender: Some(agent.key().into()),
+                    sender_name: agent.name().into(),
+                    sent_at: now_unix(),
+                    parts: vec![Part::text(text)],
+                    status: MessageStatus::Sent,
+                    ..Default::default()
+                }))
+                .await;
+        });
+        Ok(SendReceipt { remote_id: None, sent_at: now_unix() })
+    }
+
+    async fn backfill(
+        &self,
+        thread: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<shhh_core::connector::Backfill, ConnectorError> {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(t) = sessions.values().find(|t| t.session.id == thread) else {
+            return Ok(shhh_core::connector::Backfill { messages: Vec::new(), more: false });
+        };
+        let all = &t.session.entries;
+        let end = before.and_then(|b| all.iter().position(|e| e.id == b)).unwrap_or(all.len());
+        let start = end.saturating_sub(limit as usize);
+        let messages = all[start..end]
+            .iter()
+            .map(|e| MessageUpsert {
+                remote_id: e.id.clone(),
+                thread: thread.to_owned(),
+                sender: (!e.from_me).then(|| self.agent.key().to_owned()),
+                sender_name: if e.from_me { String::new() } else { self.agent.name().into() },
+                from_me: e.from_me,
+                sent_at: e.at.max(1),
+                parts: vec![Part::text(e.text.clone())],
+                status: MessageStatus::Sent,
+                ai: !e.from_me,
+                historical: true,
+                ..Default::default()
+            })
+            .collect();
+        Ok(shhh_core::connector::Backfill { messages, more: start > 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_claude_code_transcript() {
+        let t = [
+            r#"{"type":"user","sessionId":"s1","uuid":"u1","cwd":"/Users/z/shhh","gitBranch":"main","timestamp":"2026-12-17T08:00:00Z","message":{"role":"user","content":"fix the discord sign-in"}}"#,
+            r#"{"type":"assistant","uuid":"a1","timestamp":"2026-12-17T08:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Looking at rest.rs."},{"type":"tool_use","name":"Read","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"u2","timestamp":"2026-12-17T08:00:06Z","message":{"role":"user","content":[{"type":"tool_result","content":"..."}]}}"#,
+            r#"{"type":"assistant","uuid":"x","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent noise"}]}}"#,
+            r#"{"type":"user","uuid":"m","isMeta":true,"message":{"content":"<command-name>/clear</command-name>"}}"#,
+            r#"{"type":"assistant","uuid":"a2","timestamp":"2026-12-17T08:01:00Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Fixed it."}]}}"#,
+            r#"{"type":"summary","summary":"Discord sign-in fix","leafUuid":"a2"}"#,
+        ];
+        let mut s = Session::new("s1".into());
+        // Split mid-line to check partial reads.
+        let all = t.join("\n") + "\n";
+        let (a, b) = all.split_at(150);
+        let mut got = s.feed(Agent::ClaudeCode, a);
+        got.extend(s.feed(Agent::ClaudeCode, b));
+        let texts: Vec<_> = got.iter().map(|e| (e.from_me, e.text.as_str())).collect();
+        assert_eq!(texts, vec![(true, "fix the discord sign-in"), (false, "Looking at rest.rs."), (false, "Fixed it.")]);
+        assert_eq!(got[0].id, "u1");
+        assert_eq!(s.title(), "Discord sign-in fix");
+        let now = iso_time("2026-12-17T08:01:10Z").unwrap();
+        assert_eq!(s.activity(now - 10, now), Activity::Waiting);
+        assert_eq!(s.subtitle(Activity::Waiting), "shhh · main · waiting on you");
+    }
+
+    #[test]
+    fn a_tool_call_in_flight_is_working() {
+        let mut s = Session::new("s".into());
+        s.feed(
+            Agent::ClaudeCode,
+            "{\"type\":\"user\",\"uuid\":\"u\",\"message\":{\"content\":\"go\"}}\n\
+             {\"type\":\"assistant\",\"uuid\":\"a\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}]}}\n",
+        );
+        assert_eq!(s.activity(100, 110), Activity::Working);
+        assert_eq!(s.activity(100, 100 + WORKING_WINDOW + 1), Activity::Idle);
+    }
+
+    #[test]
+    fn reads_a_codex_rollout() {
+        let t = [
+            r#"{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"c-1","cwd":"/Users/z/app","git":{"branch":"dev"}}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"<environment_context>...</environment_context>"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"add a test"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:03Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:09Z","type":"event_msg","payload":{"type":"agent_message","message":"Added one."}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:10Z","type":"event_msg","payload":{"type":"task_complete"}}"#,
+        ];
+        let mut s = Session::new(stem_id(Path::new(
+            "/x/rollout-2026-12-17T08-00-00-0199aaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl",
+        )));
+        assert_eq!(s.id, "0199aaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
+        assert_eq!(s.id, "c-1");
+        assert_eq!(got.len(), 2);
+        assert_eq!(s.title(), "add a test");
+        assert_eq!(s.activity(0, 10), Activity::Waiting);
+        assert_eq!(s.subtitle(Activity::Waiting), "app · dev · waiting on you");
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(iso_time("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(iso_time("2026-12-17T08:55:02.123Z"), Some(1_797_497_702));
+        assert_eq!(iso_time("2026-12-17T02:55:02-06:00"), Some(1_797_497_702));
+    }
+}

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::credentials::Credentials;
-use shhh_core::SecretStore;
+use shhh_core::{AccountId, Channel, SecretStore};
 use shhh_sync::{Engine, EngineConfig, EngineHandle, Registry};
 
 /// The keychain service every Shhh secret lives under; the account id is the keychain account.
@@ -92,12 +92,38 @@ pub async fn start(autostart: bool) -> Result<EngineHandle, shhh_sync::EngineErr
     // The database key lives in the keychain. Without one that persists, an encrypted database
     // couldn't be opened again next time, so it stays plain (dev boxes, CI).
     let encrypt = secrets.is_persistent();
-    Engine::start(EngineConfig {
+    let engine = Engine::start(EngineConfig {
         db_path: dir.join(if encrypt { "shhh.db" } else { "shhh-plain.db" }),
         secrets: Arc::new(secrets),
         registry: registry(),
         encrypt,
         autostart,
     })
-    .await
+    .await?;
+    if autostart {
+        add_local_agents(&engine, &dir).await;
+    }
+    Ok(engine)
+}
+
+/// Adds Claude Code and Codex as AI accounts the first time their sessions are found on this
+/// computer: nothing to sign in to. Each is added once; removing it keeps it removed.
+pub async fn add_local_agents(engine: &EngineHandle, dir: &std::path::Path) {
+    let have: Vec<String> = engine
+        .accounts()
+        .await
+        .map(|a| a.into_iter().map(|a| a.id.to_string()).collect())
+        .unwrap_or_default();
+    for agent in shhh_ai::agents::Agent::present() {
+        let id = AccountId::new(Channel::Ai, agent.key()).to_string();
+        let marker = dir.join(format!("added-{}", agent.key()));
+        if have.contains(&id) || marker.exists() {
+            continue;
+        }
+        let Ok(mut flow) = engine.login(Channel::Ai, Some(agent.key())) else { continue };
+        if let shhh_core::LoginStep::Done(_) = flow.next(None).await {
+            let _ = std::fs::write(&marker, b"");
+            tracing::info!(agent = agent.key(), "added local agent sessions");
+        }
+    }
 }

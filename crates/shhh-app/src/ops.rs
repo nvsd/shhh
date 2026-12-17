@@ -59,9 +59,11 @@ pub fn network(name: &str) -> Result<(Channel, Option<&'static str>), String> {
         "messages" | "gm" | "fi" | "sms" => (Channel::GoogleMessages, None),
         "sandbox" | "test" => (Channel::Other, None),
         "chatgpt" | "openai" => (Channel::Ai, Some("openai")),
+        "claude-code" | "claudecode" | "cc" => (Channel::Ai, Some("claude-code")),
+        "codex" => (Channel::Ai, Some("codex")),
         p => match Provider::from_key(p) {
             Some(p) => (Channel::Ai, Some(p.key())),
-            None => return Err("unknown network: use gmail, discord, messages, claude, openai, gemini or sandbox".into()),
+            None => return Err("unknown network: use gmail, discord, messages, claude, openai, gemini, claude-code, codex or sandbox".into()),
         },
     })
 }

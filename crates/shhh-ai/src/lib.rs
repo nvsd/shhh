@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agents;
 pub mod layer;
 pub mod providers;
 
@@ -71,6 +72,13 @@ impl ConnectorFactory for AiFactory {
     }
 
     fn build(&self, init: ConnectorInit) -> Result<Arc<dyn Connector>, ConnectorError> {
+        // Coding agents on this computer (`ai:claude-code`, `ai:codex`).
+        if let Some(agent) = serde_json::from_slice::<serde_json::Value>(&init.secret)
+            .ok()
+            .and_then(|v| v["agent"].as_str().and_then(agents::Agent::from_key))
+        {
+            return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
+        }
         let secret: AiSecret = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Add the key again".into()))?;
         let client = secret
@@ -83,8 +91,12 @@ impl ConnectorFactory for AiFactory {
         }))
     }
 
-    /// `variant` is the provider key: `claude`, `openai` or `gemini`.
+    /// `variant` is the provider key: `claude`, `openai` or `gemini`; or a coding agent on this
+    /// computer: `claude-code` or `codex`.
     fn login(&self, variant: Option<&str>) -> Box<dyn Login> {
+        if let Some(a) = variant.and_then(agents::Agent::from_key) {
+            return Box::new(agents::AgentLogin(a));
+        }
         Box::new(AiLogin {
             provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
             pending: None,

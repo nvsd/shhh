@@ -466,7 +466,27 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
 
 /// Walks one sign-in to its end, sending each step to the window. A key given up front
 /// answers the first secret the sign-in asks for.
+/// `signing-in` in the data folder while a sign-in is open, holding this process's id. Tools that
+/// restart the app (the local rebuild watcher) wait while it's there. Removed when the sign-in
+/// ends, fails, is cancelled or aborted, since the guard drops with the sign-in's task.
+struct SigningIn(std::path::PathBuf);
+
+impl SigningIn {
+    fn start() -> SigningIn {
+        let path = crate::backend::data_dir().join("signing-in");
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        SigningIn(path)
+    }
+}
+
+impl Drop for SigningIn {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
+    let _busy = SigningIn::start();
     let mut answer: Option<LoginInput> = None;
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
     let mut web: Option<shhh_sync::web_window::WebWindow> = None;

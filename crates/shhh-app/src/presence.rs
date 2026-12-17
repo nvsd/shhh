@@ -76,9 +76,15 @@ fn pid_alive(pid: u32) -> Option<bool> {
     if pid <= 0 {
         return Some(false);
     }
-    // Signal 0 checks without sending anything; EPERM means it exists but isn't ours.
-    let r = unsafe { libc::kill(pid, 0) };
-    Some(r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    // `kill -0` checks without sending anything (the crate forbids unsafe, so no libc call).
+    let out = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .ok()?;
+    // "Operation not permitted" means it exists but belongs to someone else.
+    Some(out.status.success() || String::from_utf8_lossy(&out.stderr).contains("not permitted"))
 }
 
 #[cfg(not(unix))]

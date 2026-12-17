@@ -1,6 +1,8 @@
 //! The keeper's side: answers requests on a Unix socket until it's killed.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::sync::Mutex;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
@@ -8,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::proto::{Reply, Request};
-use crate::{KEYCHAIN_SERVICE, PROTOCOL_VERSION, browsers, keychain};
+use crate::{KEYCHAIN_SERVICE, PROTOCOL_VERSION, VAULT_ACCOUNT, VAULT_SERVICE, browsers, keychain};
 
 /// Listens on `socket` and serves forever. Returns early (Ok) when another keeper already
 /// answers there.
@@ -73,18 +75,75 @@ fn handle(conn: UnixStream) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Every secret in one keychain item that only this keeper created, so macOS asks at most once
+/// (when the keeper itself changes), never once per account. Values are base64.
+type Vault = BTreeMap<String, String>;
+
+static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
+
+fn load(slot: &mut Option<Vault>) -> Result<&mut Vault, String> {
+    if slot.is_none() {
+        let v = match keychain::get(VAULT_SERVICE, VAULT_ACCOUNT)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("saved logins unreadable: {e}"))?,
+            None => Vault::new(),
+        };
+        *slot = Some(v);
+    }
+    Ok(slot.as_mut().expect("loaded"))
+}
+
+fn save(v: &Vault) -> Result<(), String> {
+    keychain::put(VAULT_SERVICE, VAULT_ACCOUNT, &serde_json::to_vec(v).map_err(|e| e.to_string())?)
+}
+
+fn get(key: &str) -> Result<Option<String>, String> {
+    let mut slot = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    let vault = load(&mut slot)?;
+    if let Some(v) = vault.get(key) {
+        return Ok(Some(v.clone()));
+    }
+    // Written by an older Shhh as its own item: move it in, once.
+    match keychain::get(KEYCHAIN_SERVICE, key)? {
+        Some(bytes) => {
+            let b64 = STANDARD.encode(bytes);
+            vault.insert(key.to_owned(), b64.clone());
+            save(vault)?;
+            Ok(Some(b64))
+        }
+        None => Ok(None),
+    }
+}
+
+fn put(key: &str, b64: String) -> Result<(), String> {
+    let mut slot = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    let vault = load(&mut slot)?;
+    vault.insert(key.to_owned(), b64);
+    save(vault)
+}
+
+fn delete(key: &str) -> Result<(), String> {
+    let mut slot = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    let vault = load(&mut slot)?;
+    if vault.remove(key).is_some() {
+        save(vault)?;
+    }
+    // An older item of the same name goes too.
+    let _ = keychain::delete(KEYCHAIN_SERVICE, key);
+    Ok(())
+}
+
 pub fn answer(req: Request) -> Reply {
     match req {
         Request::Hello => Reply { version: Some(PROTOCOL_VERSION), pid: Some(std::process::id()), ..Reply::ok() },
-        Request::Get { key } => match keychain::get(KEYCHAIN_SERVICE, &key) {
-            Ok(v) => Reply { value: v.map(|v| STANDARD.encode(v)), ..Reply::ok() },
+        Request::Get { key } => match get(&key) {
+            Ok(v) => Reply { value: v, ..Reply::ok() },
             Err(e) => Reply::err(e),
         },
-        Request::Put { key, value } => match STANDARD.decode(value) {
-            Ok(v) => keychain::put(KEYCHAIN_SERVICE, &key, &v).map_or_else(Reply::err, |()| Reply::ok()),
+        Request::Put { key, value } => match STANDARD.decode(&value) {
+            Ok(_) => put(&key, value).map_or_else(Reply::err, |()| Reply::ok()),
             Err(_) => Reply::err("value isn't base64"),
         },
-        Request::Delete { key } => keychain::delete(KEYCHAIN_SERVICE, &key).map_or_else(Reply::err, |()| Reply::ok()),
+        Request::Delete { key } => delete(&key).map_or_else(Reply::err, |()| Reply::ok()),
         Request::Cookies { wanted } => match browsers::find(&wanted) {
             Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), ..Reply::ok() },
             Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },

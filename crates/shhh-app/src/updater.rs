@@ -97,7 +97,7 @@ pub fn update_url() -> String {
 /// Only builds made by the release workflow (which sets `SHHH_BUILD_VERSION`) replace
 /// themselves. A build from source, `bundle-mac.sh` included, is left alone, or it would be
 /// overwritten by the GitHub release. `SHHH_UPDATE_URL` at run time forces it, for testing.
-fn updates_itself(exe: &Path) -> bool {
+pub fn updates_itself(exe: &Path) -> bool {
     if std::env::var("SHHH_UPDATE_URL").is_ok() {
         return true;
     }

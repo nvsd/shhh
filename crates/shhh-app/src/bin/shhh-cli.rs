@@ -81,6 +81,9 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
         let check_only = take_flag(&mut args, "--check");
         let force = take_flag(&mut args, "--force");
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        // A build from source would be replaced by the GitHub release: only check, unless forced.
+        let source_build = !force && !shhh_app::updater::updates_itself(&exe);
+        let check_only = check_only || source_build;
         let outcome = shhh_app::updater::check_and_install(
             &backend::data_dir(),
             &shhh_app::updater::update_url(),
@@ -97,6 +100,9 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
                 shhh_app::updater::UpdateOutcome::UpToDate { current } => println!("Shhh {current} is up to date."),
                 shhh_app::updater::UpdateOutcome::Available { current, latest, asset } => {
                     println!("Update available: {current} -> {latest} ({asset})");
+                    if source_build {
+                        println!("This is a build from source, so it was left alone. Pass --force to replace it.");
+                    }
                 }
                 shhh_app::updater::UpdateOutcome::Updated { from, to, target } => {
                     println!("Updated Shhh {from} -> {to} ({target})");

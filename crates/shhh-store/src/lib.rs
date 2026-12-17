@@ -87,6 +87,12 @@ pub struct ThreadSummary {
     pub last_activity: u64,
     pub preview: String,
     pub preview_from_me: bool,
+    /// Archived: out of the Inbox until a new message brings it back (unless muted).
+    pub archived: bool,
+    /// The unsent text in its composer, if any.
+    pub draft: Option<String>,
+    /// Whether one of my messages in it failed to send.
+    pub failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +143,8 @@ pub struct OutboxItem {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InboxQuery {
     pub unread_only: bool,
+    /// `Some(false)`: the Inbox (not archived). `Some(true)`: only archived. `None`: both.
+    pub archived: Option<bool>,
     pub channel: Option<Channel>,
     pub account: Option<AccountId>,
     /// Free text matched against titles, subtitles, participants and message text.
@@ -536,12 +544,17 @@ impl Store {
     pub fn inbox(&self, q: &InboxQuery) -> Result<Vec<ThreadSummary>> {
         let mut sql = String::from(
             "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
-                    t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me
+                    t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
+                    t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
+                    EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed')
              FROM threads t WHERE 1 = 1",
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if q.unread_only {
             sql.push_str(" AND t.unread > 0");
+        }
+        if let Some(a) = q.archived {
+            sql.push_str(if a { " AND t.archived = 1" } else { " AND t.archived = 0" });
         }
         if let Some(c) = q.channel {
             sql.push_str(" AND t.channel = ?");
@@ -585,7 +598,9 @@ impl Store {
             .conn
             .query_row(
                 "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
-                        t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me
+                        t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
+                        t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
+                        EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed')
                  FROM threads t WHERE t.id = ?1",
                 params![id.0],
                 summary_from_row,
@@ -735,6 +750,51 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_muted(&self, thread: &ThreadId, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET muted = ?2 WHERE id = ?1",
+            params![thread.0, muted],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET archived = ?2 WHERE id = ?1",
+            params![thread.0, archived],
+        )?;
+        Ok(())
+    }
+
+    /// "Mark unread": the thread counts as one unread until it is opened again.
+    pub fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE threads SET unread = max(unread, 1) WHERE id = ?1",
+            params![thread.0],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a failed send: the message and its outbox row (the Delete action on "Not sent").
+    pub fn discard_send(&self, local_id: &str) -> Result<Option<ThreadId>> {
+        let thread: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE local_id = ?1 AND status = 'failed'",
+                params![local_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if thread.is_some() {
+            self.conn.execute("DELETE FROM outbox WHERE local_id = ?1", params![local_id])?;
+            self.conn.execute(
+                "DELETE FROM messages WHERE local_id = ?1 AND status = 'failed'",
+                params![local_id],
+            )?;
+        }
+        Ok(thread.map(ThreadId))
+    }
+
     pub fn set_draft(&self, thread: &ThreadId, body: &str, ai: bool) -> Result<()> {
         if body.is_empty() {
             self.conn
@@ -834,6 +894,9 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         last_activity: r.get::<_, i64>(10)? as u64,
         preview: r.get(11)?,
         preview_from_me: r.get(12)?,
+        archived: r.get(13)?,
+        draft: r.get(14)?,
+        failed: r.get(15)?,
     })
 }
 
@@ -1199,6 +1262,10 @@ fn upsert_message(
             params![thread.0, m.sent_at as i64],
         )?;
         if n > 0 {
+            tx.execute(
+                "UPDATE threads SET archived = 0 WHERE id = ?1 AND muted = 0",
+                params![thread.0],
+            )?;
             return Ok(Some(id));
         }
     }

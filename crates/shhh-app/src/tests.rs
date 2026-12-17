@@ -1,0 +1,157 @@
+use super::*;
+use rune::{Env, Runtime};
+
+const NOW: u64 = 1_800_000_000;
+
+fn runtime() -> Runtime<State> {
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(State::sample(NOW), ui::screens::view, (1280.0, 800.0), env);
+    rt.on_key = app_spec().on_key;
+    rt.frame(0.0);
+    rt
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+fn id(rt: &Runtime<State>, remote: &str) -> ThreadId {
+    rt.state.convos.iter().find(|c| c.id.as_str().ends_with(&format!("/{remote}"))).unwrap().id.clone()
+}
+
+fn key(rt: &mut Runtime<State>, key: Key, cmd: bool, shift: bool) {
+    let mods = rune::Mods { cmd, shift, ..Default::default() };
+    rt.key(KeyEvent { key, mods });
+    settle(rt);
+}
+
+#[test]
+fn the_list_shows_every_channel_and_opens_the_pinned_conversation() {
+    let rt = runtime();
+    for remote in ["jordan", "help", "northwind", "pharmacy", "meal"] {
+        let id = id(&rt, remote);
+        assert!(rt.find(&format!("row/{}", id.as_str())).is_some(), "{remote} is listed");
+    }
+    assert_eq!(rt.state.selected, Some(id(&rt, "jordan")));
+}
+
+#[test]
+fn clicking_a_row_opens_it_and_marks_it_read() {
+    let mut rt = runtime();
+    let help = id(&rt, "help");
+    assert_eq!(rt.state.convo(&help).unwrap().unread, 1);
+    click(&mut rt, &format!("row/{}", help.as_str()));
+    assert_eq!(rt.state.selected, Some(help.clone()));
+    assert_eq!(rt.state.convo(&help).unwrap().unread, 0);
+    assert!(rt.state.fresh_from.is_some(), "the New marker sits above what came in");
+}
+
+#[test]
+fn send_appends_and_clears_the_composer() {
+    let mut rt = runtime();
+    let before = rt.state.messages[&id(&rt, "jordan")].len();
+    rt.update(|s, _| s.draft.replace_text("omw"));
+    settle(&mut rt);
+    click(&mut rt, "send");
+    let msgs = &rt.state.messages[&id(&rt, "jordan")];
+    assert_eq!(msgs.len(), before + 1);
+    assert_eq!(msgs.last().unwrap().text, "omw");
+    assert!(rt.state.draft.text.is_empty());
+}
+
+#[test]
+fn archive_moves_on_and_undo_brings_it_back() {
+    let mut rt = runtime();
+    let jordan = id(&rt, "jordan");
+    rt.update(|s, tx| s.act(&jordan.clone(), Action::Archive, tx));
+    settle(&mut rt);
+    assert!(rt.state.convo(&jordan).unwrap().archived);
+    assert_ne!(rt.state.selected, Some(jordan.clone()));
+    assert!(rt.find(&format!("row/{}", jordan.as_str())).is_none());
+    key(&mut rt, Key::Command('z'), true, false);
+    assert!(!rt.state.convo(&jordan).unwrap().archived);
+}
+
+#[test]
+fn scope_shortcuts_filter_the_list() {
+    let mut rt = runtime();
+    key(&mut rt, Key::Command('5'), true, false);
+    assert_eq!(rt.state.scope, Scope::Channel(Channel::Discord));
+    assert!(rt.state.visible().iter().all(|c| c.channel == Channel::Discord));
+    key(&mut rt, Key::Command('2'), true, false);
+    assert!(rt.state.visible().iter().all(|c| c.unread > 0));
+}
+
+#[test]
+fn palette_opens_with_cmd_k_and_escape_closes_it() {
+    let mut rt = runtime();
+    key(&mut rt, Key::Command('k'), true, false);
+    assert!(matches!(rt.state.overlay, Some(Overlay::Palette { new: false })));
+    assert!(rt.find("palette").is_some());
+    key(&mut rt, Key::Escape, false, false);
+    assert!(rt.state.overlay.is_none());
+}
+
+#[test]
+fn search_finds_messages_in_every_channel() {
+    let mut rt = runtime();
+    rt.update(|s, tx| {
+        s.open_search(tx);
+        s.search.replace_text("invoice");
+        s.search_changed(tx);
+    });
+    settle(&mut rt);
+    assert!(rt.state.hits.iter().any(|h| h.thread == id(&rt, "northwind")));
+}
+
+#[test]
+fn hold_toggles_with_its_shortcut() {
+    let mut rt = runtime();
+    key(&mut rt, Key::Command('h'), true, true);
+    assert!(rt.state.hold.is_some());
+    assert!(rt.find("hold").is_some());
+}
+
+#[test]
+fn ask_ai_asks_once_before_sending_anything() {
+    let mut rt = runtime();
+    rt.update(|s, tx| s.summarize(tx));
+    settle(&mut rt);
+    assert!(matches!(rt.state.summary, Some((_, Summary::Consent))));
+    click(&mut rt, "summary/ok");
+    assert!(matches!(rt.state.summary, Some((_, Summary::Ready(_)))));
+}
+
+#[test]
+fn a_failed_send_can_be_deleted() {
+    let mut rt = runtime();
+    let family = id(&rt, "family");
+    rt.update(|s, tx| s.open(family.clone(), tx));
+    settle(&mut rt);
+    assert!(rt.state.convo(&family).unwrap().failed);
+    click(&mut rt, "delete/local-f4");
+    assert!(!rt.state.convo(&family).unwrap().failed);
+}
+
+#[test]
+fn narrow_windows_show_one_region() {
+    let env = Env { system_dark: true, scale: 1.0 };
+    let mut rt = Runtime::new(State::sample(NOW), ui::screens::view, (600.0, 800.0), env);
+    rt.frame(0.0);
+    assert!(rt.find("list").is_some());
+    assert!(rt.find("conv").is_none());
+    let help = id(&rt, "help");
+    click(&mut rt, &format!("row/{}", help.as_str()));
+    assert!(rt.find("conv").is_some());
+    click(&mut rt, "back");
+    assert!(rt.find("list").is_some());
+}

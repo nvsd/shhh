@@ -1,90 +1,912 @@
-//! Shhh's window: a sidebar of threads from every channel, and a panel for the open
-//! conversation.
+//! Shhh's window: one list of conversations from every channel, the open conversation, and the
+//! overlays (palette, settings, connect). Built from the design canvas's 13 shared components
+//! in `ui::comp`; the screens are in `ui::screens`.
 //!
-//! `cargo run -p shhh-app` opens the window.
-//! `cargo run -p shhh-app -- --snap target/shhh.png --scene discord --theme dark` renders headless.
+//! `cargo run -p shhh-app` opens the window on your real accounts (the backend in `live`).
+//! `cargo run -p shhh-app -- --demo` opens it on the canvas's sample inbox instead.
+//! `cargo run -p shhh-app -- --snap target/shhh.png --scene email --theme dark` renders the
+//! sample inbox headless; `--list-scenes` names the scenes.
 
 #![forbid(unsafe_code)]
 
-use rune::tok::{self, Theme, radius, type_};
-use rune::{
-    Align, AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextEdit, Tx, col, el, hairline, memo, row,
-    spacer, text, text_input,
-};
-use shhh_core::{Channel, Filter, Inbox, Thread, ThreadId, mock, now_unix, relative_label};
+use std::collections::{BTreeMap, BTreeSet};
+
+use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
+use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, now_unix};
 
 pub mod backend;
+pub mod live;
 pub mod logs;
 pub mod mcp;
 pub mod mini;
+pub mod model;
 pub mod ops;
+pub mod sample;
 pub mod sandbox;
+pub mod ui;
 
-pub const SIDEBAR_W: f32 = 340.0;
+use model::{AccountView, Action, Convo, Hit, Msg, Scope, Undo};
+
+/// Below this width the window shows one region at a time, with a back control.
+pub const NARROW: f32 = 900.0;
+/// The list column's width.
+pub const LIST_W: f32 = 344.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What sits over the window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    Palette { new: bool },
+    Settings,
+    Connect(Connect),
+    /// "Remove work mail?"
+    Remove(AccountId),
+}
+
+/// The steps of adding an account, one card each.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Connect {
+    /// "Add an account": the channel list.
+    Pick,
+    /// "Connect from Google": Gmail, Google Messages and Google Fi under one sign-in.
+    Google { mail: bool, messages: bool, fi: bool },
+    /// "Waiting for Google": finish in the browser.
+    Waiting { who: String },
+    /// "Before you connect Discord".
+    DiscordRisk,
+    /// "Scan with Discord" (or Google Messages pairing).
+    Qr { data: String, channel: Channel },
+    /// "Tap this on your phone".
+    Emoji { emoji: String },
+    /// "Connect AI": sign in, or paste an API key.
+    Key { label: String, hint: String },
+    /// "Sign-in didn't finish".
+    Failed { reason: String },
+}
+
+/// The AI summary block at the top of a conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Summary {
+    /// First use: what it sends, and to whom. Nothing is sent until the person agrees.
+    Consent,
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
+/// Settings that only change how this window behaves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    /// 0: people only, 1: mentions and people, 2: nothing.
+    pub notify: u8,
+    pub show_text: bool,
+    pub catch_up: bool,
+    pub open_at_login: bool,
+    /// Accounts never sent to AI.
+    pub private: BTreeSet<AccountId>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { notify: 1, show_text: true, catch_up: false, open_at_login: true, private: BTreeSet::new() }
+    }
+}
 
 pub struct State {
-    pub inbox: Inbox,
-    pub filter: Filter,
-    pub search: TextEdit,
-    pub selected: Option<ThreadId>,
-    pub draft: TextEdit,
     pub now: u64,
+    pub accounts: Vec<AccountView>,
+    pub convos: Vec<Convo>,
+    /// Messages of conversations opened so far (all of them, in the sample inbox).
+    pub messages: BTreeMap<ThreadId, Vec<Msg>>,
+    pub selected: Option<ThreadId>,
+    /// The first message that came in since you last looked: the "New" marker goes above it.
+    pub fresh_from: Option<String>,
+    pub scope: Scope,
+    pub scope_open: bool,
+    pub searching: bool,
+    pub search: TextEdit,
+    pub hits: Vec<Hit>,
+    pub draft: TextEdit,
+    pub draft_ai: bool,
+    /// The email reply's From, To, Cc, Bcc and Subject are unfolded.
+    pub email_open: bool,
+    pub overlay: Option<Overlay>,
+    pub palette: TextEdit,
+    pub palette_sel: usize,
+    pub key_field: TextEdit,
+    pub theme: ThemePref,
+    /// Notifications are held: the hold bar's words.
+    pub hold: Option<String>,
+    pub dismissed: BTreeSet<String>,
+    pub undo: Vec<Undo>,
+    pub summary: Option<(ThreadId, Summary)>,
+    /// The person agreed to send conversations to their AI provider.
+    pub ai_ok: bool,
+    /// The answer to "Catch up", shown at the top of the list.
+    pub catch_up: Option<String>,
+    /// A one-line problem: sending, signing in.
     pub error: Option<String>,
+    /// Narrow windows: the conversation is showing instead of the list.
+    pub narrow_conv: bool,
+    pub prefs: Prefs,
+    /// The settings row whose options are open.
+    pub expanded: Option<AccountId>,
+    /// The backend, on a real run. `None` is the sample inbox.
+    pub live: Option<live::Bridge>,
+    /// Still waiting for the first data from the backend.
+    pub loading: bool,
 }
 
 impl State {
-    /// The app with sample data from every channel, timed relative to `now`.
-    pub fn sample(now: u64) -> Self {
-        let inbox = Inbox::new(mock::sources(now));
-        let selected = inbox.threads().first().map(|t| t.id.clone());
-        let mut s = State {
-            inbox,
-            filter: Filter::All,
-            search: TextEdit::default(),
-            selected: None,
-            draft: TextEdit::default(),
+    fn empty(now: u64) -> State {
+        State {
             now,
+            accounts: Vec::new(),
+            convos: Vec::new(),
+            messages: BTreeMap::new(),
+            selected: None,
+            fresh_from: None,
+            scope: Scope::Inbox,
+            scope_open: false,
+            searching: false,
+            search: TextEdit::default(),
+            hits: Vec::new(),
+            draft: TextEdit::default(),
+            draft_ai: false,
+            email_open: false,
+            overlay: None,
+            palette: TextEdit::default(),
+            palette_sel: 0,
+            key_field: TextEdit::default(),
+            theme: ThemePref::System,
+            hold: None,
+            dismissed: BTreeSet::new(),
+            undo: Vec::new(),
+            summary: None,
+            ai_ok: false,
+            catch_up: None,
             error: None,
-        };
-        if let Some(id) = selected {
-            s.open(id);
+            narrow_conv: false,
+            prefs: Prefs::default(),
+            expanded: None,
+            live: None,
+            loading: false,
+        }
+    }
+
+    /// The canvas's sample inbox, timed relative to `now`, with Jordan open.
+    pub fn sample(now: u64) -> State {
+        let mut s = State::empty(now);
+        s.accounts = sample::accounts();
+        s.convos = sample::convos(now);
+        for c in &s.convos {
+            let remote = c.id.split().map(|(_, r)| r.to_owned()).unwrap_or_default();
+            s.messages.insert(c.id.clone(), sample::messages(&remote, now));
+        }
+        s.refresh_failed();
+        if let Some(id) = s.convos.first().map(|c| c.id.clone()) {
+            s.select(id);
         }
         s
     }
 
-    pub fn visible(&self) -> Vec<&Thread> {
-        self.inbox.visible(self.filter, &self.search.text)
+    /// A real run: everything comes from the backend as it starts.
+    pub fn live(bridge: live::Bridge) -> State {
+        let mut s = State::empty(now_unix());
+        s.live = Some(bridge);
+        s.loading = true;
+        s
     }
 
-    pub fn current(&self) -> Option<&Thread> {
-        self.selected.as_ref().and_then(|id| self.inbox.thread(id))
-    }
-
-    pub fn open(&mut self, id: ThreadId) {
-        self.inbox.mark_read(&id);
-        if self.selected.as_ref() != Some(&id) {
-            self.draft.replace_text("");
+    fn cmd(&self, c: live::Cmd) {
+        if let Some(b) = &self.live {
+            b.send(c);
         }
-        self.selected = Some(id);
+    }
+
+    // ---- reading ---------------------------------------------------------------------------
+
+    /// The conversations the list shows: pinned first, then newest.
+    pub fn visible(&self) -> Vec<&Convo> {
+        let mut v: Vec<&Convo> = self.convos.iter().filter(|c| self.scope.admits(c)).collect();
+        v.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.last_activity.cmp(&a.last_activity)));
+        v
+    }
+
+    pub fn current(&self) -> Option<&Convo> {
+        self.selected.as_ref().and_then(|id| self.convo(id))
+    }
+
+    pub fn convo(&self, id: &ThreadId) -> Option<&Convo> {
+        self.convos.iter().find(|c| &c.id == id)
+    }
+
+    fn convo_mut(&mut self, id: &ThreadId) -> Option<&mut Convo> {
+        self.convos.iter_mut().find(|c| &c.id == id)
+    }
+
+    pub fn account(&self, id: &AccountId) -> Option<&AccountView> {
+        self.accounts.iter().find(|a| &a.id == id)
+    }
+
+    /// An account's label where its channel has more than one account ("work"), else empty.
+    pub fn account_label(&self, id: &AccountId) -> String {
+        let Some(a) = self.account(id) else { return String::new() };
+        let several = self.accounts.iter().filter(|x| x.channel == a.channel).count() > 1;
+        if several { a.label.clone() } else { String::new() }
+    }
+
+    pub fn unread_total(&self) -> u32 {
+        self.convos.iter().filter(|c| !c.archived && !c.muted).map(|c| c.unread.min(99)).sum()
+    }
+
+    pub fn has_ai(&self) -> bool {
+        self.accounts.iter().any(|a| a.channel == Channel::Ai)
+    }
+
+    pub fn first_run(&self) -> bool {
+        self.live.is_some() && !self.loading && self.accounts.is_empty()
+    }
+
+    // ---- opening ---------------------------------------------------------------------------
+
+    /// Selects a conversation without UI side effects (scenes and tests use it too).
+    pub fn select(&mut self, id: ThreadId) {
+        self.save_draft();
+        let Some(c) = self.convo(&id).cloned() else { return };
+        if self.selected.as_ref() != Some(&id) {
+            self.fresh_from = None;
+            if c.unread > 0 {
+                let msgs = self.messages.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+                let n = (c.unread as usize).min(msgs.len());
+                self.fresh_from = msgs.len().checked_sub(n).and_then(|i| msgs.get(i)).map(|m| m.id.clone());
+            }
+            self.draft.replace_text(c.draft.as_deref().unwrap_or(""));
+            self.draft_ai = false;
+            self.email_open = false;
+        }
+        if let Some(c) = self.convo_mut(&id) {
+            c.unread = 0;
+        }
+        self.selected = Some(id.clone());
         self.error = None;
+        if !matches!(&self.summary, Some((t, _)) if t == &id) {
+            self.summary = None;
+        }
+        self.cmd(live::Cmd::Open(id));
+    }
+
+    pub fn open(&mut self, id: ThreadId, tx: &mut Tx) {
+        self.select(id);
+        self.narrow_conv = true;
+        self.scope_open = false;
+        tx.scroll_to_bottom_instant("conv/scroll");
+    }
+
+    /// Keeps the composer's text with its conversation when you leave it.
+    fn save_draft(&mut self) {
+        let Some(id) = self.selected.clone() else { return };
+        let text = self.draft.text.clone();
+        let ai = self.draft_ai;
+        let Some(c) = self.convo_mut(&id) else { return };
+        let new = (!text.trim().is_empty()).then(|| text.clone());
+        if c.draft != new {
+            c.draft = new;
+            self.cmd(live::Cmd::Draft(id, text, ai));
+        }
+    }
+
+    pub fn back(&mut self) {
+        self.narrow_conv = false;
+    }
+
+    /// Moves the selection one row down (`1`) or up (`-1`) the visible list.
+    pub fn step(&mut self, by: i32, tx: &mut Tx) {
+        let ids: Vec<ThreadId> = self.visible().iter().map(|c| c.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|s| ids.iter().position(|i| i == s));
+        let next = match at {
+            Some(i) => (i as i32 + by).clamp(0, ids.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        let id = ids[next].clone();
+        self.select(id.clone());
+        tx.scroll_into_view_in("rows/scroll", format!("row/{}", id.as_str()));
+        tx.scroll_to_bottom_instant("conv/scroll");
+    }
+
+    pub fn set_scope(&mut self, scope: Scope, tx: &mut Tx) {
+        self.scope = scope;
+        self.scope_open = false;
+        self.close_search();
+        if let Some(id) = self.visible().first().map(|c| c.id.clone())
+            && !self.current().is_some_and(|c| self.scope.admits(c))
+        {
+            self.select(id);
+        }
+        tx.scroll_to_y("rows/scroll", 0.0);
+    }
+
+    // ---- conversation actions ----------------------------------------------------------------
+
+    /// Pin, mute, mark unread or archive: at once, no confirmation, undone with ⌘Z.
+    pub fn act(&mut self, id: &ThreadId, action: Action, tx: &mut Tx) {
+        let Some(c) = self.convo(id).cloned() else { return };
+        let before = match action {
+            Action::Pin => c.pinned as u32,
+            Action::Mute => c.muted as u32,
+            Action::MarkUnread => c.unread,
+            Action::Archive => c.archived as u32,
+        };
+        // Archiving the open conversation moves on to the next one.
+        let next = (action == Action::Archive && self.selected.as_ref() == Some(id)).then(|| {
+            let v = self.visible();
+            let i = v.iter().position(|x| &x.id == id).unwrap_or(0);
+            v.get(i + 1).or(i.checked_sub(1).and_then(|j| v.get(j))).map(|x| x.id.clone())
+        });
+        self.apply(id, action, None);
+        self.undo.push(Undo { thread: id.clone(), action, before });
+        if let Some(next) = next {
+            match next {
+                Some(n) => self.select(n),
+                None => self.selected = None,
+            }
+            tx.scroll_to_bottom_instant("conv/scroll");
+        }
+        if action == Action::MarkUnread && self.selected.as_ref() == Some(id) {
+            self.save_draft();
+            self.selected = None;
+        }
+    }
+
+    /// Applies `action`, or puts back `restore` (the value before it) for undo.
+    fn apply(&mut self, id: &ThreadId, action: Action, restore: Option<u32>) {
+        let Some(c) = self.convo_mut(id) else { return };
+        let cmd = match action {
+            Action::Pin => {
+                c.pinned = restore.map_or(!c.pinned, |v| v != 0);
+                live::Cmd::Pin(id.clone(), c.pinned)
+            }
+            Action::Mute => {
+                c.muted = restore.map_or(!c.muted, |v| v != 0);
+                live::Cmd::Mute(id.clone(), c.muted)
+            }
+            Action::MarkUnread => {
+                c.unread = restore.unwrap_or(c.unread.max(1));
+                if c.unread == 0 { live::Cmd::Read(id.clone()) } else { live::Cmd::Unread(id.clone()) }
+            }
+            Action::Archive => {
+                c.archived = restore.map_or(!c.archived, |v| v != 0);
+                live::Cmd::Archive(id.clone(), c.archived)
+            }
+        };
+        self.cmd(cmd);
+    }
+
+    pub fn undo(&mut self, tx: &mut Tx) {
+        if let Some(u) = self.undo.pop() {
+            self.apply(&u.thread, u.action, Some(u.before));
+            if u.action == Action::Archive {
+                self.open(u.thread, tx);
+            }
+        }
     }
 
     pub fn send(&mut self, tx: &mut Tx) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+        let Some(id) = self.selected.clone() else { return };
         let body = self.draft.text.trim().to_owned();
         if body.is_empty() {
             return;
         }
         self.now = self.now.max(now_unix());
-        match self.inbox.send(&id, &body, self.now) {
-            Ok(()) => {
-                self.draft.clear();
-                self.error = None;
-                tx.scroll_to_bottom("conversation/scroll");
+        if self.live.is_some() {
+            self.cmd(live::Cmd::Send(id.clone(), body.clone()));
+        }
+        let now = self.now;
+        let msgs = self.messages.entry(id.clone()).or_default();
+        let mut m = Msg::text(&format!("local-{}-{}", now, msgs.len()), "You", true, now, &body);
+        m.status = if self.live.is_some() { MessageStatus::Pending } else { MessageStatus::Sent };
+        msgs.push(m);
+        if let Some(c) = self.convo_mut(&id) {
+            c.preview = body;
+            c.preview_from_me = true;
+            c.last_activity = now;
+            c.draft = None;
+            c.archived = false;
+        }
+        self.draft.clear();
+        self.draft_ai = false;
+        self.fresh_from = None;
+        self.cmd(live::Cmd::Draft(id, String::new(), false));
+        tx.scroll_to_bottom("conv/scroll");
+    }
+
+    pub fn retry(&mut self, local: &str, _tx: &mut Tx) {
+        for msgs in self.messages.values_mut() {
+            for m in msgs.iter_mut().filter(|m| m.local_id.as_deref() == Some(local)) {
+                m.status = if self.live.is_some() { MessageStatus::Pending } else { MessageStatus::Sent };
             }
-            Err(e) => self.error = Some(format!("Couldn't send: {e}")),
+        }
+        self.refresh_failed();
+        self.cmd(live::Cmd::Retry(local.to_owned()));
+    }
+
+    pub fn discard(&mut self, local: &str, _tx: &mut Tx) {
+        for msgs in self.messages.values_mut() {
+            msgs.retain(|m| m.local_id.as_deref() != Some(local));
+        }
+        self.refresh_failed();
+        self.cmd(live::Cmd::Discard(local.to_owned()));
+    }
+
+    fn refresh_failed(&mut self) {
+        for c in &mut self.convos {
+            if let Some(m) = self.messages.get(&c.id) {
+                c.failed = m.iter().any(Msg::failed);
+            }
+        }
+    }
+
+    /// "Open in original app": the web version of the channel.
+    pub fn open_original(&mut self, tx: &mut Tx) {
+        let url = match self.current().map(|c| c.channel) {
+            Some(Channel::Discord) => "https://discord.com/channels/@me",
+            Some(Channel::Email) => "https://mail.google.com/",
+            Some(Channel::GoogleMessages | Channel::GoogleFi) => "https://messages.google.com/web",
+            _ => return,
+        };
+        let _ = tx.open_url(url);
+    }
+
+    // ---- AI --------------------------------------------------------------------------------
+
+    /// Ask AI in the header: a summary of this conversation, after a one-time consent.
+    pub fn summarize(&mut self, _tx: &mut Tx) {
+        let Some(id) = self.selected.clone() else { return };
+        if !self.ai_ok {
+            self.summary = Some((id, Summary::Consent));
+            return;
+        }
+        if self.live.is_some() {
+            self.summary = Some((id.clone(), Summary::Loading));
+            self.cmd(live::Cmd::Summarize(id));
+        } else {
+            let text = sample::summary(&id);
+            self.summary = Some((id, Summary::Ready(text)));
+        }
+    }
+
+    pub fn consent(&mut self, tx: &mut Tx) {
+        self.ai_ok = true;
+        self.summarize(tx);
+    }
+
+    /// ⌘J: AI writes a reply into the composer, in amber, for you to edit or send.
+    pub fn ai_draft(&mut self, tx: &mut Tx) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.live.is_some() {
+            self.cmd(live::Cmd::AiDraft(id));
+        } else {
+            self.draft.replace_text(sample::ai_draft(&id));
+            self.draft_ai = true;
+        }
+        tx.focus("composer", false);
+    }
+
+    /// "Catch up": what came in, in a few lines from AI.
+    pub fn catch_up(&mut self, tx: &mut Tx) {
+        self.set_scope(Scope::Unread, tx);
+        if self.live.is_some() {
+            self.catch_up = Some("Catching up.".into());
+            self.cmd(live::Cmd::CatchUp);
+        } else {
+            self.catch_up = Some(sample::catch_up().into());
+        }
+    }
+
+    // ---- search ----------------------------------------------------------------------------
+
+    pub fn open_search(&mut self, tx: &mut Tx) {
+        self.searching = true;
+        self.scope_open = false;
+        tx.focus("search", false);
+    }
+
+    pub fn close_search(&mut self) {
+        self.searching = false;
+        self.search.clear();
+        self.hits.clear();
+    }
+
+    pub fn search_changed(&mut self, _tx: &mut Tx) {
+        let q = self.search.text.trim().to_owned();
+        if q.is_empty() {
+            self.hits.clear();
+            return;
+        }
+        if self.live.is_some() {
+            self.cmd(live::Cmd::Search(q));
+            return;
+        }
+        let mut hits: Vec<Hit> = self
+            .messages
+            .iter()
+            .filter_map(|(id, msgs)| msgs.iter().rev().find_map(|m| Hit::find(id, m, &q)))
+            .collect();
+        hits.sort_by_key(|h| std::cmp::Reverse(h.at));
+        self.hits = hits;
+    }
+
+    /// Conversations whose name or subtitle matches the search.
+    pub fn name_matches(&self, q: &str) -> Vec<&Convo> {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut v: Vec<&Convo> = self
+            .convos
+            .iter()
+            .filter(|c| c.title.to_lowercase().contains(&q) || c.subtitle.to_lowercase().contains(&q))
+            .collect();
+        v.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+        v
+    }
+
+    // ---- notices ---------------------------------------------------------------------------
+
+    pub fn notice_action(&mut self, key: &str, tx: &mut Tx) {
+        match key {
+            "attention" => self.overlay = Some(Overlay::Settings),
+            "offer" => self.connect(tx),
+            "offline" | "catchup" => {}
+            k => {
+                if let Some(a) = self.accounts.iter().find(|a| a.id.as_str() == k).cloned() {
+                    match a.state {
+                        AccountState::NeedsSignIn(_) => self.sign_in(a.channel, tx),
+                        _ if a.channel == Channel::Discord => {
+                            let _ = tx.open_url("https://discord.com/app");
+                        }
+                        _ => self.cmd(live::Cmd::Restart(a.id.clone())),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn dismiss_notice(&mut self, key: &str) {
+        if key == "catchup" {
+            self.catch_up = None;
+        } else {
+            self.dismissed.insert(key.to_owned());
+        }
+    }
+
+    /// The fix for the open conversation's account: sign in again.
+    pub fn fix_account(&mut self, tx: &mut Tx) {
+        if let Some(c) = self.current().map(|c| c.channel) {
+            self.sign_in(c, tx);
+        }
+    }
+
+    // ---- overlays --------------------------------------------------------------------------
+
+    pub fn open_palette(&mut self, new: bool, tx: &mut Tx) {
+        self.overlay = Some(Overlay::Palette { new });
+        self.palette.clear();
+        self.palette_sel = 0;
+        self.scope_open = false;
+        tx.focus("palette/input", false);
+    }
+
+    pub fn close_overlay(&mut self, tx: &mut Tx) {
+        if let Some(Overlay::Connect(_)) = &self.overlay {
+            self.cmd(live::Cmd::CancelLogin);
+        }
+        self.overlay = None;
+        if self.selected.is_some() {
+            tx.focus("composer", false);
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.overlay = Some(Overlay::Settings);
+        self.scope_open = false;
+    }
+
+    /// "Add account": the channel list.
+    pub fn connect(&mut self, _tx: &mut Tx) {
+        self.overlay = Some(Overlay::Connect(Connect::Pick));
+    }
+
+    /// Picked a channel in the connect list (or first run).
+    pub fn pick(&mut self, c: Channel, tx: &mut Tx) {
+        self.overlay = Some(Overlay::Connect(match c {
+            Channel::Email | Channel::GoogleMessages | Channel::GoogleFi => Connect::Google {
+                mail: c == Channel::Email,
+                messages: c == Channel::GoogleMessages,
+                fi: c == Channel::GoogleFi,
+            },
+            Channel::Discord => Connect::DiscordRisk,
+            Channel::Ai => Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() },
+            Channel::Other => {
+                self.begin_login(Channel::Other, None, tx);
+                return;
+            }
+        }));
+    }
+
+    /// Signs an account in again: the same flow, straight to its sign-in.
+    pub fn sign_in(&mut self, c: Channel, tx: &mut Tx) {
+        match c {
+            Channel::Email => self.begin_login(Channel::Email, None, tx),
+            Channel::Discord => self.begin_login(Channel::Discord, None, tx),
+            other => self.pick(other, tx),
+        }
+    }
+
+    /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
+    pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
+        let step = match c {
+            Channel::Email => Connect::Waiting { who: "Google".into() },
+            Channel::Discord => Connect::Qr { data: "https://discord.com/ra/sample".into(), channel: c },
+            Channel::GoogleMessages | Channel::GoogleFi => Connect::Qr { data: "https://messages.google.com/sample".into(), channel: c },
+            _ => Connect::Waiting { who: "the network".into() },
+        };
+        self.overlay = Some(Overlay::Connect(step));
+        let channel = if c == Channel::GoogleFi { Channel::GoogleMessages } else { c };
+        self.cmd(live::Cmd::Login(channel, variant));
+    }
+
+    /// The "Connect" button on the API key card.
+    pub fn submit_key(&mut self, tx: &mut Tx) {
+        let key = self.key_field.text.trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        let provider = if key.starts_with("sk-ant-") {
+            "claude"
+        } else if key.starts_with("sk-") {
+            "openai"
+        } else {
+            "gemini"
+        };
+        self.key_field.clear();
+        self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "your AI provider".into() }));
+        if self.live.is_some() {
+            self.cmd(live::Cmd::LoginKey(provider, key));
+        } else {
+            self.close_overlay(tx);
+        }
+    }
+
+    pub fn remove_account(&mut self, id: &AccountId) {
+        self.accounts.retain(|a| &a.id != id);
+        self.convos.retain(|c| &c.account != id);
+        if self.current().is_none() {
+            self.selected = None;
+        }
+        self.overlay = Some(Overlay::Settings);
+        self.cmd(live::Cmd::Remove(id.clone()));
+    }
+
+    // ---- keys ------------------------------------------------------------------------------
+
+    /// Window-wide shortcuts. Letters (J, K, E, U, P, M, R) only work outside text fields.
+    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let typing = tx.focused().is_some_and(|k| k == "composer" || k == "search" || k == "palette/input" || k == "key");
+        if ev.is_command('k') {
+            if matches!(self.overlay, Some(Overlay::Palette { .. })) {
+                self.close_overlay(tx);
+            } else {
+                self.open_palette(false, tx);
+            }
+            return true;
+        }
+        if ev.is_command('n') {
+            self.open_palette(true, tx);
+            return true;
+        }
+        if ev.is_command(',') {
+            self.open_settings();
+            return true;
+        }
+        if ev.is_command('h') && ev.mods.shift {
+            self.toggle_hold();
+            return true;
+        }
+        if ev.is_command('f') {
+            self.open_search(tx);
+            return true;
+        }
+        if ev.is_command('j') {
+            self.ai_draft(tx);
+            return true;
+        }
+        if ev.is_command('z') && !typing {
+            self.undo(tx);
+            return true;
+        }
+        if let Key::Command(c) = ev.key
+            && let Some(d) = c.to_digit(10)
+            && (1..=8).contains(&d)
+        {
+            let scope = match d {
+                1 => Scope::Inbox,
+                2 => Scope::Unread,
+                3 => Scope::Channel(Channel::GoogleMessages),
+                4 => Scope::Channel(Channel::GoogleFi),
+                5 => Scope::Channel(Channel::Discord),
+                6 => Scope::Channel(Channel::Email),
+                7 => Scope::Channel(Channel::Ai),
+                _ => Scope::Archived,
+            };
+            self.set_scope(scope, tx);
+            return true;
+        }
+        if ev.key == Key::Escape {
+            return self.escape(tx);
+        }
+        if typing || self.overlay.is_some() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+            return false;
+        }
+        let id = self.selected.clone();
+        match &ev.key {
+            Key::Down => self.step(1, tx),
+            Key::Up => self.step(-1, tx),
+            Key::Text(t) => match t.as_str() {
+                "j" => self.step(1, tx),
+                "k" => self.step(-1, tx),
+                "r" => tx.focus("composer", true),
+                "/" => self.open_search(tx),
+                "e" | "u" | "p" | "m" => {
+                    let Some(id) = id else { return false };
+                    let a = match t.as_str() {
+                        "e" => Action::Archive,
+                        "u" => Action::MarkUnread,
+                        "p" => Action::Pin,
+                        _ => Action::Mute,
+                    };
+                    self.act(&id, a, tx);
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Escape steps back one level: overlay, then search, then the composer, then the
+    /// narrow conversation.
+    pub fn escape(&mut self, tx: &mut Tx) -> bool {
+        if self.overlay.is_some() {
+            self.close_overlay(tx);
+        } else if self.scope_open {
+            self.scope_open = false;
+        } else if self.searching {
+            self.close_search();
+        } else if self.draft_ai {
+            self.draft.clear();
+            self.draft_ai = false;
+        } else if tx.focused() == Some("composer") {
+            tx.blur();
+        } else if self.narrow_conv {
+            self.narrow_conv = false;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub fn toggle_hold(&mut self) {
+        self.hold = match self.hold {
+            Some(_) => None,
+            None => Some("Holding notifications. Everything still arrives here.".into()),
+        };
+    }
+
+    // ---- backend ---------------------------------------------------------------------------
+
+    /// Takes in what the backend sent since the last frame.
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let Some(b) = &self.live else { return false };
+        let updates = b.drain();
+        if updates.is_empty() {
+            return false;
+        }
+        for u in updates {
+            self.receive(u, tx);
+        }
+        true
+    }
+
+    fn receive(&mut self, u: live::Update, tx: &mut Tx) {
+        use live::Update as U;
+        match u {
+            U::Data { accounts, convos } => {
+                self.loading = false;
+                self.now = now_unix();
+                // Keep what this window changed and the backend hasn't seen yet: the open
+                // conversation is read here.
+                let open = self.selected.clone();
+                self.accounts = accounts;
+                self.convos = convos;
+                if let Some(id) = &open
+                    && let Some(c) = self.convo_mut(id)
+                {
+                    c.unread = 0;
+                }
+                if self.selected.is_none()
+                    && let Some(id) = self.visible().first().map(|c| c.id.clone())
+                {
+                    self.select(id);
+                }
+                if let Some(Overlay::Connect(Connect::Waiting { .. })) = &self.overlay
+                    && !self.accounts.is_empty()
+                {
+                    // nothing: the login step closes it
+                }
+            }
+            U::Messages { thread, msgs } => {
+                let at_end = self.messages.get(&thread).map(Vec::len) != Some(msgs.len());
+                self.messages.insert(thread.clone(), msgs);
+                self.refresh_failed();
+                if at_end && self.selected.as_ref() == Some(&thread) {
+                    tx.scroll_to_bottom("conv/scroll");
+                }
+            }
+            U::Hits { query, hits } => {
+                if query == self.search.text.trim() {
+                    self.hits = hits;
+                }
+            }
+            U::Login(step) => {
+                use shhh_core::LoginStep as L;
+                let next = match step {
+                    L::OpenBrowser { url } => {
+                        let _ = tx.open_url_redacted(&url);
+                        Some(Connect::Waiting { who: "Google".into() })
+                    }
+                    L::ShowQr { data, .. } => {
+                        let channel = match &self.overlay {
+                            Some(Overlay::Connect(Connect::Qr { channel, .. })) => *channel,
+                            _ => Channel::Discord,
+                        };
+                        Some(Connect::Qr { data, channel })
+                    }
+                    L::Confirming { who } => Some(Connect::Waiting { who }),
+                    L::WebSignIn { .. } => Some(Connect::Waiting { who: "Google".into() }),
+                    L::ConfirmEmoji { emoji } => Some(Connect::Emoji { emoji }),
+                    L::AskSecret { label, hint, .. } => Some(Connect::Key { label, hint }),
+                    L::Done(_) => None,
+                    L::Failed { reason } => Some(Connect::Failed { reason }),
+                };
+                self.overlay = next.map(Overlay::Connect);
+            }
+            U::Summary { thread, result } => {
+                self.summary = Some((thread, match result {
+                    Ok(t) => Summary::Ready(t),
+                    Err(e) => Summary::Failed(e),
+                }));
+            }
+            U::Draft { thread, result } => match result {
+                Ok(t) if self.selected.as_ref() == Some(&thread) => {
+                    self.draft.replace_text(&t);
+                    self.draft_ai = true;
+                }
+                Ok(_) => {}
+                Err(e) => self.error = Some(e),
+            },
+            U::CatchUp(r) => self.catch_up = Some(r.unwrap_or_else(|e| e)),
+            U::Error(e) => self.error = Some(e),
         }
     }
 }
@@ -95,678 +917,143 @@ impl Default for State {
     }
 }
 
-fn channel_color(c: Channel) -> Color {
-    Color::srgb(c.color())
-}
-
-/// Round avatar with initials, and a small channel badge on its corner.
-fn avatar(thread: &Thread, size: f32, t: &Theme) -> El {
-    let c = channel_color(thread.channel);
-    let badge = 16.0;
-    let face = el()
-        .size(size, size)
-        .radius(size / 2.0)
-        .fill(c.alpha(0.18))
-        .center()
-        .child(text(thread.initials()).font(type_::TITLE).color(c));
-    let mark = el()
-        .size(badge, badge)
-        .radius(badge / 2.0)
-        .fill(c)
-        .border(2.0, t.bg)
-        .center()
-        .absolute(size - badge + 3.0, size - badge + 3.0)
-        .child(
-            text(thread.channel.glyph())
-                .font(tok::TextStyle::new(7.5, 700.0))
-                .color(Color::WHITE),
-        );
-    el().size(size, size).child(face).child(mark)
-}
-
-fn thread_row(thread: &Thread, selected: bool, now: u64, dark: bool) -> El {
-    let id = thread.id.clone();
-    let key = format!("thread/{}", id.as_str());
-    let preview = thread.preview();
-    let stamp = relative_label(thread.last_activity(), now);
-    memo(
-        key.clone(),
-        (
-            thread.title.as_str(),
-            preview.as_str(),
-            stamp.as_str(),
-            thread.unread,
-            thread.pinned,
-            selected,
-            dark,
-        ),
-        || {
-            let t = tok::theme(dark);
-            let accent = tok::accent(0, dark);
-            let unread = thread.unread > 0;
-            let title = text(thread.title.clone())
-                .font(if unread {
-                    type_::TITLE
-                } else {
-                    tok::TextStyle::new(13.0, 500.0)
-                })
-                .color(t.text)
-                .grow(1.0)
-                .shrink()
-                .truncate();
-            let time = text(if thread.pinned {
-                format!("📌 {stamp}")
-            } else {
-                stamp.clone()
-            })
-            .font(type_::LABEL)
-            .color(if unread { accent } else { t.text_secondary });
-            let mut bottom = row().w_full().gap(8.0).center_y().child(
-                text(preview.clone())
-                    .font(type_::BODY)
-                    .color(if unread { t.text } else { t.text_secondary })
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            );
-            if unread {
-                bottom = bottom.child(
-                    el().h(18.0)
-                        .px(6.0)
-                        .radius(9.0)
-                        .fill(accent)
-                        .center()
-                        .child(
-                            text(thread.unread.to_string())
-                                .font(tok::TextStyle::new(11.0, 700.0))
-                                .color(Color::WHITE),
-                        ),
-                );
-            }
-            row()
-                .key(key.clone())
-                .role("option")
-                .label(format!("{} on {}", thread.title, thread.channel.name()))
-                .focusable(true)
-                .focus_selected(selected)
-                .cursor(Cursor::Pointer)
-                .w_full()
-                .px(10.0)
-                .py(10.0)
-                .gap(12.0)
-                .center_y()
-                .radius(radius::LG)
-                .fill(if selected {
-                    accent.alpha(0.16)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if selected {
-                    accent.alpha(0.20)
-                } else {
-                    t.hover
-                })
-                .press_fill(t.press)
-                .on_press(move |s: &mut State| s.open(id.clone()))
-                .child(avatar(thread, 40.0, &t))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(3.0)
-                        .child(row().w_full().gap(8.0).center_y().child(title).child(time))
-                        .child(bottom),
-                )
-        },
-    )
-}
-
-fn chip(
-    key: String,
-    label: String,
-    count: u32,
-    active: bool,
-    color: Option<Color>,
-    t: &Theme,
-    dark: bool,
-) -> El {
-    let accent = color.unwrap_or_else(|| tok::accent(0, dark));
-    let mut chip = row()
-        .key(key)
-        .role("tab")
-        .label(label.clone())
-        .checked(active)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .h(28.0)
-        .px(10.0)
-        .gap(6.0)
-        .center_y()
-        .radius(14.0)
-        .fill(if active {
-            accent.alpha(0.18)
-        } else {
-            t.control_off
-        })
-        .hover_fill(if active { accent.alpha(0.24) } else { t.hover })
-        .border(
-            1.0,
-            if active {
-                accent.alpha(0.6)
-            } else {
-                Color::TRANSPARENT
-            },
-        );
-    if let Some(c) = color {
-        chip = chip.child(el().size(8.0, 8.0).radius(4.0).fill(c));
-    }
-    chip = chip.child(text(label).font(type_::LABEL).color(if active {
-        t.text
-    } else {
-        t.text_secondary
-    }));
-    if count > 0 {
-        chip = chip.child(
-            text(count.to_string())
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
-    }
-    chip
-}
-
-fn filters(s: &State, t: &Theme, dark: bool) -> El {
-    let mut chips = vec![
-        chip(
-            "filter/all".into(),
-            "All".into(),
-            0,
-            s.filter == Filter::All,
-            None,
-            t,
-            dark,
-        )
-        .on_press(|s: &mut State| s.filter = Filter::All),
-        chip(
-            "filter/unread".into(),
-            "Unread".into(),
-            s.inbox.unread_count(Filter::Unread),
-            s.filter == Filter::Unread,
-            None,
-            t,
-            dark,
-        )
-        .on_press(|s: &mut State| s.filter = Filter::Unread),
-    ];
-    for c in s.inbox.channels() {
-        let f = Filter::Channel(c);
-        chips.push(
-            chip(
-                format!("filter/{}", c.short_name().to_lowercase()),
-                c.short_name().into(),
-                s.inbox.unread_count(f),
-                s.filter == f,
-                Some(channel_color(c)),
-                t,
-                dark,
-            )
-            .on_press(move |s: &mut State| s.filter = if s.filter == f { Filter::All } else { f }),
-        );
-    }
-    row()
-        .key("filters")
-        .role("tablist")
-        .label("Filter threads")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .gaps(6.0, 6.0)
-        .children(chips)
-}
-
-fn sidebar(s: &State, t: &Theme, dark: bool) -> El {
-    let accent = tok::accent(0, dark);
-    let header = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text("Shhh")
-                .role("heading")
-                .level(1)
-                .font(tok::TextStyle::new(20.0, 700.0))
-                .color(t.text),
-        )
-        .child(spacer())
-        .child(
-            text(match s.inbox.unread_count(Filter::All) {
-                0 => "All caught up".to_owned(),
-                n => format!("{n} unread"),
-            })
-            .font(type_::LABEL)
-            .color(t.text_secondary),
-        );
-    let search = text_input(&s.search, type_::BODY)
-        .key("search")
-        .label("Search conversations")
-        .placeholder("Search people, messages, channels", t.text_secondary)
-        .color(t.text)
-        .single_line()
-        .align_y(Align::Center)
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .focus_border(accent)
-        .on_edit(|s: &mut State| &mut s.search);
-
-    let visible = s.visible();
-    let list = if visible.is_empty() {
-        col()
-            .key("threads/empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .child(
-                text("No conversations match.")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-            )
-    } else {
-        let mut list = col()
-            .key("threads")
-            .role("listbox")
-            .label("Conversations")
-            .focus_group()
-            .focus_follows()
-            .w_full()
-            .gap(2.0);
-        for thread in visible {
-            let selected = s.selected.as_ref() == Some(&thread.id);
-            list = list.child(thread_row(thread, selected, s.now, dark));
-        }
-        col()
-            .key("threads/scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .scroll_edge_fade(12.0)
-            .child(list)
-    };
-
-    col()
-        .key("sidebar")
-        .role("navigation")
-        .label("Conversations")
-        .w(SIDEBAR_W)
-        .h_full()
-        .min_h(0.0)
-        .pt(18.0)
-        .px(12.0)
-        .pb(12.0)
-        .gap(12.0)
-        .fill(t.bg)
-        .child(row().w_full().px(4.0).child(header))
-        .child(search)
-        .child(filters(s, t, dark))
-        .child(list)
-}
-
-fn bubble(
-    author: Option<&str>,
-    body: &str,
-    stamp: String,
-    mine: bool,
-    channel: Channel,
-    t: &Theme,
-    dark: bool,
-) -> El {
-    let fill = if mine { tok::accent(0, dark) } else { t.card };
-    let ink = if mine { Color::WHITE } else { t.text };
-    let mut inner = col()
-        .gap(4.0)
-        .max_w(520.0)
-        .px(14.0)
-        .py(10.0)
-        .radius(18.0)
-        .fill(fill);
-    if !mine {
-        inner = inner.border(1.0, t.card_border);
-    }
-    if let Some(a) = author {
-        inner = inner.child(
-            text(a.to_owned())
-                .font(type_::LABEL)
-                .color(channel_color(channel)),
-        );
-    }
-    inner = inner.child(
-        text(body.to_owned())
-            .font(tok::TextStyle::new(14.0, 400.0))
-            .color(ink)
-            .wrap()
-            .selectable(true),
-    );
-    let meta = text(stamp).font(type_::LABEL).color(t.text_secondary);
-    let column = col().gap(3.0).shrink().child(inner).child(if mine {
-        row().w_full().justify_end().child(meta)
-    } else {
-        meta.px(4.0)
-    });
-    if mine {
-        row().w_full().justify_end().child(column)
-    } else {
-        row().w_full().child(column)
+fn select_remote(s: &mut State, remote: &str) {
+    if let Some(id) = s.convos.iter().find(|c| c.id.split().is_some_and(|(_, r)| r == remote)).map(|c| c.id.clone()) {
+        s.select(id);
     }
 }
 
-fn conversation(s: &State, t: &Theme, dark: bool) -> El {
-    let Some(thread) = s.current() else {
-        return col()
-            .key("conversation")
-            .role("main")
-            .grow(1.0)
-            .shrink()
-            .h_full()
-            .center()
-            .fill(t.card)
-            .child(
-                text("Pick a conversation")
-                    .font(type_::TITLE)
-                    .color(t.text_secondary),
-            );
-    };
-    let accent = tok::accent(0, dark);
-    let header = row()
-        .key("conversation/header")
-        .role("toolbar")
-        .w_full()
-        .h(68.0)
-        .px(20.0)
-        .gap(12.0)
-        .center_y()
-        .child(avatar(thread, 36.0, t))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(
-                    text(thread.title.clone())
-                        .role("heading")
-                        .level(2)
-                        .font(tok::TextStyle::new(15.0, 600.0))
-                        .color(t.text)
-                        .truncate(),
-                )
-                .child(
-                    text(format!("{} · {}", thread.channel.name(), thread.subtitle))
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        );
-
-    // Name senders only where more than one other person talks (group texts, Discord channels,
-    // email threads); in one-to-one threads the header already says who it is.
-    let mut others: Vec<&str> = thread
-        .messages
-        .iter()
-        .filter(|m| !m.from_me)
-        .map(|m| m.author.as_str())
-        .collect();
-    others.sort_unstable();
-    others.dedup();
-    let group = others.len() > 1;
-    let mut messages = col()
-        .key("conversation/messages")
-        .w_full()
-        .gap(10.0)
-        .px(24.0)
-        .py(20.0);
-    for (i, m) in thread.messages.iter().enumerate() {
-        let prev = i.checked_sub(1).and_then(|p| thread.messages.get(p));
-        let show_author =
-            group && !m.from_me && prev.is_none_or(|p| p.from_me || p.author != m.author);
-        messages = messages.child(
-            bubble(
-                show_author.then_some(m.author.as_str()),
-                &m.body,
-                relative_label(m.sent_at, s.now),
-                m.from_me,
-                thread.channel,
-                t,
-                dark,
-            )
-            .key(format!("msg/{}", m.id)),
-        );
-    }
-
-    let can_send = !s.draft.text.trim().is_empty();
-    let composer = text_input(&s.draft, tok::TextStyle::new(14.0, 400.0))
-        .key("composer")
-        .label(format!("Message {}", thread.title))
-        .placeholder(
-            format!("{} · {}", thread.channel.reply_hint(), thread.title),
-            t.text_secondary,
-        )
-        .color(t.text)
-        .single_line()
-        .align_y(Align::Center)
-        .grow(1.0)
-        .shrink()
-        .h(44.0)
-        .px(16.0)
-        .radius(22.0)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .focus_border(accent)
-        .on_edit(|s: &mut State| &mut s.draft)
-        .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
-    let send = el()
-        .key("send")
-        .role("button")
-        .label("Send")
-        .disabled(!can_send)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .h(44.0)
-        .px(18.0)
-        .radius(22.0)
-        .center()
-        .fill(if can_send { accent } else { t.control_off })
-        .hover_fill(if can_send {
-            accent.brightness(1.08)
-        } else {
-            t.control_off
-        })
-        .child(text("Send").font(type_::TITLE).color(if can_send {
-            Color::WHITE
-        } else {
-            t.text_secondary
-        }))
-        .on_press(|s: &mut State, tx: &mut Tx| s.send(tx));
-    let mut footer = col().w_full().px(20.0).pb(16.0).pt(10.0).gap(6.0);
-    if let Some(err) = &s.error {
-        footer = footer.child(
-            text(err.clone())
-                .role("alert")
-                .font(type_::LABEL)
-                .color(Color::srgb(0xEA4335)),
-        );
-    }
-    footer = footer.child(
-        row()
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .child(composer)
-            .child(send),
-    );
-
-    col()
-        .key("conversation")
-        .role("main")
-        .label(format!("Conversation with {}", thread.title))
-        .grow(1.0)
-        .shrink()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.card)
-        .child(header)
-        .child(hairline(t.separator).w_full())
-        .child(
-            col()
-                .key("conversation/scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .scroll_edge_fade(16.0)
-                .child(messages),
-        )
-        .child(footer)
-}
-
-pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
-    let t = tok::theme(dark);
-    row()
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(sidebar(s, &t, dark))
-        .child(el().w(1.0).h_full().fill(t.separator))
-        .child(conversation(s, &t, dark))
-}
-
-fn select_channel(s: &mut State, c: Channel) {
-    s.filter = Filter::Channel(c);
-    if let Some(id) = s.visible().first().map(|t| t.id.clone()) {
-        s.open(id);
-    }
-}
-
+/// The window, on the sample inbox. `main` swaps in the backend for a real run.
 pub fn app_spec() -> AppSpec<State> {
     AppSpec {
+        min_size: Some((420.0, 480.0)),
+        fonts: ui::theme::FONTS,
+        families: ui::theme::FAMILIES,
         scenes: &[
-            ("discord", |s| select_channel(s, Channel::Discord)),
-            ("email", |s| select_channel(s, Channel::Email)),
-            ("ai", |s| select_channel(s, Channel::Ai)),
-            ("unread", |s| s.filter = Filter::Unread),
-            ("search", |s| s.search.replace_text("invoice")),
-            ("draft", |s| s.draft.replace_text("See you at 7!")),
+            ("main", |_| {}),
+            ("light", |s| s.theme = ThemePref::Light),
+            ("dark", |s| s.theme = ThemePref::Dark),
+            ("group", |s| select_remote(s, "family")),
+            ("email", |s| select_remote(s, "priya")),
+            ("email-open", |s| {
+                select_remote(s, "priya");
+                s.email_open = true;
+            }),
+            ("ai", |s| select_remote(s, "meal")),
+            ("discord", |s| select_remote(s, "help")),
+            ("voicemail", |s| select_remote(s, "pharmacy")),
+            ("draft", |s| {
+                select_remote(s, "jordan");
+                s.draft.replace_text(sample::ai_draft(&s.selected.clone().unwrap()));
+                s.draft_ai = true;
+            }),
+            ("summary", |s| {
+                let id = s.selected.clone().unwrap();
+                s.summary = Some((id.clone(), Summary::Ready(sample::summary(&id))));
+            }),
+            ("consent", |s| {
+                let id = s.selected.clone().unwrap();
+                s.summary = Some((id, Summary::Consent));
+            }),
+            ("unread", |s| s.scope = Scope::Unread),
+            ("caughtup", |s| {
+                for c in &mut s.convos {
+                    c.unread = 0;
+                }
+                s.scope = Scope::Unread;
+            }),
+            ("scope", |s| s.scope_open = true),
+            ("search", |s| {
+                s.searching = true;
+                s.search.replace_text("invoice");
+                s.search_changed_now();
+            }),
+            ("nomatch", |s| {
+                s.searching = true;
+                s.search.replace_text("zebra");
+                s.search_changed_now();
+            }),
+            ("palette", |s| s.overlay = Some(Overlay::Palette { new: false })),
+            ("new", |s| s.overlay = Some(Overlay::Palette { new: true })),
+            ("settings", |s| {
+                s.overlay = Some(Overlay::Settings);
+                s.expanded = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone());
+            }),
+            ("connect", |s| s.overlay = Some(Overlay::Connect(Connect::Pick))),
+            ("google", |s| s.overlay = Some(Overlay::Connect(Connect::Google { mail: true, messages: true, fi: false }))),
+            ("waiting", |s| s.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }))),
+            ("discord-risk", |s| s.overlay = Some(Overlay::Connect(Connect::DiscordRisk))),
+            ("qr", |s| {
+                s.overlay = Some(Overlay::Connect(Connect::Qr { data: "https://discord.com/ra/abcdefghijklmnop".into(), channel: Channel::Discord }))
+            }),
+            ("emoji", |s| s.overlay = Some(Overlay::Connect(Connect::Emoji { emoji: "🦊".into() }))),
+            ("key", |s| s.overlay = Some(Overlay::Connect(Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() }))),
+            ("failed", |s| {
+                s.overlay = Some(Overlay::Connect(Connect::Failed {
+                    reason: "Google closed the window before you approved. Nothing was connected.".into(),
+                }))
+            }),
+            ("remove", |s| {
+                let id = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone()).unwrap();
+                s.overlay = Some(Overlay::Remove(id));
+            }),
+            ("signedout", |s| {
+                for a in &mut s.accounts {
+                    if a.label == "work" {
+                        a.state = AccountState::NeedsSignIn("Sign in again".into());
+                    }
+                }
+                select_remote(s, "priya");
+            }),
+            ("attention", |s| {
+                for a in &mut s.accounts {
+                    match a.channel {
+                        Channel::Email if a.label == "work" => a.state = AccountState::NeedsSignIn("Sign in again".into()),
+                        Channel::GoogleMessages => a.state = AccountState::Degraded("Google Messages can't reach your phone.".into()),
+                        Channel::Discord => a.state = AccountState::Degraded("Discord has limited this account for unusual activity.".into()),
+                        _ => {}
+                    }
+                }
+            }),
+            ("offline", |s| {
+                for a in &mut s.accounts {
+                    a.state = AccountState::Offline;
+                }
+            }),
+            ("hold", |s| s.toggle_hold()),
+            ("archived", |s| s.scope = Scope::Archived),
+            ("first", |s| {
+                s.accounts.clear();
+                s.convos.clear();
+                s.selected = None;
+                s.live = Some(live::Bridge::detached());
+                s.loading = false;
+            }),
+            ("narrow-conv", |s| s.narrow_conv = true),
         ],
-        ..AppSpec::new("Shhh", (1100.0, 720.0), State::default, view)
+        poll: Some(|s, _, tx| s.poll(tx)),
+        on_key: Some(|s, ev, tx| s.key(ev, tx)),
+        setup: Some(|s, waker| {
+            if let Some(b) = &s.live {
+                b.set_waker(waker);
+            }
+        }),
+        ..AppSpec::new("Shhh", (1280.0, 800.0), State::default, ui::screens::view)
+    }
+}
+
+impl State {
+    /// `search_changed` for scenes and tests, which have no `Tx`.
+    pub fn search_changed_now(&mut self) {
+        let q = self.search.text.trim().to_owned();
+        self.hits = self
+            .messages
+            .iter()
+            .filter_map(|(id, msgs)| msgs.iter().rev().find_map(|m| Hit::find(id, m, &q)))
+            .collect();
+        self.hits.sort_by_key(|h| std::cmp::Reverse(h.at));
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    const NOW: u64 = 1_800_000_000;
-
-    fn runtime() -> Runtime<State> {
-        let env = Env {
-            system_dark: true,
-            scale: 1.0,
-        };
-        let mut rt = Runtime::new(State::sample(NOW), view, (1100.0, 720.0), env);
-        rt.frame(0.0);
-        rt
-    }
-
-    fn click(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        for _ in 0..4 {
-            rt.frame(1.0 / 60.0);
-        }
-    }
-
-    #[test]
-    fn sidebar_lists_threads_from_every_channel_and_opens_the_first() {
-        let rt = runtime();
-        for id in [
-            "gm-jordan",
-            "fi-pharmacy",
-            "dc-rust",
-            "em-invoice",
-            "ai-claude",
-        ] {
-            assert!(rt.find(&format!("thread/{id}")).is_some(), "{id} is listed");
-        }
-        assert_eq!(
-            rt.state.selected.as_ref().map(ThreadId::as_str),
-            Some("gm-jordan")
-        );
-    }
-
-    #[test]
-    fn clicking_a_thread_opens_it_and_marks_it_read() {
-        let mut rt = runtime();
-        assert!(
-            rt.state
-                .inbox
-                .thread(&ThreadId("em-invoice".into()))
-                .unwrap()
-                .unread
-                > 0
-        );
-        click(&mut rt, "thread/em-invoice");
-        assert_eq!(
-            rt.state.selected.as_ref().map(ThreadId::as_str),
-            Some("em-invoice")
-        );
-        assert_eq!(
-            rt.state
-                .inbox
-                .thread(&ThreadId("em-invoice".into()))
-                .unwrap()
-                .unread,
-            0
-        );
-        assert!(
-            rt.find("msg/em-invoice-0").is_some(),
-            "the email shows in the conversation panel"
-        );
-    }
-
-    #[test]
-    fn channel_chip_filters_the_sidebar() {
-        let mut rt = runtime();
-        click(&mut rt, "filter/discord");
-        assert_eq!(rt.state.filter, Filter::Channel(Channel::Discord));
-        assert!(rt.find("thread/dc-rust").is_some());
-        assert!(rt.find("thread/gm-jordan").is_none());
-        click(&mut rt, "filter/discord");
-        assert_eq!(
-            rt.state.filter,
-            Filter::All,
-            "pressing the active chip clears it"
-        );
-    }
-
-    #[test]
-    fn send_appends_to_the_open_thread() {
-        let mut rt = runtime();
-        click(&mut rt, "thread/dc-alex");
-        let before = rt.state.current().unwrap().messages.len();
-        rt.update(|s, _| s.draft.replace_text("omw"));
-        rt.frame(1.0 / 60.0);
-        click(&mut rt, "send");
-        let thread = rt.state.current().unwrap();
-        assert_eq!(thread.messages.len(), before + 1);
-        assert_eq!(thread.last().unwrap().body, "omw");
-        assert!(thread.last().unwrap().from_me);
-        assert!(rt.state.draft.text.is_empty());
-    }
-}
+mod tests;

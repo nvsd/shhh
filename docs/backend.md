@@ -1,7 +1,7 @@
 # Shhh backend
 
 Everything below the window: the local database, the sync engine, sign-in, and one connector
-per network. The window still shows sample data; it switches to this once the design is
+per network. The window runs on it through `crates/shhh-app/src/live.rs`; it switched once the design was
 approved. Until then `shhh-cli` drives the backend from a terminal.
 
 ## Crates

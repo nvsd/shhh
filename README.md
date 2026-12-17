@@ -9,21 +9,32 @@ desktop client.
 
 ## What's here
 
-- **Sidebar** with every thread from every channel, sorted by recent activity (pinned first), each
-  with an avatar, a channel badge, preview, age and unread count. Search across people, subjects
-  and message text, and filter by All, Unread, or a single channel.
-- **Conversation panel** with a header that says which channel and handle you're talking on,
-  chat bubbles (sender names in group threads), and a composer that replies through the thread's
-  own channel.
+- **One list** of every conversation from every channel, pinned first, then newest. Each row has
+  the channel's mark, the name, the age, a one-line preview and the unread count. The title is a
+  scope control (Inbox, Unread, one channel, one account, Archived; ⌘1 to ⌘8), and search covers
+  every channel, archived included.
+- **The conversation**: your messages sit right in a soft bubble, theirs are plain text, AI text
+  is amber. Day dividers, a New marker, delivery state, Retry or Delete on a failed send, and a
+  composer that says where the message goes. Email replies unfold From, To, Cc and Subject.
+- **Palette** (⌘K, ⌘N for a new message), **settings** (⌘,), connecting accounts, first run, Ask
+  AI (a summary, after a one-time consent), ⌘J for an AI draft, and Hold (⌘⇧H).
+- Keyboard first: J and K (or arrows) move, R replies, E archives, U marks unread, P pins, M mutes,
+  ⌘Z undoes, Escape steps back. Below 900 points wide it shows one region at a time.
 - **Mini mode** (`--mini`): a composer that floats above your other windows. A drawer grows up
   from behind it when something arrives (a message, an AI result, an alert) so you can reply in
   place, and one grows down under it for `/` commands, the `@` picker and status. It runs on sample
   data for now.
-- Light and dark themes follow the system.
+- Light and dark themes follow the system, or pick one in settings.
 
-The window still shows sample data. The backend that connects real accounts (Gmail, Discord,
-Google Messages and Fi, Claude, ChatGPT, Gemini) is in place and usable from `shhh-cli`; see
-[docs/backend.md](docs/backend.md).
+The window runs on the backend that connects real accounts (Gmail, Discord, Google Messages and
+Fi, Claude, ChatGPT, Gemini); see [docs/backend.md](docs/backend.md). `--demo` opens it on the
+design's sample inbox instead, and headless renders always use the sample.
+
+The look comes from the design canvas: Inter for everything, Newsreader for the first-run headline
+and empty states, Geist Mono for code. `crates/shhh-app/src/ui/comp.rs` holds its 13 shared
+components and `ui/theme.rs` its tokens; change one and every screen follows.
+
+![The window, dark](docs/screenshots/window-dark.png)
 
 ![Mini mode, light](docs/screenshots/mini-light.png)
 
@@ -31,7 +42,7 @@ Google Messages and Fi, Claude, ChatGPT, Gemini) is in place and usable from `sh
 
 | Crate | What it holds |
 | --- | --- |
-| `crates/shhh-core` | Model, the `Connector` and `Login` traits, events. `mock` has the sample data the window shows. |
+| `crates/shhh-core` | Model, the `Connector` and `Login` traits, events. `mock` is the sample network `shhh-cli add sandbox` uses. |
 | `crates/shhh-store` | Encrypted SQLite (SQLCipher) with full-text search and the outbox. |
 | `crates/shhh-sync` | The engine: single writer, per-account supervisor, outbox, sign-in, OAuth. |
 | `crates/shhh-gmail`, `shhh-discord`, `shhh-gm`, `shhh-ai` | One connector per network. |
@@ -49,13 +60,14 @@ Google Messages and Fi, Claude, ChatGPT, Gemini) is in place and usable from `sh
 Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`, rustup installs it).
 
 ```sh
-cargo run -p shhh-app                      # open the window
+cargo run -p shhh-app                      # open the window on your accounts
+cargo run -p shhh-app -- --demo            # open it on the sample inbox
 cargo run -p shhh-app -- --mini            # mini mode, floating over your desktop
 cargo test --workspace                     # backend + headless UI tests
 cargo run -p shhh-app --bin shhh-cli -- accounts   # the backend from a terminal
 # render headless, no display needed:
 cargo run -p shhh-app -- --snap target/shhh.png --theme dark
-cargo run -p shhh-app -- --snap target/shhh.png --scene discord   # also: email, ai, unread, search, draft
+cargo run -p shhh-app -- --snap target/shhh.png --scene email   # also: group, ai, palette, settings, connect, first…
 cargo run -p shhh-app -- --mini --snap target/mini.png --scene both   # --list-scenes names the rest
 ```
 

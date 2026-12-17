@@ -1,0 +1,318 @@
+//! The window's link to the backend: a thread running the engine on tokio, taking commands
+//! from the window and sending back snapshots it can draw.
+//!
+//! The window never waits on it. Everything it does shows at once in the window's own model
+//! (`State`), and the snapshots that follow confirm it.
+
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+use rune::Waker;
+use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId};
+use shhh_store::InboxQuery;
+use shhh_sync::{EngineHandle, LoginFlow};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::model::{AccountView, Convo, Hit, Msg};
+use crate::ops::Ops;
+
+/// What the window asks of the backend.
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    /// The conversation on screen: load its messages, mark it read, follow its changes.
+    Open(ThreadId),
+    Send(ThreadId, String),
+    Retry(String),
+    Discard(String),
+    Read(ThreadId),
+    Unread(ThreadId),
+    Pin(ThreadId, bool),
+    Mute(ThreadId, bool),
+    Archive(ThreadId, bool),
+    /// The composer's text, kept with its conversation (`true`: AI wrote it).
+    Draft(ThreadId, String, bool),
+    Search(String),
+    Summarize(ThreadId),
+    AiDraft(ThreadId),
+    CatchUp,
+    Login(Channel, Option<&'static str>),
+    /// An API key for `provider`.
+    LoginKey(&'static str, String),
+    CancelLogin,
+    Remove(AccountId),
+    Restart(AccountId),
+}
+
+/// What the backend sends back.
+#[derive(Debug)]
+pub enum Update {
+    Data { accounts: Vec<AccountView>, convos: Vec<Convo> },
+    Messages { thread: ThreadId, msgs: Vec<Msg> },
+    Hits { query: String, hits: Vec<Hit> },
+    Login(LoginStep),
+    Summary { thread: ThreadId, result: Result<String, String> },
+    Draft { thread: ThreadId, result: Result<String, String> },
+    CatchUp(Result<String, String>),
+    Error(String),
+}
+
+pub struct Bridge {
+    cmds: Option<UnboundedSender<Cmd>>,
+    updates: Mutex<mpsc::Receiver<Update>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Bridge {
+    /// Starts the engine on its own thread.
+    pub fn start() -> Bridge {
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let (up_tx, up_rx) = mpsc::channel();
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
+        let out = Out { tx: up_tx, waker: waker.clone() };
+        std::thread::Builder::new()
+            .name("shhh-backend".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+                rt.block_on(run(cmd_rx, out));
+            })
+            .expect("backend thread");
+        Bridge { cmds: Some(cmd_tx), updates: Mutex::new(up_rx), waker }
+    }
+
+    /// A bridge with no backend behind it (the first-run scene).
+    pub fn detached() -> Bridge {
+        let (_tx, rx) = mpsc::channel();
+        Bridge { cmds: None, updates: Mutex::new(rx), waker: Arc::default() }
+    }
+
+    pub fn send(&self, c: Cmd) {
+        if let Some(tx) = &self.cmds {
+            let _ = tx.send(c);
+        }
+    }
+
+    pub fn set_waker(&self, w: Waker) {
+        *self.waker.lock().unwrap() = Some(w);
+    }
+
+    pub fn drain(&self) -> Vec<Update> {
+        self.updates.lock().unwrap().try_iter().collect()
+    }
+}
+
+#[derive(Clone)]
+struct Out {
+    tx: mpsc::Sender<Update>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Out {
+    fn send(&self, u: Update) {
+        let _ = self.tx.send(u);
+        if let Some(w) = self.waker.lock().unwrap().as_ref() {
+            w();
+        }
+    }
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// The last snapshot sent, so an unchanged one isn't sent again.
+type Last = Option<(Vec<AccountView>, Vec<Convo>)>;
+
+async fn snapshot(engine: &EngineHandle, out: &Out, last: &mut Last) {
+    let accounts = engine.accounts().await.unwrap_or_default().into_iter().map(AccountView::from).collect();
+    let convos = engine
+        .query(|s| s.inbox(&InboxQuery { archived: None, limit: 1000, ..Default::default() }))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(Convo::from)
+        .collect::<Vec<_>>();
+    let accounts: Vec<AccountView> = accounts;
+    if last.as_ref().is_some_and(|(a, c)| a == &accounts && c == &convos) {
+        return;
+    }
+    *last = Some((accounts.clone(), convos.clone()));
+    out.send(Update::Data { accounts, convos });
+}
+
+async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
+    let id = thread.clone();
+    let stored = engine.query(move |s| s.messages(&id, None, 300)).await.unwrap_or_default();
+    let msgs = stored.iter().cloned().map(|m| Msg::from_stored(m, &stored)).collect();
+    out.send(Update::Messages { thread: thread.clone(), msgs });
+}
+
+async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
+    let engine = match crate::backend::start(true).await {
+        Ok(e) => e,
+        Err(e) => {
+            out.send(Update::Error(format!("Shhh couldn't open its database: {e}")));
+            out.send(Update::Data { accounts: Vec::new(), convos: Vec::new() });
+            return;
+        }
+    };
+    let mut changes = engine.subscribe();
+    let mut last: Last = None;
+    snapshot(&engine, &out, &mut last).await;
+    let mut open: Option<ThreadId> = None;
+    let mut login: Option<tokio::task::JoinHandle<()>> = None;
+    let login_input: Arc<tokio::sync::Mutex<Option<UnboundedSender<LoginInput>>>> = Arc::default();
+    loop {
+        tokio::select! {
+            c = changes.recv() => {
+                match c {
+                    Ok(ch) => {
+                        if let Some(t) = &open && (ch.threads.contains(t) || ch.gone.contains(t)) {
+                            messages(&engine, t, &out).await;
+                            // The open conversation stays read while new messages arrive.
+                            let id = t.clone();
+                            let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                            if unread {
+                                let _ = engine.mark_read(t).await;
+                            }
+                        }
+                        snapshot(&engine, &out, &mut last).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        snapshot(&engine, &out, &mut last).await;
+                        if let Some(t) = &open { messages(&engine, t, &out).await; }
+                    }
+                    Err(_) => return,
+                }
+            }
+            c = cmds.recv() => {
+                let Some(c) = c else { engine.shutdown(); return };
+                let e = engine.clone();
+                let o = out.clone();
+                let r: Result<(), String> = match c {
+                    Cmd::Open(t) => {
+                        open = Some(t.clone());
+                        messages(&e, &t, &o).await;
+                        let _ = e.backfill(&t, 50).await;
+                        e.mark_read(&t).await.map_err(err)
+                    }
+                    Cmd::Send(t, body) => e.send(&t, &body, None).await.map(|_| ()).map_err(|x| format!("Couldn't send: {x}")),
+                    Cmd::Retry(l) => e.retry(&l).await.map_err(err),
+                    Cmd::Discard(l) => e.discard(&l).await.map_err(err),
+                    Cmd::Read(t) => e.mark_read(&t).await.map_err(err),
+                    Cmd::Unread(t) => e.mark_unread(&t).await.map_err(err),
+                    Cmd::Pin(t, v) => e.set_pinned(&t, v).await.map_err(err),
+                    Cmd::Mute(t, v) => e.set_muted(&t, v).await.map_err(err),
+                    Cmd::Archive(t, v) => e.set_archived(&t, v).await.map_err(err),
+                    Cmd::Draft(t, body, ai) => e.set_draft(&t, &body, ai).await.map_err(err),
+                    Cmd::Search(q) => {
+                        tokio::spawn(async move {
+                            let query = q.clone();
+                            let found = e.query(move |s| s.search(&q, 60)).await.unwrap_or_default();
+                            let hits = found
+                                .into_iter()
+                                .map(|h| Hit::from_snippet(h.thread, h.message.0, h.sender_name, h.from_me, h.sent_at, &h.snippet))
+                                .collect();
+                            o.send(Update::Hits { query, hits });
+                        });
+                        Ok(())
+                    }
+                    Cmd::Summarize(t) => {
+                        tokio::spawn(async move {
+                            let ops = Ops { engine: e };
+                            let result = ops.summarise(t.as_str(), None).await
+                                .map(|v| v["summary"].as_str().unwrap_or("").to_owned());
+                            o.send(Update::Summary { thread: t, result });
+                        });
+                        Ok(())
+                    }
+                    Cmd::AiDraft(t) => {
+                        tokio::spawn(async move {
+                            let ops = Ops { engine: e };
+                            let result = ops.draft(t.as_str(), None, None).await
+                                .map(|v| v["draft"].as_str().unwrap_or("").to_owned());
+                            o.send(Update::Draft { thread: t, result });
+                        });
+                        Ok(())
+                    }
+                    Cmd::CatchUp => {
+                        tokio::spawn(async move {
+                            let ops = Ops { engine: e };
+                            let result = ops.ask("What came in that I haven't read yet? Answer in two or three short sentences.", None).await
+                                .map(|v| v["answer"].as_str().unwrap_or("").to_owned());
+                            o.send(Update::CatchUp(result));
+                        });
+                        Ok(())
+                    }
+                    Cmd::Login(channel, variant) => {
+                        if let Some(h) = login.take() { h.abort(); }
+                        match e.login(channel, variant) {
+                            Ok(flow) => {
+                                let (itx, irx) = unbounded_channel();
+                                *login_input.lock().await = Some(itx);
+                                login = Some(tokio::spawn(drive(flow, None, irx, o)));
+                                Ok(())
+                            }
+                            Err(x) => { o.send(Update::Login(LoginStep::Failed { reason: x.to_string() })); Ok(()) }
+                        }
+                    }
+                    Cmd::LoginKey(provider, key) => {
+                        if let Some(h) = login.take() { h.abort(); }
+                        match e.login(Channel::Ai, Some(provider)) {
+                            Ok(flow) => {
+                                let (itx, irx) = unbounded_channel();
+                                *login_input.lock().await = Some(itx);
+                                login = Some(tokio::spawn(drive(flow, Some(key), irx, o)));
+                                Ok(())
+                            }
+                            Err(x) => { o.send(Update::Login(LoginStep::Failed { reason: x.to_string() })); Ok(()) }
+                        }
+                    }
+                    Cmd::CancelLogin => {
+                        if let Some(tx) = login_input.lock().await.take() { let _ = tx.send(LoginInput::Cancel); }
+                        if let Some(h) = login.take() { h.abort(); }
+                        Ok(())
+                    }
+                    Cmd::Remove(a) => e.remove_account(&a, true).await.map_err(err),
+                    Cmd::Restart(a) => { e.stop_account(&a); e.start_account(&a); Ok(()) }
+                };
+                if let Err(x) = r {
+                    out.send(Update::Error(x));
+                }
+            }
+        }
+    }
+}
+
+/// Walks one sign-in to its end, sending each step to the window. A key given up front
+/// answers the first secret the sign-in asks for.
+async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
+    let mut answer: Option<LoginInput> = None;
+    loop {
+        let step = flow.next(answer.take()).await;
+        match &step {
+            LoginStep::AskSecret { .. } if key.is_some() => {
+                answer = key.take().map(LoginInput::Secret);
+                continue;
+            }
+            LoginStep::WebSignIn { .. } => {
+                out.send(Update::Login(LoginStep::Failed {
+                    reason: "This sign-in needs a Google window inside Shhh, which isn't built yet. For now, add it with shhh-cli add messages.".into(),
+                }));
+                return;
+            }
+            _ => {}
+        }
+        let waits = matches!(step, LoginStep::AskSecret { .. });
+        let done = matches!(step, LoginStep::Done(_) | LoginStep::Failed { .. });
+        out.send(Update::Login(step));
+        if done {
+            return;
+        }
+        if waits {
+            match input.recv().await {
+                Some(i) => answer = Some(i),
+                None => return,
+            }
+        }
+    }
+}

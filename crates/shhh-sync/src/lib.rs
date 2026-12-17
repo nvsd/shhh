@@ -637,6 +637,50 @@ impl EngineHandle {
         Ok(())
     }
 
+    async fn thread_write(
+        &self,
+        thread: &ThreadId,
+        f: impl FnOnce(&Store, &ThreadId) -> std::result::Result<(), StoreError> + Send + 'static,
+    ) -> Result<()> {
+        let t = thread.clone();
+        self.write(move |s| {
+            let r = f(s, &t);
+            let mut ch = Changes::default();
+            ch.threads.insert(t);
+            (r, ch)
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn set_muted(&self, thread: &ThreadId, muted: bool) -> Result<()> {
+        self.thread_write(thread, move |s, t| s.set_muted(t, muted)).await
+    }
+
+    /// Archive is local to Shhh for now (the UX spec's default for chat channels).
+    pub async fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
+        self.thread_write(thread, move |s, t| s.set_archived(t, archived)).await
+    }
+
+    pub async fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
+        self.thread_write(thread, |s, t| s.mark_unread(t)).await
+    }
+
+    /// Deletes a message that failed to send (never one that went out).
+    pub async fn discard(&self, local_id: &str) -> Result<()> {
+        let local = local_id.to_owned();
+        self.write(move |s| {
+            let r = s.discard_send(&local);
+            let mut ch = Changes::default();
+            if let Ok(Some(t)) = &r {
+                ch.threads.insert(t.clone());
+            }
+            (r, ch)
+        })
+        .await??;
+        Ok(())
+    }
+
     /// Stops every connector and background task. The writer stops when the last handle goes.
     pub fn shutdown(&self) {
         for (_, r) in self.inner.running.write().unwrap().drain() {

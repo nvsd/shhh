@@ -255,3 +255,25 @@ fn encrypted_file_needs_its_key() {
     }
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn archive_hides_from_inbox_until_something_new_arrives() {
+    let mut s = store_with_account();
+    s.apply(&[env(msg("t1", "m1", 100, "hi", false))]).unwrap();
+    let id = ThreadId("email:ada@gmail.com/t1".into());
+    s.mark_read(&id).unwrap();
+    s.set_archived(&id, true).unwrap();
+    let inbox = InboxQuery { archived: Some(false), limit: 10, ..Default::default() };
+    assert!(s.inbox(&inbox).unwrap().is_empty());
+    let archived = InboxQuery { archived: Some(true), limit: 10, ..Default::default() };
+    assert_eq!(s.inbox(&archived).unwrap().len(), 1);
+
+    s.mark_unread(&id).unwrap();
+    assert_eq!(s.thread(&id).unwrap().unwrap().unread, 1);
+    s.set_muted(&id, true).unwrap();
+    assert!(s.thread(&id).unwrap().unwrap().muted);
+    s.set_muted(&id, false).unwrap();
+
+    s.apply(&[env(msg("t1", "m2", 200, "you there?", false))]).unwrap();
+    assert!(!s.thread(&id).unwrap().unwrap().archived, "a new message brings it back");
+}

@@ -111,4 +111,8 @@ CREATE TABLE drafts (
     ai         INTEGER NOT NULL DEFAULT 0
 );
 "#,
+    // 2: archive (the list's "done"), kept per thread.
+    r#"
+ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+"#,
 ];

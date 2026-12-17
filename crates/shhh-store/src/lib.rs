@@ -795,7 +795,7 @@ impl Store {
                     m.from_me, m.sent_at, m.body_text
              FROM messages m
              JOIN threads t ON t.id = m.thread_id
-             WHERE m.seq > ?1
+             WHERE m.seq > ?1 AND substr(m.body_text, 1, 1) != char(8291)
              ORDER BY m.seq ASC
              LIMIT ?2",
         )?;
@@ -1312,7 +1312,8 @@ fn apply_one(tx: &Transaction<'_>, env: &Envelope, ch: &mut Changes) -> Result<(
                 tx.execute(
                     "UPDATE threads SET read_at = max(read_at, min(?2, last_activity)),
                          unread = (SELECT count(*) FROM messages m WHERE m.thread_id = ?1
-                                   AND m.from_me = 0 AND m.sent_at > ?2)
+                                   AND m.from_me = 0 AND m.sent_at > ?2
+                                   AND substr(m.body_text, 1, 1) != char(8291))
                      WHERE id = ?1",
                     params![tid.0, at],
                 )?;
@@ -1522,6 +1523,14 @@ fn upsert_message(
             m.ai,
         ],
     )?;
+    // A coding agent's tool call moves the thread but isn't news: no unread, no preview.
+    if shhh_core::model::is_tool_call(&text) {
+        tx.execute(
+            "UPDATE threads SET last_activity = max(last_activity, ?2) WHERE id = ?1",
+            params![thread.0, m.sent_at as i64],
+        )?;
+        return Ok(None);
+    }
     bump_thread(tx, &thread.0, m.sent_at, &text, m.from_me)?;
 
     if m.from_me && !m.historical {
@@ -1575,6 +1584,7 @@ fn refresh_preview(tx: &Transaction<'_>, thread: &str) -> rusqlite::Result<()> {
     let newest: Option<(String, bool, i64)> = tx
         .query_row(
             "SELECT body_text, from_me, sent_at FROM messages WHERE thread_id = ?1
+               AND substr(body_text, 1, 1) != char(8291)
              ORDER BY sent_at DESC, seq DESC LIMIT 1",
             params![thread],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

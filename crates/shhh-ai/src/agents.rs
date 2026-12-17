@@ -555,7 +555,7 @@ impl Session {
 /// Marks a message body as one tool call of a coding agent, which the window draws as a compact
 /// row: `TOOL_MARK verb TAB detail`, then the tool's output on the lines after. A verb ending in
 /// `!` failed. The preview of such a message reads "Ran cargo build".
-pub const TOOL_MARK: char = '\u{2063}';
+pub const TOOL_MARK: char = shhh_core::model::TOOL_MARK;
 
 /// One tool call, read back from a message body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

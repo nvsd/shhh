@@ -214,6 +214,15 @@ impl Part {
     }
 }
 
+/// Starts the body of a coding agent's tool call ("Ran cargo build"; see `shhh_ai::agents`).
+/// Such messages never count as unread, never become the row's preview, and aren't indexed.
+pub const TOOL_MARK: char = '\u{2063}';
+
+/// Whether a message body is a coding agent's tool call.
+pub fn is_tool_call(text: &str) -> bool {
+    text.starts_with(TOOL_MARK)
+}
+
 /// Plain text of a body, for previews, search and AI context.
 pub fn plain_text(parts: &[Part]) -> String {
     let mut out = String::new();

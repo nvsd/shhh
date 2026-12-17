@@ -312,8 +312,37 @@ impl GmailConnector {
             .filter_map(|t| t["id"].as_str().map(str::to_owned))
             .collect();
         tracing::info!(account = %self.email, threads = ids.len(), "rechecking spam and trash once");
+        // Best effort and paced: each read costs Gmail quota, and this must never hold up
+        // syncing. Only labels are needed, so `minimal`; only removals are emitted.
         for id in ids {
-            self.sync_thread(&id).await?;
+            let mut tries = 0;
+            let t = loop {
+                match self.thread(&id, "minimal").await {
+                    Ok(t) => break Some(t),
+                    Err(ConnectorError::Transient(e)) if tries < 2 => {
+                        tries += 1;
+                        tracing::info!(error = %e, "Gmail is busy; pausing the spam and trash recheck");
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    Err(ConnectorError::Transient(e)) => {
+                        tracing::warn!(error = %e, "gave up the spam and trash recheck");
+                        return Ok(());
+                    }
+                    Err(ConnectorError::Fatal(_)) => break None,
+                    Err(e) => return Err(e),
+                }
+            };
+            if let Some(t) = t {
+                let hidden: Vec<_> = t.messages.iter().filter(|m| m.is_spam_or_trash()).collect();
+                if !hidden.is_empty() && hidden.len() == t.messages.len() {
+                    self.sink.emit(Event::ThreadGone { thread: t.id.clone() }).await?;
+                } else {
+                    for m in hidden {
+                        self.sink.emit(Event::MessageGone { thread: t.id.clone(), message: m.id.clone() }).await?;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Ok(())
     }

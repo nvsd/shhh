@@ -13,6 +13,8 @@
 //! 5. In GUI / Mini mode, spawns the updated app and exits cleanly so the new build is live
 //!    immediately with zero user interaction.
 //!
+//! Only release builds (CI sets `SHHH_BUILD_VERSION`) update themselves; builds from source never do.
+//!
 //! Environment overrides:
 //! - `SHHH_NO_AUTO_UPDATE=1`: disable background update checks completely.
 //! - `SHHH_UPDATE_URL`: custom GitHub Releases API URL or JSON manifest URL.
@@ -90,6 +92,16 @@ pub fn update_url() -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| option_env!("SHHH_UPDATE_URL").map(str::to_owned))
         .unwrap_or_else(|| DEFAULT_UPDATE_URL.to_owned())
+}
+
+/// Only builds made by the release workflow (which sets `SHHH_BUILD_VERSION`) replace
+/// themselves. A build from source, `bundle-mac.sh` included, is left alone, or it would be
+/// overwritten by the GitHub release. `SHHH_UPDATE_URL` at run time forces it, for testing.
+fn updates_itself(exe: &Path) -> bool {
+    if std::env::var("SHHH_UPDATE_URL").is_ok() {
+        return true;
+    }
+    option_env!("SHHH_BUILD_VERSION").is_some() && !exe.to_string_lossy().contains("/target/")
 }
 
 pub fn is_disabled() -> bool {
@@ -616,10 +628,8 @@ pub fn spawn_background(auto_relaunch: bool) {
     }
     let Ok(exe) = std::env::current_exe() else { return };
     // Never auto-overwrite `target/debug/...` during local `cargo run` development unless forced.
-    if exe.to_string_lossy().contains("/target/debug/")
-        && std::env::var("SHHH_UPDATE_URL").is_err()
-    {
-        debug!("skipping auto-updater in debug build");
+    if !updates_itself(&exe) {
+        debug!("skipping auto-updater: not a release build");
         return;
     }
     let data_dir = crate::backend::data_dir();
@@ -659,9 +669,7 @@ pub fn spawn_cli_check() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    if exe.to_string_lossy().contains("/target/debug/")
-        && std::env::var("SHHH_UPDATE_URL").is_err()
-    {
+    if !updates_itself(&exe) {
         return;
     }
     let data_dir = crate::backend::data_dir();

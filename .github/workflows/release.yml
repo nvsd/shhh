@@ -9,9 +9,12 @@ on:
 permissions:
   contents: write
 
+# Never cancel a running build: pushes to main come fast, and cancelling meant the
+# `latest` release was never published. GitHub keeps one run going and only the newest
+# waiting one, so main still ends up on its newest commit.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-macos-arm64:

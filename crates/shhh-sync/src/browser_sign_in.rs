@@ -43,6 +43,15 @@ fn origin_of(url: &str) -> String {
         .unwrap_or_else(|| url.to_owned())
 }
 
+#[cfg(target_os = "macos")]
+fn default_browser_blocked(default_browser: Option<&str>, problem: Option<&str>) -> bool {
+    let (Some(name), Some(problem)) = (default_browser, problem) else {
+        return false;
+    };
+    let prefix = format!("{name}:");
+    problem.split(';').any(|part| part.trim().starts_with(&prefix))
+}
+
 /// Picks up `cookies` for `url`'s origin from the person's browser, opening `url` there when
 /// they aren't signed in yet (`opened` is told which browser, when known). Errors say what to do.
 #[cfg(target_os = "macos")]
@@ -80,6 +89,15 @@ pub async fn sign_in(
         }
         Cookies::Missing { default_browser, problem, diag } => {
             log_diag(&host, &diag);
+            if default_browser_blocked(default_browser.as_deref(), problem.as_deref()) {
+                tracing::warn!(
+                    %host,
+                    browser = ?default_browser,
+                    problem = ?problem,
+                    "browser sign-in: default browser can't be read; using the built-in window"
+                );
+                return Ok(Outcome::Unavailable);
+            }
             tracing::info!(%host, browser = ?default_browser, problem = ?problem, "browser sign-in: not signed in yet; opening the page");
             crate::oauth::open_in_browser(url);
             opened(default_browser);
@@ -95,7 +113,16 @@ pub async fn sign_in(
                 tracing::info!(%host, %browser, "browser sign-in: found a session");
                 return Ok(Outcome::Found { browser, cookies: cookies.0 });
             }
-            Cookies::Missing { problem, .. } => {
+            Cookies::Missing { default_browser, problem, .. } => {
+                if default_browser_blocked(default_browser.as_deref(), problem.as_deref()) {
+                    tracing::warn!(
+                        %host,
+                        browser = ?default_browser,
+                        problem = ?problem,
+                        "browser sign-in: default browser can't be read; using the built-in window"
+                    );
+                    return Ok(Outcome::Unavailable);
+                }
                 if let Some(p) = &problem {
                     tracing::warn!(%host, problem = %p, "browser sign-in: a browser couldn't be read");
                 }
@@ -148,9 +175,18 @@ pub async fn pick_up_storage(data_dir: &Path, url: &str, keys: &[String]) -> Res
                 tracing::info!(%host, %browser, "browser sign-in: read a local-storage token");
                 return Ok(Outcome::Found { browser, cookies: cookies.0 });
             }
-            Cookies::Missing { diag, .. } => {
+            Cookies::Missing { default_browser, problem, diag } => {
                 if !logged {
                     log_diag(&host, &diag);
+                    if default_browser_blocked(default_browser.as_deref(), problem.as_deref()) {
+                        tracing::warn!(
+                            %host,
+                            browser = ?default_browser,
+                            problem = ?problem,
+                            "browser sign-in: default browser can't be read; using the built-in window"
+                        );
+                        return Ok(Outcome::Unavailable);
+                    }
                     tracing::info!(%host, "browser sign-in: token not in the browser yet (a Discord tab may be open); waiting for it");
                     logged = true;
                 }

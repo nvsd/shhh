@@ -144,7 +144,13 @@ fn read(b: &Browser, wanted: &[Wanted], diag: &mut Vec<String>) -> Result<Option
             if !root.is_dir() {
                 return Ok(None);
             }
-            let (rows, stats) = chromium_rows(&root, key_service, wanted)?;
+            let (rows, stats) = match chromium_rows(&root, key_service, wanted) {
+                Ok(v) => v,
+                Err(e) => {
+                    diag.push(format!("{}: {e}", b.name));
+                    return Err(e);
+                }
+            };
             diag.push(format!("{}: {}", b.name, stats.summary(key_service)));
             if let Some(reason) = stats.blocked() {
                 return Err(reason);
@@ -161,7 +167,13 @@ fn read(b: &Browser, wanted: &[Wanted], diag: &mut Vec<String>) -> Result<Option
             if !root.is_dir() {
                 return Ok(None);
             }
-            let rows = firefox_rows(&root, wanted)?;
+            let rows = match firefox_rows(&root, wanted) {
+                Ok(v) => v,
+                Err(e) => {
+                    diag.push(format!("{}: {e}", b.name));
+                    return Err(e);
+                }
+            };
             diag.push(format!("{}: {} cookie rows", b.name, rows.len()));
             rows
         }
@@ -315,9 +327,14 @@ impl Drop for Snapshot {
     }
 }
 
-fn profiles(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect()
+fn profiles(root: &Path) -> Result<Vec<PathBuf>, String> {
+    match std::fs::read_dir(root) {
+        Ok(entries) => Ok(entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err("macOS blocked reading this browser's data (needs Full Disk Access or app data permission)".into())
+        }
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// `name IN (…) OR name LIKE '…%'` for `wanted`, with its parameters.
@@ -347,7 +364,7 @@ fn chromium_rows(root: &Path, key_service: &str, wanted: &[Wanted]) -> Result<(V
     let mut key: Option<Result<[u8; 16], String>> = None;
     let mut rows = Vec::new();
     let mut stats = ChromeStats::default();
-    for profile in profiles(root) {
+    for profile in profiles(root)? {
         for db in [profile.join("Cookies"), profile.join("Network/Cookies")] {
             if !db.is_file() {
                 continue;
@@ -458,7 +475,7 @@ pub fn chromium_decrypt(key: &[u8; 16], enc: &[u8], db_version: i64) -> Option<S
 
 fn firefox_rows(root: &Path, wanted: &[Wanted]) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
-    for profile in profiles(root) {
+    for profile in profiles(root)? {
         let db = profile.join("cookies.sqlite");
         if !db.is_file() {
             continue;
@@ -733,7 +750,7 @@ fn firefox_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeMa
     // Firefox reverses the whole host string: "discord.com" -> "moc.drocsid".
     let reversed: String = host.chars().rev().collect();
     let mut out = BTreeMap::new();
-    for profile in profiles(root) {
+    for profile in profiles(root)? {
         let db = profile.join("webappsstore.sqlite");
         if !db.is_file() {
             continue;
@@ -770,7 +787,7 @@ fn chromium_storage(root: &Path, origin: &str, keys: &[String]) -> Result<BTreeM
     if !(origin.contains("discord.com") && keys.iter().any(|k| k == "token")) {
         return Ok(out); // Only Discord's token is supported here.
     }
-    for profile in profiles(root) {
+    for profile in profiles(root)? {
         let ldb = profile.join("Local Storage/leveldb");
         if !ldb.is_dir() {
             continue;

@@ -1,8 +1,9 @@
-//! The 13 shared components from the design canvas, one function each: Icon, Channel, Button,
-//! Option, Row, ListHeader, Notice, HoldBar, InboxList, ConvHeader, Message, Thread, Composer.
+//! The shared components, one function each: Icon, Channel, Shortcut, Button, Switch, Option
+//! (menu row), Row (two-line row), ListHeader, Banner, HoldBar, InboxList, PanelHeader, Message,
+//! Thread, Composer.
 //!
-//! Every screen is built from these, so perfecting one perfects every place it appears. Sizes,
-//! weights and colours are the canvas's; see `tokens.css` there and `theme.rs` here.
+//! Every screen is built from these, so perfecting one perfects every place it appears. Each one
+//! follows its Seven Years component's "Made with" spec; the tokens are in `theme.rs`.
 
 use rune::{Align, Color, Cursor, El, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text, text_input};
 use shhh_core::{Channel, MessageStatus, ThreadId};
@@ -43,17 +44,41 @@ pub fn channel(b: impl Into<Brand>, tone: Tone, size: f32, t: &Theme) -> El {
     rune_icon(b.mark(), size).color(color).role("img").label(b.name())
 }
 
+/// Puts one of Seven Years' elevations on an element.
+pub trait Lift {
+    fn lift(self, level: u8, t: &Theme) -> Self;
+}
+
+impl Lift for El {
+    fn lift(self, level: u8, t: &Theme) -> El {
+        let [a, b] = t.elevation(level);
+        self.box_shadow(a).box_shadow(b)
+    }
+}
+
 // ── Small shared pieces ─────────────────────────────────────────────────────────────────────
 
-/// A keyboard shortcut in a hairline box: ⌘K, esc, ↵.
+/// Shortcut, as keys: a 20 px box, hover fill, hairline strong border, meta text.
 pub fn key_chip(label: &str, t: &Theme) -> El {
-    el().h(18.0)
+    el().h(20.0)
         .min_w(20.0)
-        .px(5.0)
+        .px(4.0)
         .radius(4.0)
-        .border(1.0, t.line)
+        .fill(t.hov)
+        .border(0.5, t.line2)
         .center()
         .child(text(label.to_owned()).font(ty::KEY).color(t.ink2))
+}
+
+/// Tag: a small all-caps label after a name ("AI").
+pub fn tag(label: &str, t: &Theme) -> El {
+    el().h(16.0).px(4.0).radius(4.0).fill(t.rise).center().child(text(label.to_uppercase()).font(ty::COUNT).color(t.ink2))
+}
+
+/// Count, filled: a 16 px ink pill with the number in the window colour.
+pub fn count_pill(n: u32, t: &Theme) -> El {
+    let label = if n > 99 { "99+".to_owned() } else { n.to_string() };
+    el().h(16.0).min_w(16.0).px(4.0).radius(8.0).fill(t.ink).center().child(text(label).font(ty::COUNT).color(t.on_ink))
 }
 
 /// A 28 px square icon button, 16 px glyph, ink2 at rest.
@@ -65,11 +90,11 @@ pub fn icon_button(key: impl Into<String>, label: &str, g: Glyph, color: Color, 
         .focusable(true)
         .cursor(Cursor::Pointer)
         .size(28.0, 28.0)
-        .radius(6.0)
+        .radius(14.0)
         .center()
         .hover_fill(t.hov)
         .press_fill(t.rise)
-        .focus_ring(2.0, 0.0, t.sig)
+        .focus_ring(1.5, 1.0, t.focus)
         .child(icon(g, 16.0, color))
 }
 
@@ -81,7 +106,7 @@ pub fn link(key: impl Into<String>, label: &str, font: rune::tok::TextStyle, col
         .focusable(true)
         .cursor(Cursor::Pointer)
         .radius(4.0)
-        .focus_ring(2.0, 2.0, t.sig)
+        .focus_ring(1.5, 1.0, t.focus)
         .child(text(label.to_owned()).font(font).color(color).group_color(color.brightness(1.12)))
         .hover_group()
 }
@@ -96,25 +121,32 @@ pub fn switch(key: impl Into<String>, label: &str, on: bool, t: &Theme) -> El {
         .cursor(Cursor::Pointer)
         .size(32.0, 20.0)
         .radius(10.0)
-        .fill(if on { t.sig } else { t.line })
-        .focus_ring(2.0, 2.0, t.sig)
+        .fill(if on { t.ink } else { t.rise })
+        .focus_ring(1.5, 1.0, t.focus)
         .child(
             el().size(16.0, 16.0)
                 .radius(8.0)
-                .fill(if on { t.on_sig } else { t.ink2 })
+                .fill(t.bg)
+                .lift(1, t)
                 .absolute(if on { 14.0 } else { 2.0 }, 2.0),
         )
 }
 
-/// The overlay card: palette, settings, sheets.
+/// Dialog surface: palette, settings, sheets. bg-surface, a strong hairline, radius 16,
+/// shadow-3.
 pub fn card(t: &Theme) -> El {
-    col().fill(t.over).border(1.0, t.line).radius(12.0).shadow(24.0, 60.0, t.shadow).clip_rounded(12.0)
+    col().fill(t.over).border(0.5, t.line2).radius(16.0).lift(3, t).clip_rounded(16.0)
+}
+
+/// Menu surface: the scope menu. Radius 12, shadow-2, 4 px inside.
+pub fn menu_card(t: &Theme) -> El {
+    col().fill(t.over).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
 }
 
 /// Three signal dots: something is in progress.
 pub fn waiting_dots(t: &Theme) -> El {
     row().gap(4.0).center_y().children(
-        [1.0, 0.6, 0.3].map(|o| el().size(4.0, 4.0).radius(2.0).fill(t.sig.alpha(o))),
+        [1.0, 0.6, 0.3].map(|o| el().size(4.0, 4.0).radius(2.0).fill(t.ink2.alpha(o))),
     )
 }
 
@@ -127,12 +159,12 @@ pub enum Kind {
     Danger,
 }
 
-/// A 32 px button: primary (ink on ground), secondary (hairline) or danger (red).
+/// A pill button, 28 tall: Primary (ink fill), Secondary (hairline) or Delete (red tint).
 pub fn button(key: impl Into<String>, label: &str, kind: Kind, t: &Theme) -> El {
-    let (bg, fg) = match kind {
-        Kind::Primary => (t.ink, t.bg),
-        Kind::Danger => (t.bad, t.bg),
-        Kind::Secondary => (Color::TRANSPARENT, t.ink),
+    let (bg, fg, ring) = match kind {
+        Kind::Primary => (t.ink, t.on_ink, t.focus),
+        Kind::Danger => (t.bad.alpha(t.tint), t.bad, t.bad.alpha(0.7)),
+        Kind::Secondary => (Color::TRANSPARENT, t.ink, t.focus),
     };
     let mut b = el()
         .key(key.into())
@@ -140,16 +172,17 @@ pub fn button(key: impl Into<String>, label: &str, kind: Kind, t: &Theme) -> El 
         .label(label.to_owned())
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(32.0)
-        .px(14.0)
-        .radius(8.0)
+        .h(28.0)
+        .px(12.0)
+        .radius(14.0)
         .center()
         .fill(bg)
-        .focus_ring(2.0, 2.0, t.sig)
-        .child(text(label.to_owned()).font(ty::UI_500).color(fg));
+        .focus_ring(1.5, 1.0, ring)
+        .child(text(label.to_owned()).font(ty::SM_500).color(fg));
     b = match kind {
-        Kind::Secondary => b.border(1.0, t.line).hover_fill(t.hov).press_fill(t.rise),
-        _ => b.hover_brightness(1.08).press_brightness(0.94),
+        Kind::Secondary => b.border(0.5, t.line2).hover_fill(t.hov).press_fill(t.rise),
+        Kind::Primary => b.hover_fill(t.ink.alpha(0.85)).press_fill(t.ink.alpha(0.72)),
+        Kind::Danger => b.hover_fill(t.bad.alpha(t.tint + 0.08)).press_fill(t.bad.alpha(t.tint + 0.16)),
     };
     b
 }
@@ -179,29 +212,29 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .h(if it.tall { 36.0 } else { 32.0 })
-        .pl(if it.indent { 36.0 } else { 10.0 })
-        .pr(10.0)
-        .gap(10.0)
+        .h(if it.tall { 36.0 } else { 28.0 })
+        .pl(if it.indent { 32.0 } else { 8.0 })
+        .pr(8.0)
+        .gap(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(8.0)
         .fill(if it.selected { t.osel } else { Color::TRANSPARENT })
-        .hover_fill(t.osel);
+        .hover_fill(t.hov);
     if let Some(c) = it.channel {
         r = r.child(channel(c, Tone::Color, 16.0, t));
     }
     if let Some(g) = it.glyph {
-        r = r.child(icon(g, 16.0, t.ink3));
+        r = r.child(icon(g, 16.0, t.ink2));
     }
     r = r.child(
         text(it.label.clone())
-            .font(if it.selected { ty::UI_600 } else { ty::UI })
+            .font(if it.tall { ty::UI } else { ty::SM })
             .color(if it.indent { t.ink2 } else { t.ink })
             .shrink()
             .truncate(),
     );
     if !it.count.is_empty() {
-        r = r.child(text(it.count.clone()).font(ty::META_600.features("'tnum' 1")).color(t.sig));
+        r = r.child(text(it.count.clone()).font(ty::META_NUM).color(t.ink3));
     }
     if !it.sub.is_empty() {
         r = r.child(text(it.sub.clone()).font(ty::META_NUM).color(t.ink3).shrink().truncate());
@@ -215,7 +248,7 @@ pub fn option(key: impl Into<String>, it: &OptionItem, t: &Theme) -> El {
 
 /// A small group label above options or rows: "Recent", "Conversations".
 pub fn group_label(label: &str, t: &Theme) -> El {
-    el().w_full().pt(10.0).pb(4.0).px(10.0).child(text(label.to_owned()).font(ty::META_500).color(t.ink3))
+    el().w_full().pt(8.0).pb(4.0).px(8.0).child(text(label.to_owned()).font(ty::META_500).color(t.ink3))
 }
 
 // ── Row ─────────────────────────────────────────────────────────────────────────────────────
@@ -310,7 +343,7 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     let mut line1 = row().w_full().h(20.0).gap(6.0).center_y().child(
         text(it.name.clone())
             .font(if hot { ty::UI_600 } else { ty::UI_500 })
-            .color(if it.muted { t.ink2 } else { t.ink })
+            .color(if it.muted { t.ink3 } else { t.ink })
             .shrink()
             .truncate(),
     );
@@ -330,8 +363,8 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     if !it.time.is_empty() {
         line1 = line1.child(
             text(it.time.clone())
-                .font(if hot { ty::META_NUM_500 } else { ty::META_NUM })
-                .color(if hot { t.sig } else { t.ink3 })
+                .font(ty::META_NUM)
+                .color(t.ink3)
                 .group_opacity(1.0, if it.id.is_some() { 0.0 } else { 1.0 }),
         );
     }
@@ -340,11 +373,11 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     let mut content = String::new();
     let mut spans: Vec<Span> = Vec::new();
     let base = if hot {
-        t.ink
-    } else if it.muted {
-        t.ink3
-    } else {
         t.ink2
+    } else if it.muted {
+        t.ink4
+    } else {
+        t.ink3
     };
     let push = |content: &mut String, spans: &mut Vec<Span>, s: &str, f: &dyn Fn(Span) -> Span| {
         let start = content.len();
@@ -354,12 +387,12 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     if it.failed {
         push(&mut content, &mut spans, "Not sent · ", &|s| s.weight(500.0).color(t.bad));
     } else if it.draft {
-        push(&mut content, &mut spans, "Draft: ", &|s| s.weight(500.0).color(t.sig));
+        push(&mut content, &mut spans, "Draft: ", &|s| s.weight(500.0).color(t.ink2));
     }
     if !it.subject.is_empty() {
         push(&mut content, &mut spans, &format!("{}  ", it.subject), &|s| s.weight(500.0).color(base));
     }
-    let snippet = if it.subject.is_empty() { base } else if hot { t.ink2 } else { t.ink3 };
+    let snippet = if it.subject.is_empty() { base } else if hot { t.ink3 } else { t.ink4 };
     let who = if it.who.is_empty() { String::new() } else { format!("{}: ", it.who) };
     match &it.hit {
         Some((pre, hit, post)) => {
@@ -371,40 +404,33 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
     }
     let mut line2 = row()
         .w_full()
-        .h(18.0)
+        .h(16.0)
         .gap(8.0)
         .center_y()
-        .child(rich(content, spans).font(ty::SM).color(base).max_lines(1).truncate().grow(1.0).shrink());
+        .child(rich(content, spans).font(ty::META).color(base).max_lines(1).truncate().grow(1.0).shrink());
     if hot && it.unread > 0 {
-        line2 = line2.child(
-            el().h(18.0)
-                .min_w(18.0)
-                .px(5.0)
-                .radius(9.0)
-                .fill(t.sig)
-                .center()
-                .child(text(it.unread.to_string()).font(ty::COUNT).color(t.on_sig)),
-        );
+        line2 = line2.child(count_pill(it.unread, t));
     } else if hot && it.dot {
-        line2 = line2.child(el().size(18.0, 18.0).center().role("img").label("Unread").child(el().size(8.0, 8.0).radius(4.0).fill(t.sig)));
+        line2 = line2.child(el().size(16.0, 16.0).center().role("img").label("Unread").child(el().size(6.0, 6.0).radius(3.0).fill(t.ink)));
     } else if it.muted && it.unread > 0 {
-        line2 = line2.child(el().min_w(18.0).center().child(text(it.unread.to_string()).font(ty::META_NUM).color(t.ink3)));
+        line2 = line2.child(el().min_w(16.0).center().child(text(it.unread.to_string()).font(ty::META_NUM).color(t.ink3)));
     }
 
+    // Two-line row: the source logo where the avatar sits, 8 padding, 12 gap, radius 8.
     let body = row()
         .w_full()
-        .px(12.0)
-        .py(10.0)
+        .padding(8.0)
         .gap(12.0)
         .child(
-            el().h(20.0)
-                .center_y()
+            el().size(24.0, 24.0)
+                .mt(-2.0)
+                .center()
                 .child(match it.channel {
                     Some(c) => channel(c, mark_tone, 16.0, t),
                     None => el().size(16.0, 16.0),
                 }),
         )
-        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(line1).child(line2));
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(0.0).child(line1).child(line2));
 
     let mut r = el()
         .key(key)
@@ -418,7 +444,7 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
         .radius(8.0)
         .fill(if it.selected { t.rise } else { Color::TRANSPARENT })
         .hover_fill(if it.selected { t.rise } else { t.hov })
-        .focus_ring(2.0, -2.0, t.sig)
+        .focus_ring(1.5, -1.5, t.focus)
         .hover_group()
         .child(body);
 
@@ -429,12 +455,22 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
             (Glyph::Unread, "Mark unread", Action::MarkUnread),
             (Glyph::Archive, "Archive", Action::Archive),
         ];
-        let mut bar = row().gap(0.0).center_y().right_frac(0.0).top_frac(0.0).mt(6.0).mr(6.0).group_opacity(0.0, 1.0);
+        let mut bar = row()
+            .gap(0.0)
+            .center_y()
+            .right_frac(0.0)
+            .top_frac(0.0)
+            .mt(4.0)
+            .mr(4.0)
+            .radius(14.0)
+            .fill(t.over)
+            .border(0.5, t.line2)
+            .lift(1, t)
+            .group_opacity(0.0, 1.0);
         for (g, label, action) in actions {
             let id = id.clone();
             bar = bar.child(
                 icon_button(format!("{}/act/{:?}", id.as_str(), action), label, g, t.ink2, t)
-                    .fill(if it.selected { t.rise } else { t.hov })
                     .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id, action, tx)),
             );
         }
@@ -448,14 +484,14 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
 /// The list's one line: the scope control (title, unread count, chevron) and search. While
 /// searching it becomes the search field.
 pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> El {
-    let r = row().key("list/header").w_full().h(56.0).pl(if lead > 0.0 { lead + 12.0 } else { 20.0 }).pr(14.0).gap(8.0).center_y();
+    let r = row().key("list/header").w_full().h(52.0).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
     if s.searching {
-        let field = text_input(&s.search, ty::UI)
+        let field = text_input(&s.search, ty::SM)
             .key("search")
             .label("Search every conversation")
             .placeholder("Search every conversation", t.ink3)
             .color(t.ink)
-            .caret_color(t.sig)
+            .caret_color(t.ink)
             .single_line()
             .align_y(Align::Center)
             .grow(1.0)
@@ -465,14 +501,15 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
         return r.child(
             row()
                 .grow(1.0)
-                .h(36.0)
-                .ml(-8.0)
-                .pl(10.0)
-                .pr(8.0)
-                .gap(8.0)
+                .h(28.0)
+                .ml(-4.0)
+                .pl(8.0)
+                .pr(4.0)
+                .gap(4.0)
                 .center_y()
-                .radius(8.0)
-                .fill(t.rise)
+                .radius(14.0)
+                .fill(t.hov)
+                .border(0.5, t.line2)
                 .child(icon(Glyph::Search, 16.0, t.ink3))
                 .child(field)
                 .child(key_chip("esc", t)),
@@ -488,11 +525,11 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
         .gap(8.0)
         .center_y()
         .radius(6.0)
-        .focus_ring(2.0, 2.0, t.sig)
+        .focus_ring(1.5, 1.0, t.focus)
         .on_press(|s: &mut State| s.scope_open = !s.scope_open)
         .child(text(title.to_owned()).role("heading").level(1).font(ty::TITLE).color(t.ink));
     if count > 0 {
-        scope = scope.child(text(count.to_string()).font(ty::SM_NUM_600).color(t.sig));
+        scope = scope.child(count_pill(count, t));
     }
     scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3));
     r.child(scope).child(spacer()).child(
@@ -517,36 +554,35 @@ pub struct NoticeItem {
 pub fn notice(it: &NoticeItem, t: &Theme) -> El {
     let mut body = row().grow(1.0).shrink().min_w(0.0).gap(4.0).flex_wrap();
     if !it.text.is_empty() {
-        body = body.child(text(it.text.clone()).font(ty::SM).color(if it.alert { t.ink } else { t.ink3 }).wrap());
+        body = body.child(text(it.text.clone()).font(ty::SM).color(t.ink).wrap());
     }
-    if let Some(a) = &it.action {
-        let key = it.key.clone();
-        body = body.child(
-            link(format!("notice/{}/act", it.key), a, ty::SM_500, t.sig, t)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.notice_action(&key, tx)),
-        );
-    }
+    // Banner: radius 12, the muted fill or a red tint, icon, text, a Primary action, Dismiss.
     let mut r = row()
         .key(format!("notice/{}", it.key))
         .role(if it.alert { "alert" } else { "status" })
         .w_full()
-        .pt(8.0)
-        .pb(8.0)
+        .min_h(44.0)
+        .py(8.0)
         .pl(12.0)
-        .pr(6.0)
-        .gap(12.0)
-        .items_start()
-        .child(
-            el().size(16.0, 18.0)
-                .center_y()
-                .child(if it.alert { icon(Glyph::Alert, 16.0, t.bad) } else { el() }),
-        )
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(12.0)
+        .fill(if it.alert { t.bad.alpha(t.tint) } else { t.rise })
+        .child(icon(if it.alert { Glyph::Alert } else { Glyph::Inbox }, 16.0, if it.alert { t.bad } else { t.ink2 }))
         .child(body);
+    if let Some(a) = &it.action {
+        let key = it.key.clone();
+        r = r.child(
+            button(format!("notice/{}/act", it.key), a, Kind::Primary, t)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.notice_action(&key, tx)),
+        );
+    }
     if it.dismiss {
         let key = it.key.clone();
         r = r.child(
-            el().my(-5.0).child(
-                icon_button(format!("notice/{}/x", it.key), "Dismiss", Glyph::X, t.ink3, t)
+            el().child(
+                icon_button(format!("notice/{}/x", it.key), "Dismiss", Glyph::X, t.ink2, t)
                     .on_press(move |s: &mut State| s.dismiss_notice(&key)),
             ),
         );
@@ -564,15 +600,15 @@ pub fn hold_bar(label: &str, t: &Theme) -> El {
         .label(label.to_owned())
         .w_full()
         .h(44.0)
-        .pl(20.0)
-        .pr(14.0)
-        .gap(12.0)
+        .pl(16.0)
+        .pr(12.0)
+        .gap(8.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut State| s.hold = None)
         .child(icon(Glyph::Hold, 16.0, t.ink2))
-        .child(text(label.to_owned()).font(ty::SM_NUM).color(t.ink2).grow(1.0).shrink().truncate())
+        .child(text(label.to_owned()).font(ty::SM_NUM).color(t.ink).grow(1.0).shrink().truncate())
         .child(key_chip("⌘⇧H", t))
 }
 
@@ -606,7 +642,7 @@ pub fn inbox_list(
     let mut c = col().key("list").role("navigation").label("Conversations").w_full().h_full().min_h(0.0);
     c = c.child(list_header(s, title, count, lead, t));
     if !notices.is_empty() {
-        let mut n = col().key("notices").w_full().px(8.0).pb(8.0);
+        let mut n = col().key("notices").w_full().px(8.0).pb(8.0).gap(4.0);
         for it in notices {
             n = n.child(notice(it, t));
         }
@@ -620,9 +656,9 @@ pub fn inbox_list(
         .w_full()
         .px(8.0)
         .pb(8.0)
-        .gap(2.0);
+        .gap(0.0);
     if let Some(e) = &empty {
-        let mut box_ = col().key("list/empty").w_full().pt(48.0).px(12.0).gap(8.0).items_start();
+        let mut box_ = col().key("list/empty").w_full().pt(48.0).px(8.0).gap(4.0).items_start();
         box_ = box_.child(text(e.big.clone()).font(ty::EMPTY).color(t.ink).wrap());
         if !e.sub.is_empty() {
             box_ = box_.child(text(e.sub.clone()).font(ty::SM).color(t.ink3).wrap());
@@ -631,9 +667,10 @@ pub fn inbox_list(
             box_ = box_.child(
                 row()
                     .gap(8.0)
+                    .mt(12.0)
                     .center_y()
                     .child(
-                        link("empty/action", a, ty::SM_500, t.sig, t)
+                        button("empty/action", a, Kind::Secondary, t)
                             .on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)),
                     )
                     .child(key_chip("⌘N", t)),
@@ -643,7 +680,7 @@ pub fn inbox_list(
     } else {
         for e in entries {
             body = body.child(match e {
-                ListEntry::Group(g) => el().w_full().pt(12.0).px(12.0).pb(4.0).child(text(g).font(ty::META_500).color(t.ink3)),
+                ListEntry::Group(g) => el().w_full().pt(12.0).px(8.0).pb(4.0).child(text(g).font(ty::META_500).color(t.ink3)),
                 ListEntry::Row(r) => {
                     let key = match &r.id {
                         Some(id) => format!("row/{}", id.as_str()),
@@ -692,10 +729,10 @@ pub struct HeadItem {
     pub lead: f32,
 }
 
-/// One 56 px line: channel mark, title, and where (channel, account, handle). Actions show on
-/// hover or focus.
+/// Panel header: one 52 px line with the source logo, the panel title, where it comes from, and
+/// ghost actions that show on hover or focus.
 pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
-    let mut r = row().key("conv/header").role("toolbar").label("Conversation").w_full().h(56.0).pl(h.lead).gap(10.0).center_y().hover_group();
+    let mut r = row().key("conv/header").role("toolbar").label("Conversation").w_full().h(52.0).pl(h.lead).gap(10.0).center_y().hover_group();
     if h.back {
         r = r.child(
             el().ml(-6.0).mr(-4.0).child(
@@ -724,15 +761,16 @@ pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .h(28.0)
-                    .px(8.0)
+                    .px(12.0)
                     .mr(4.0)
                     .gap(6.0)
                     .center_y()
-                    .radius(6.0)
+                    .radius(14.0)
                     .hover_fill(t.hov)
-                    .focus_ring(2.0, 0.0, t.sig)
+                    .press_fill(t.rise)
+                    .focus_ring(1.5, 1.0, t.focus)
                     .on_press(|s: &mut State, tx: &mut Tx| s.summarize(tx))
-                    .child(text("Ask AI").font(ty::SM_500).color(t.ai)),
+                    .child(text("Ask AI").font(ty::SM_500).color(t.ink)),
             );
         }
         for (g, label, action) in [
@@ -770,24 +808,24 @@ pub struct MsgView<'a> {
     pub extra: Vec<&'a Msg>,
 }
 
-/// Mine sit right in a soft bubble; theirs are plain text on the ground. AI text is amber-tagged.
+/// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
+/// overlay-2 bubble. AI answers carry an "AI" tag after the name.
 pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     let m = v.msg;
     let mine = m.from_me;
-    let mut c = col().key(key).w_full().gap(if mine { 2.0 } else { 4.0 });
+    let mut c = col().key(key).w_full().gap(if mine { 4.0 } else { 8.0 });
     c = if mine { c.items_end() } else { c.items_start() };
 
-    if m.ai && !mine {
-        c = c.child(text("AI").font(ty::META_600).color(t.ai));
-    }
-    if v.name && !mine {
-        c = c.child(
-            row()
-                .gap(8.0)
-                .items_baseline()
-                .child(text(m.sender.clone()).font(ty::SM_600).color(t.ink))
-                .child(text(time::clock(m.sent_at)).font(ty::META_NUM).color(t.ink3)),
-        );
+    if (v.name || m.ai) && !mine {
+        let mut head = row().gap(8.0).center_y();
+        if v.name || m.ai {
+            head = head.child(text(m.sender.clone()).font(ty::UI_600).color(t.ink));
+        }
+        if m.ai && !m.sender.eq_ignore_ascii_case("ai") {
+            head = head.child(tag("AI", t));
+        }
+        head = head.child(text(time::clock(m.sent_at)).font(ty::UI_NUM).color(t.ink3));
+        c = c.child(head);
     }
     if let Some(q) = &m.quote {
         c = c.child(
@@ -860,7 +898,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                     .min_w(0.0)
                     .selectable(true);
                 c = c.child(if mine {
-                    el().key(format!("line{i}")).max_w(520.0).px(12.0).py(8.0).radius(18.0).fill(t.bub).child(tx)
+                    el().key(format!("line{i}")).max_w_frac(0.8).px(16.0).py(8.0).radius(8.0).fill(t.bub).child(tx)
                 } else {
                     col().key(format!("line{i}")).w_full().max_w(if v.channel == Channel::Email || m.ai { 640.0 } else { 520.0 }).child(tx)
                 });
@@ -889,9 +927,10 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                 .my(2.0)
                 .center_y()
                 .radius(8.0)
-                .border(1.0, t.line)
+                .fill(t.hov)
+                .border(0.5, t.line)
                 .cursor(Cursor::Pointer)
-                .hover_fill(t.hov)
+                .hover_fill(t.rise)
                 .child(icon(Glyph::File, 16.0, t.ink2))
                 .child(text(name.clone()).font(ty::UI_500).color(t.ink))
                 .child(text(time::size(*size)).font(ty::META_NUM).color(t.ink3))
@@ -904,7 +943,8 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                 el().h(24.0)
                     .px(8.0)
                     .radius(12.0)
-                    .border(1.0, if *mine_r { t.sig } else { t.line })
+                    .fill(if *mine_r { t.rise } else { t.hov })
+                    .border(0.5, if *mine_r { t.ink3 } else { t.line2 })
                     .center()
                     .child(text(format!("{e} {n}")).font(ty::META_NUM).color(t.ink2)),
             );
@@ -923,7 +963,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
         {
             let (a, b) = (local.clone(), local.clone());
             line = line
-                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.sig, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
+                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
                 .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t).on_press(move |s: &mut State, tx: &mut Tx| s.discard(&b, tx)));
         }
         c = c.child(line);
@@ -963,7 +1003,7 @@ pub enum ThreadItem<'a> {
 }
 
 pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
-    let mut c = col().key("thread").w_full().gap(16.0);
+    let mut c = col().key("thread").w_full().gap(32.0);
     for (i, it) in items.into_iter().enumerate() {
         c = c.child(match it {
             ThreadItem::Day(d) => el()
@@ -978,8 +1018,8 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
                 .h(16.0)
                 .gap(12.0)
                 .center_y()
-                .child(text("New").font(ty::META_600).color(t.sig))
-                .child(el().grow(1.0).h(1.0).fill(t.sig.alpha(0.4))),
+                .child(text("New").font(ty::META_500).color(t.unread))
+                .child(el().grow(1.0).h(1.0).fill(t.unread.alpha(0.5))),
             ThreadItem::Jump(label) => el().key("jump").w_full().justify_center().child(
                 row()
                     .role("button")
@@ -992,10 +1032,13 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
                     .gap(6.0)
                     .center_y()
                     .radius(14.0)
-                    .fill(t.rise)
+                    .fill(t.over)
+                    .border(0.5, t.line2)
+                    .lift(2, t)
+                    .hover_fill(t.over.brightness(if t.dark { 1.1 } else { 0.97 }))
                     .on_press(|_: &mut State, tx: &mut Tx| tx.scroll_to_bottom("conv/scroll"))
-                    .child(icon(Glyph::Down, 12.0, t.sig))
-                    .child(text(label).font(ty::SM_500).color(t.sig)),
+                    .child(icon(Glyph::Down, 16.0, t.ink2))
+                    .child(text(label).font(ty::SM_500).color(t.ink)),
             ),
             ThreadItem::Msg(v) => message(&v, format!("msg/{}", v.msg.id), t),
         });
@@ -1034,11 +1077,12 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .h(20.0)
+                .px(16.0)
                 .gap(6.0)
                 .center_y()
                 .self_start()
                 .on_press(|s: &mut State| s.email_open = true)
-                .child(text(it.summary.clone()).font(ty::SM).color(t.ink2))
+                .child(text(it.summary.clone()).font(ty::META).color(t.ink2))
                 .child(icon(Glyph::Chevron, 12.0, t.ink3)),
         );
     }
@@ -1048,12 +1092,13 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             f = f.child(
                 row()
                     .w_full()
-                    .h(36.0)
+                    .h(32.0)
+                    .px(16.0)
                     .gap(12.0)
                     .center_y()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-                    .child(text(label.clone()).font(ty::SM).color(t.ink3).w(56.0))
-                    .child(text(value.clone()).font(ty::UI).color(t.ink).shrink().truncate()),
+                    .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+                    .child(text(label.clone()).font(ty::META_500).color(t.ink3).w(48.0))
+                    .child(text(value.clone()).font(ty::SM).color(t.ink).shrink().truncate()),
             );
         }
         c = c.child(f);
@@ -1063,12 +1108,14 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .key("composer/locked")
             .role("status")
             .w_full()
-            .min_h(40.0)
-            .px(16.0)
+            .min_h(48.0)
+            .pl(16.0)
+            .pr(8.0)
             .gap(12.0)
             .center_y()
-            .radius(12.0)
-            .fill(t.rise)
+            .radius(24.0)
+            .fill(t.hov)
+            .border(0.5, t.line2)
             .child(text(why.clone()).font(ty::SM).color(t.ink).grow(1.0).shrink().wrap());
         if let Some(a) = action {
             l = l.child(link("composer/fix", a, ty::SM_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.fix_account(tx)));
@@ -1081,58 +1128,72 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .label(it.placeholder.clone())
             .placeholder(it.placeholder.clone(), t.ink3)
             .color(if it.ai { t.ai } else { t.ink })
-            .caret_color(t.sig)
+            .caret_color(t.ink)
             .grow(1.0)
             .shrink()
             .min_w(0.0)
-            .py(3.0)
-            .max_h(220.0)
+            .py(4.0)
+            .max_h(200.0)
             .return_inserts_newline(s.current().is_some_and(|c| c.is_email()))
             .on_edit(|s: &mut State| &mut s.draft)
             .on_input_change(|s: &mut State, _: &mut Tx| s.draft_ai = false)
             .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
-        let mut boxr = row()
+        // Seven Years' Composer: a 48 px pill on surface-3 with a hairline and shadow-2; Add on
+        // the left, the text, and a solid Send at half strength while there is nothing to send.
+        let send = el()
+            .key("send")
+            .role("button")
+            .label("Send")
+            .help(format!("Send  {}", it.send_key_hint))
+            .disabled(!can_send)
+            .focusable(can_send)
+            .cursor(if can_send { Cursor::Pointer } else { Cursor::Default })
+            .size(32.0, 32.0)
+            .radius(16.0)
+            .fill(t.ink)
+            .opacity(if can_send { 1.0 } else { 0.5 })
+            .center()
+            .focus_ring(1.5, 1.0, t.focus)
+            .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
+            .child(icon(Glyph::Send, 16.0, t.on_ink));
+        let add = el()
+            .key("attach")
+            .role("button")
+            .label("Attach a file")
+            .help("Add files")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(32.0, 32.0)
+            .radius(16.0)
+            .border(0.5, t.line2)
+            .center()
+            .hover_fill(t.hov)
+            .press_fill(t.rise)
+            .focus_ring(1.5, 1.0, t.focus)
+            .child(icon(Glyph::Plus, 16.0, t.ink2));
+        let boxr = row()
             .w_full()
-            .min_h(40.0)
-            .pt(6.0)
-            .pb(6.0)
-            .pr(6.0)
-            .pl(16.0)
-            .gap(4.0)
+            .min_h(48.0)
+            .padding(8.0)
+            .gap(8.0)
             .items_end()
-            .radius(12.0)
-            .fill(t.rise)
-            .focus_within_ring(1.0, 0.0, t.sig.alpha(0.5))
-            .child(field);
-        if can_send {
-            boxr = boxr
-                .child(icon_button("attach", "Attach a file", Glyph::Attach, t.ink2, t))
-                .child(
-                    el().key("send")
-                        .role("button")
-                        .label("Send")
-                        .help(format!("Send  {}", it.send_key_hint))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(28.0, 28.0)
-                        .radius(14.0)
-                        .fill(t.sig)
-                        .center()
-                        .hover_brightness(1.08)
-                        .press_brightness(0.92)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
-                        .child(icon(Glyph::Send, 16.0, t.on_sig)),
-                );
-        }
+            .radius(24.0)
+            .fill(t.over)
+            .border(0.5, t.line2)
+            .lift(2, t)
+            .focus_within_ring(0.5, 0.0, t.ink3)
+            .child(add)
+            .child(field)
+            .child(send);
         c = c.child(boxr);
     }
     if it.note.is_some() || it.note_tag.is_some() {
-        let mut n = row().key("composer/note").w_full().min_h(18.0).gap(12.0).center_y();
-        if let Some(tag) = &it.note_tag {
-            n = n.child(text(tag.clone()).font(ty::SM_500).color(t.ai));
+        let mut n = row().key("composer/note").w_full().min_h(18.0).px(16.0).gap(12.0).center_y();
+        if let Some(label) = &it.note_tag {
+            n = n.child(text(label.clone()).font(ty::META_500).color(t.ai));
         }
         if let Some((note, color)) = &it.note {
-            n = n.child(text(note.clone()).font(ty::SM).color(*color).shrink().wrap());
+            n = n.child(text(note.clone()).font(ty::META).color(*color).shrink().wrap());
         }
         n = n.child(spacer());
         if let Some(k) = &it.note_key {

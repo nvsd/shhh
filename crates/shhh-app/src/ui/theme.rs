@@ -1,105 +1,189 @@
-//! Shhh's design tokens, ported one to one from the design canvas's `tokens.css`.
-//!
-//! One cool ink ground per theme, three inks, one signal indigo (unread, focus, actions), amber
-//! for anything AI writes, red for trouble (always with words), and one colour per channel mark.
-//! Change a value here and every component follows.
+//! Shhh's design tokens: Seven Years (Zack's design system) converted to Rune, value for value
+//! from its `tokens.css`. Surfaces, inks at four strengths, hairlines, the purple accent, the
+//! status colours, type roles and shadows all come from there; only the source logo colours are
+//! Shhh's own. Change a value here and every component follows.
 
-use rune::tok::{Family, TextStyle};
-use rune::Color;
+use rune::tok::TextStyle;
+use rune::{Color, Shadow, oklch, oklcha};
 use shhh_core::Channel;
 
 /// Every colour the interface uses, for one theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub dark: bool,
-    /// The ground everything sits on.
+    /// surface-0: the window.
     pub bg: Color,
-    /// A row under the pointer.
+    /// bg-sidebar: the conversation list, surface-1 over the window.
+    pub side: Color,
+    /// bg-content: the conversation, surface-2 over the window.
+    pub content: Color,
+    /// bg-hover (overlay-1): a row or button under the pointer, field fills.
     pub hov: Color,
-    /// The selected row, fields, the composer, pills.
+    /// bg-selected / bg-pressed (overlay-2).
     pub rise: Color,
-    /// Your own message bubble.
+    /// Your own message bubble (overlay-2).
     pub bub: Color,
-    /// Overlays: palette, settings, sheets.
+    /// bg-surface (surface-3 over the window): composer, menus, dialogs.
     pub over: Color,
-    /// The selected option inside an overlay.
+    /// The selected row inside a menu (overlay-2).
     pub osel: Color,
+    /// border-default (line-1).
     pub line: Color,
+    /// border-strong (line-2): hairlines around surfaces, fields and secondary buttons.
+    pub line2: Color,
+    /// text primary, secondary, tertiary, quaternary.
     pub ink: Color,
     pub ink2: Color,
     pub ink3: Color,
-    /// Signal: unread, focus, links and actions.
+    pub ink4: Color,
+    /// accent (color-purple): links, the focused field, the selected tab.
     pub sig: Color,
-    /// Anything AI wrote.
+    /// --ai (color-purple): anything AI wrote.
     pub ai: Color,
-    /// Trouble. Always paired with words.
+    /// --unread (color-magenta): unread markers that need colour.
+    pub unread: Color,
+    /// --error (color-red). Always paired with words.
     pub bad: Color,
+    pub yellow: Color,
+    pub blue: Color,
+    pub green: Color,
+    /// Tint strength for coloured fills (--tint / --tint-strong).
+    pub tint: f32,
     pub c_sms: Color,
     pub c_fi: Color,
     pub c_dc: Color,
     pub c_mail: Color,
-    /// Text on a signal fill.
+    /// text-on-fill (gray-1): text on an accent fill.
     pub on_sig: Color,
+    /// Text on an ink fill (a Primary button, a filled count): surface-0.
+    pub on_ink: Color,
+    /// focus-ring-color (color-default).
+    pub focus: Color,
     pub scrim: Color,
+    /// The shadow colour of shadow-2's far layer.
     pub shadow: Color,
 }
 
+fn encode(v: f32) -> f32 {
+    if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn decode(v: f32) -> f32 {
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// `top` painted over an opaque `base`, blended the way CSS blends (in encoded sRGB).
+pub fn over(top: Color, base: Color) -> Color {
+    let mix = |t: f32, b: f32| decode(encode(t) * top.a + encode(b) * (1.0 - top.a));
+    Color { r: mix(top.r, base.r), g: mix(top.g, base.g), b: mix(top.b, base.b), a: 1.0 }
+}
+
+fn hex(v: u32) -> Color {
+    Color::srgb(v)
+}
 
 impl Theme {
     pub fn dark() -> Theme {
+        let s0 = oklch(0.177, 0.007, 258.37);
+        let lines = |a: f32| oklcha(0.93, 0.003, 247.86, a);
+        let ink = |a: f32| oklcha(0.99, 0.0, 0.0, a);
         Theme {
             dark: true,
-            bg: Color::srgb(0x0E0F13),
-            hov: Color::srgb(0x15171C),
-            rise: Color::srgb(0x1B1D25),
-            bub: Color::srgb(0x22252F),
-            over: Color::srgb(0x1E2129),
-            osel: Color::srgb(0x262933),
-            line: Color::srgb(0x2A2D37),
-            ink: Color::srgb(0xECEDF1),
-            ink2: Color::srgb(0xA9ADB9),
-            ink3: Color::srgb(0x8C91A0),
-            sig: Color::srgb(0x9AA4FF),
-            ai: Color::srgb(0xE3B35F),
-            bad: Color::srgb(0xFF8273),
-            c_sms: Color::srgb(0x6AA5FF),
-            c_fi: Color::srgb(0x3CCB8A),
-            c_dc: Color::srgb(0x8C95FF),
-            c_mail: Color::srgb(0xFF7366),
-            on_sig: Color::srgb(0x0E0F13),
-            scrim: Color::srgb(0x050608).alpha(0.62),
-            shadow: Color::BLACK.alpha(0.55),
+            bg: s0,
+            side: over(oklcha(0.284, 0.006, 258.36, 0.68), s0),
+            content: over(oklcha(0.185, 0.005, 248.11, 0.9), s0),
+            hov: lines(0.04),
+            rise: lines(0.1),
+            bub: lines(0.1),
+            over: over(oklcha(0.284, 0.006, 258.36, 0.8), s0),
+            osel: lines(0.1),
+            line: lines(0.08),
+            line2: lines(0.15),
+            ink: ink(1.0),
+            ink2: ink(0.72),
+            ink3: ink(0.58),
+            ink4: ink(0.34),
+            sig: oklch(0.594, 0.245, 294.11),
+            ai: oklch(0.594, 0.245, 294.11),
+            unread: oklch(0.653, 0.258, 355.57),
+            bad: oklch(0.635, 0.242, 23.73),
+            yellow: oklch(0.707, 0.174, 63.99),
+            blue: oklch(0.619, 0.206, 255.51),
+            green: oklch(0.66, 0.179, 154.62),
+            tint: 0.18,
+            c_sms: hex(0x8AB4F8),
+            c_fi: hex(0x81C995),
+            c_dc: hex(0x949CF7),
+            c_mail: hex(0xF28B82),
+            on_sig: oklch(1.0, 0.0, 0.0),
+            on_ink: s0,
+            focus: ink(1.0),
+            scrim: oklcha(0.0, 0.0, 0.0, 0.4),
+            shadow: Color::BLACK.alpha(0.4),
         }
     }
 
     pub fn light() -> Theme {
+        let s0 = oklch(0.97, 0.003, 264.54);
+        let lines = |a: f32| oklcha(0.121, 0.004, 245.47, a);
+        let ink = |a: f32| oklcha(0.206, 0.0, 0.0, a);
         Theme {
             dark: false,
-            bg: Color::srgb(0xF9F9FB),
-            hov: Color::srgb(0xF1F2F5),
-            rise: Color::srgb(0xEAEBF0),
-            bub: Color::srgb(0xE6E8F0),
-            over: Color::srgb(0xFFFFFF),
-            osel: Color::srgb(0xEEEFF3),
-            line: Color::srgb(0xDDDFE7),
-            ink: Color::srgb(0x15161B),
-            ink2: Color::srgb(0x4C4F5A),
-            ink3: Color::srgb(0x5F6370),
-            sig: Color::srgb(0x4338D6),
-            ai: Color::srgb(0x855300),
-            bad: Color::srgb(0xBE2D1A),
-            c_sms: Color::srgb(0x1A66E0),
-            c_fi: Color::srgb(0x0A7D4C),
-            c_dc: Color::srgb(0x5059E0),
-            c_mail: Color::srgb(0xD0382A),
-            on_sig: Color::srgb(0xF9F9FB),
-            scrim: Color::srgb(0x15161B).alpha(0.28),
-            shadow: Color::srgb(0x15161B).alpha(0.16),
+            bg: s0,
+            side: over(oklcha(0.954, 0.005, 258.32, 0.7), s0),
+            content: over(oklcha(0.97, 0.003, 264.54, 0.9), s0),
+            hov: lines(0.04),
+            rise: lines(0.08),
+            bub: lines(0.08),
+            over: over(oklcha(0.991, 0.002, 247.84, 0.8), s0),
+            osel: lines(0.08),
+            line: lines(0.07),
+            line2: lines(0.15),
+            ink: ink(1.0),
+            ink2: ink(0.72),
+            ink3: ink(0.62),
+            ink4: ink(0.34),
+            sig: oklch(0.549, 0.228, 294.32),
+            ai: oklch(0.549, 0.228, 294.32),
+            unread: oklch(0.6, 0.244, 355.79),
+            bad: oklch(0.584, 0.235, 23.74),
+            yellow: oklch(0.668, 0.164, 64.33),
+            blue: oklch(0.589, 0.209, 255.49),
+            green: oklch(0.632, 0.173, 154.34),
+            tint: 0.12,
+            c_sms: hex(0x1A73E8),
+            c_fi: hex(0x188038),
+            c_dc: hex(0x5865F2),
+            c_mail: hex(0xEA4335),
+            on_sig: oklch(1.0, 0.0, 0.0),
+            on_ink: s0,
+            focus: ink(1.0),
+            scrim: oklcha(0.121, 0.004, 245.47, 0.2),
+            shadow: Color::BLACK.alpha(0.08),
         }
     }
 
     pub fn of(dark: bool) -> Theme {
         if dark { Theme::dark() } else { Theme::light() }
+    }
+
+    /// Seven Years' elevation: shadow-1 (switch thumbs), shadow-2 (composer, menus), shadow-3
+    /// (dialogs). Each is two layers.
+    pub fn elevation(&self, level: u8) -> [Shadow; 2] {
+        let sh = |y: f32, blur: f32, a: f32| Shadow { x: 0.0, y, blur, spread: 0.0, color: Color::BLACK.alpha(a), inset: false };
+        match (level, self.dark) {
+            (1, true) => [sh(1.0, 2.0, 0.4), sh(0.0, 0.0, 0.0)],
+            (1, false) => [sh(1.0, 2.0, 0.18), sh(0.0, 0.0, 0.0)],
+            (2, true) => [sh(1.0, 2.0, 0.3), sh(14.0, 36.0, 0.4)],
+            (2, false) => [sh(1.0, 2.0, 0.06), sh(10.0, 28.0, 0.08)],
+            (_, true) => [sh(2.0, 4.0, 0.4), sh(24.0, 64.0, 0.6)],
+            (_, false) => [sh(2.0, 4.0, 0.08), sh(24.0, 64.0, 0.16)],
+        }
+    }
+
+    /// A coloured fill at the theme's tint strength, over a surface (drawers, banners).
+    pub fn tinted(&self, c: Color, base: Color) -> Color {
+        over(c.alpha(self.tint), base)
     }
 
     /// The colour of a channel's mark.
@@ -134,60 +218,54 @@ impl Theme {
     }
 }
 
-/// Type roles. Inter for everything in the app; Newsreader only for the first-run headline and
-/// empty states; Geist Mono only for code.
+/// Type roles: Seven Years' type scale, Inter throughout and JetBrains Mono for code.
 pub mod ty {
     use super::*;
 
-    pub const SERIF: Family = Family::Named("Newsreader");
-
-    /// 12/16: times, captions, group labels.
+    /// meta 12/16: times, captions, group labels, previews.
     pub const META: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
     pub const META_500: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
     pub const META_600: TextStyle = TextStyle::new(12.0, 600.0).lh(16.0);
     pub const META_NUM: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0).features("'tnum' 1");
     pub const META_NUM_500: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0).features("'tnum' 1");
-    /// 13/18: previews, notes, secondary lines.
+    /// control 13/18: body text, buttons, fields, menus.
     pub const SM: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
     pub const SM_500: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
     pub const SM_600: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0);
     pub const SM_NUM: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0).features("'tnum' 1");
     pub const SM_NUM_600: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0).features("'tnum' 1");
-    /// 14/20: names, options, controls.
+    /// row-title 14/20: names in rows and messages.
     pub const UI: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
     pub const UI_500: TextStyle = TextStyle::new(14.0, 500.0).lh(20.0);
     pub const UI_600: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0);
-    /// 15/22: messages.
-    pub const MSG: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0).tracking(-0.045);
-    pub const MSG_500: TextStyle = TextStyle::new(15.0, 500.0).lh(22.0).tracking(-0.045);
-    /// 15/24: long reading (email bodies, AI answers).
-    pub const READ: TextStyle = TextStyle::new(15.0, 400.0).lh(24.0).tracking(-0.045);
-    /// 16/22 semibold: pane titles.
-    pub const TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(22.0).tracking(-0.176);
-    /// 18/24 semibold: overlay headings.
-    pub const HEAD: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0).tracking(-0.252);
-    pub const HEAD_400: TextStyle = TextStyle::new(18.0, 400.0).lh(24.0).tracking(-0.252);
-    /// Newsreader 24/30: empty states.
-    pub const EMPTY: TextStyle = TextStyle::new(24.0, 400.0).lh(30.0).tracking(-0.24).family(SERIF);
-    /// Newsreader 44/50: the first-run headline.
-    pub const DISPLAY: TextStyle = TextStyle::new(44.0, 400.0).lh(50.0).tracking(-0.79).family(SERIF);
-    /// 11/16 medium, tabular: keyboard shortcut chips.
-    pub const KEY: TextStyle = TextStyle::new(11.0, 500.0).lh(16.0).tracking(0.22).features("'tnum' 1");
-    /// Geist Mono 13/20: code.
+    pub const UI_NUM: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0).features("'tnum' 1");
+    /// message 15/24.
+    pub const MSG: TextStyle = TextStyle::new(15.0, 400.0).lh(24.0);
+    pub const MSG_500: TextStyle = TextStyle::new(15.0, 500.0).lh(24.0);
+    pub const READ: TextStyle = MSG;
+    /// panel-title 16/24 semibold: pane titles, dialog titles.
+    pub const TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(24.0);
+    pub const HEAD: TextStyle = TITLE;
+    pub const HEAD_400: TextStyle = TextStyle::new(16.0, 400.0).lh(24.0);
+    /// page-title 22/28 semibold: empty states and the first-run headline.
+    pub const EMPTY: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0);
+    pub const DISPLAY: TextStyle = EMPTY;
+    /// Shortcut keys: meta size.
+    pub const KEY: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0).features("'tnum' 1");
+    /// code 13/20, JetBrains Mono.
     pub const CODE: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).mono();
-    /// The unread count inside its pill.
-    pub const COUNT: TextStyle = TextStyle::new(11.0, 600.0).lh(18.0).features("'tnum' 1");
+    /// caption 11/16 semibold: filled counts and tags.
+    pub const COUNT: TextStyle = TextStyle::new(11.0, 600.0).lh(16.0).features("'tnum' 1");
 }
 
-/// Bundled fonts: Inter (variable), Newsreader and Geist Mono. All under the SIL OFL; licences
-/// sit beside them in `assets/fonts`.
+/// Bundled fonts: Inter (variable) and JetBrains Mono (variable, Latin). Both under the SIL OFL;
+/// licences sit beside them in `assets/fonts`.
 pub const FONTS: &[&[u8]] = &[
     include_bytes!("../../assets/fonts/InterVariable.ttf"),
-    include_bytes!("../../assets/fonts/Newsreader-Regular.ttf"),
-    include_bytes!("../../assets/fonts/GeistMono.ttf"),
+    include_bytes!("../../assets/fonts/JetBrainsMono.ttf"),
 ];
 
-pub const FAMILIES: (&str, &str) = ("Inter", "Geist Mono");
+pub const FAMILIES: (&str, &str) = ("Inter", "JetBrains Mono");
 
 #[cfg(test)]
 mod tests {
@@ -197,8 +275,8 @@ mod tests {
     fn both_themes_keep_the_signal_distinct_from_ink() {
         for t in [Theme::dark(), Theme::light()] {
             assert_ne!(t.sig, t.ink);
-            assert_ne!(t.ai, t.sig);
-            assert_ne!(t.bg, t.rise);
+            assert_ne!(t.unread, t.sig);
+            assert_ne!(t.bg, t.over);
         }
     }
 }

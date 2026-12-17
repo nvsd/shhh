@@ -53,7 +53,7 @@ macro_rules! lucide {
             view: 24.0,
             body: concat!(
                 r#"<path d=""#, $d,
-                r#"" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/>"#
+                r#"" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#
             ),
         };
         static $s12: Icon = Icon {
@@ -61,7 +61,7 @@ macro_rules! lucide {
             view: 24.0,
             body: concat!(
                 r#"<path d=""#, $d,
-                r#"" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>"#
+                r#"" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
             ),
         };
     };

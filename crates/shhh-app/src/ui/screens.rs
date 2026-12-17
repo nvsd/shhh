@@ -7,7 +7,7 @@ use shhh_core::{AccountState, Channel, ThreadKind};
 
 use super::comp::{
     self, ComposerItem, Empty, HeadItem, Kind, ListEntry, MsgView, NoticeItem, OptionItem, RowItem, ThreadItem, Tone,
-    button, card, channel, conv_header, group_label, icon, icon_button, inbox_list, key_chip, link, option,
+    button, card, channel, conv_header, menu_card, tag, group_label, icon, icon_button, inbox_list, key_chip, link, option,
     switch, waiting_dots,
 };
 use super::icons::{Brand, Glyph};
@@ -42,10 +42,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 el().w(LIST_W)
                     .h_full()
                     .min_h(0.0)
-                    .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+                    .fill(t.side)
+                    .border_sides([0.0, 0.5, 0.0, 0.0], t.line)
                     .child(list(s, lead, &t)),
             )
-            .child(conversation(s, false, 0.0, &t))
+            .child(el().grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).fill(t.content).child(conversation(s, false, 0.0, &t)))
     };
 
     let mut root = el()
@@ -219,7 +220,7 @@ fn scope_menu(s: &State, t: &Theme) -> El {
     };
     opts = add(opts, "scope/inbox".into(), item("Inbox", Some(Glyph::Inbox), None, "⌘1", &Scope::Inbox, s.unread_total()), Scope::Inbox);
     opts = add(opts, "scope/unread".into(), item("Unread", Some(Glyph::Dot), None, "⌘2", &Scope::Unread, 0), Scope::Unread);
-    opts = opts.child(el().w_full().h(1.0).my(5.0).fill(t.line));
+    opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     for (i, ch) in model::CHANNELS.iter().enumerate() {
         let accounts: Vec<_> = s.accounts.iter().filter(|a| a.channel == *ch).collect();
         if accounts.is_empty() {
@@ -237,9 +238,9 @@ fn scope_menu(s: &State, t: &Theme) -> El {
             }
         }
     }
-    opts = opts.child(el().w_full().h(1.0).my(5.0).fill(t.line));
+    opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     opts = add(opts, "scope/archived".into(), item("Archived", Some(Glyph::Archive), None, "⌘8", &Scope::Archived, 0), Scope::Archived);
-    card(t)
+    menu_card(t)
         .key("scope/menu")
         .role("listbox")
         .label("Show")
@@ -252,13 +253,13 @@ fn scope_menu(s: &State, t: &Theme) -> El {
 // ── Conversation ────────────────────────────────────────────────────────────────────────────
 
 fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
-    let frame = col().key("conv").role("main").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).px(24.0).pb(24.0);
+    let frame = col().key("conv").role("main").w_full().grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).px(24.0).pb(24.0);
     let Some(c) = s.current() else {
         return frame.center().child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(link("conv/new", "New message", ty::SM_500, t.ink3, t).on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)))
+                .child(button("conv/new", "New message", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)))
                 .child(key_chip("⌘N", t)),
         );
     };
@@ -266,7 +267,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     let label = s.account_label(&c.account);
     let email = c.is_email();
     let meta = {
-        let mut parts = vec![model::short(c.channel).to_owned()];
+        let mut parts = vec![if c.channel == Channel::Ai { c.brand().name().to_owned() } else { model::short(c.channel).to_owned() }];
         if !label.is_empty() {
             parts.push(label.clone());
         }
@@ -317,18 +318,14 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
         let first_of_run = extra.first().copied().unwrap_or(m);
         let prev = msgs.iter().position(|x| x.id == first_of_run.id).and_then(|p| p.checked_sub(1)).and_then(|p| msgs.get(p));
         let first = prev.is_none_or(|p| !same(p, first_of_run) || time::day_key(p.sent_at) != d);
-        let name = email || (group && first && !m.from_me);
-        let meta = if m.from_me || m.failed() {
-            Some(comp::delivery(m))
-        } else if !name && m.kind == model::MsgKind::Text {
-            Some(time::clock(m.sent_at))
-        } else {
-            None
-        };
+        // Seven Years' Message: every run from someone else opens with their name and the time.
+        let _ = group;
+        let name = email || (first && !m.from_me);
+        let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
         items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra }));
     }
 
-    let mut body = col().w_full().max_w(680.0).self_center().pt(8.0).pb(16.0).gap(16.0);
+    let mut body = col().w_full().max_w(712.0).self_center().pt(8.0).pb(16.0).gap(16.0);
     body = body.child(comp::thread(items, t));
     if let Some((id, sum)) = &s.summary
         && id == &c.id
@@ -391,7 +388,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
 
     frame
         .label(format!("Conversation with {}", c.title))
-        .child(el().w_full().max_w(680.0).self_center().child(conv_header(&head, t)))
+        .child(el().w_full().max_w(712.0).self_center().child(conv_header(&head, t)))
         .child(
             col()
                 .key("conv/scroll")
@@ -402,12 +399,12 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 .scroll_edge_fade(16.0)
                 .child(body),
         )
-        .child(el().w_full().max_w(680.0).self_center().child(comp::composer(s, &it, t)))
+        .child(el().w_full().max_w(712.0).self_center().child(comp::composer(s, &it, t)))
 }
 
 fn summary_block(sum: &Summary, t: &Theme) -> El {
     let tag = text("Summary").font(ty::META_600).color(t.ai);
-    let c = col().key("summary").w_full().gap(8.0).padding(16.0).radius(12.0).border(1.0, t.line);
+    let c = col().key("summary").w_full().gap(8.0).padding(16.0).radius(12.0).fill(t.hov).border(0.5, t.line2);
     match sum {
         Summary::Consent => c
             .child(tag)
@@ -525,7 +522,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
         .label(if new { "Who to message" } else { "Jump to a conversation, or run a command" })
         .placeholder(if new { "Who to message" } else { "Jump to a conversation, or run a command" }, t.ink3)
         .color(t.ink)
-        .caret_color(t.sig)
+        .caret_color(t.ink)
         .single_line()
         .align_y(Align::Center)
         .grow(1.0)
@@ -547,14 +544,14 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
             }
             true
         });
-    let mut input = row().w_full().h(52.0).px(16.0).gap(10.0).center_y().border_sides([0.0, 0.0, 1.0, 0.0], t.line);
+    let mut input = row().w_full().h(52.0).px(16.0).gap(8.0).center_y().border_sides([0.0, 0.0, 0.5, 0.0], t.line);
     if new {
-        input = input.child(el().h(24.0).px(8.0).radius(6.0).fill(t.rise).center().child(text("New message").font(ty::SM_500).color(t.ink2)));
+        input = input.child(tag("New message", t));
     } else {
         input = input.child(icon(Glyph::Search, 16.0, t.ink3));
     }
     input = input.child(field);
-    let mut list = col().key("palette/list").role("listbox").w_full().padding(6.0).max_h(420.0).scroll(rune::ScrollSpec { stick_bottom: false });
+    let mut list = col().key("palette/list").role("listbox").w_full().padding(4.0).max_h(420.0).scroll(rune::ScrollSpec { stick_bottom: false });
     let mut last = String::new();
     for (i, (g, mut it, p)) in items.into_iter().enumerate() {
         if g != last {
@@ -573,7 +570,7 @@ fn palette(s: &State, new: bool, t: &Theme) -> El {
                 .px(16.0)
                 .gap(16.0)
                 .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+                .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
                 .child(row().gap(6.0).center_y().child(key_chip("↵", t)).child(text("Open").font(ty::META).color(t.ink3)))
                 .child(row().gap(6.0).center_y().child(key_chip("esc", t)).child(text("Close").font(ty::META).color(t.ink3))),
         );
@@ -592,7 +589,7 @@ impl MaxW for El {
 }
 
 fn section(title: &str, t: &Theme) -> El {
-    el().w_full().pt(24.0).pb(8.0).child(text(title.to_owned()).role("heading").level(3).font(ty::SM_600).color(t.ink3))
+    el().w_full().pt(24.0).pb(4.0).child(text(title.to_owned()).role("heading").level(3).font(ty::META_500).color(t.ink3))
 }
 
 fn setting_row(label: &str, t: &Theme) -> El {
@@ -614,7 +611,7 @@ fn tabs(key: &str, options: &[&str], at: usize, set: fn(&mut State, usize), t: &
                 .h(28.0)
                 .center_y()
                 .border_sides([0.0, 0.0, if on { 2.0 } else { 0.0 }, 0.0], t.sig)
-                .focus_ring(2.0, 2.0, t.sig)
+                .focus_ring(1.5, 1.0, t.focus)
                 .on_press(move |s: &mut State| set(s, i))
                 .child(text((*o).to_owned()).font(if on { ty::SM_500 } else { ty::SM }).color(if on { t.ink } else { t.ink2 })),
         );
@@ -738,10 +735,10 @@ fn settings(s: &State, t: &Theme) -> El {
         .child(
             row()
                 .w_full()
-                .h(64.0)
+                .h(56.0)
                 .px(24.0)
                 .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
                 .child(text("Accounts and settings").role("heading").level(2).font(ty::HEAD).color(t.ink))
                 .child(spacer())
                 .child(key_chip("esc", t)),
@@ -758,7 +755,7 @@ fn sheet(key: &str, title: &str, t: &Theme) -> El {
         .w(360.0)
         .max_w_frac_safe()
         .padding(24.0)
-        .gap(12.0)
+        .gap(16.0)
         .child(text(title.to_owned()).role("heading").level(2).font(ty::HEAD).color(t.ink))
 }
 
@@ -784,9 +781,9 @@ fn channel_list(t: &Theme, key: &str) -> El {
                 .h(48.0)
                 .gap(12.0)
                 .center_y()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+                .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
                 .hover_fill(t.hov)
-                .focus_ring(2.0, 0.0, t.sig)
+                .focus_ring(1.5, -1.5, t.focus)
                 .on_press(move |s: &mut State, tx: &mut Tx| s.pick(ch, tx))
                 .child(channel(ch, Tone::Color, 16.0, t))
                 .child(text(if ch == Channel::Email { "Email".to_owned() } else { ch.name().to_owned() }).font(ty::UI_500).color(t.ink))
@@ -894,14 +891,15 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .label(label.clone())
                     .placeholder(hint.clone(), t.ink3)
                     .color(t.ink)
-                    .caret_color(t.sig)
+                    .caret_color(t.ink)
                     .single_line()
                     .align_y(Align::Center)
                     .w_full()
-                    .h(36.0)
-                    .px(10.0)
+                    .h(32.0)
+                    .px(8.0)
                     .radius(8.0)
-                    .fill(t.rise)
+                    .fill(t.hov)
+                    .border(0.5, t.line2)
                     .on_edit(|s: &mut State| &mut s.key_field)
                     .on_submit(|s: &mut State, tx: &mut Tx| s.submit_key(tx)),
             )

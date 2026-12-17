@@ -30,9 +30,11 @@ The window runs on the backend that connects real accounts (Gmail, Discord, Goog
 Fi, Claude, ChatGPT, Gemini); see [docs/backend.md](docs/backend.md). `--demo` opens it on the
 design's sample inbox instead, and headless renders always use the sample.
 
-The look comes from the design canvas: Inter for everything, Newsreader for the first-run headline
-and empty states, Geist Mono for code. `crates/shhh-app/src/ui/comp.rs` holds its 13 shared
-components and `ui/theme.rs` its tokens; change one and every screen follows.
+The look is Seven Years, Zack's design system: its tokens converted to Rune in `ui/theme.rs`
+(surfaces, inks, hairlines, the purple accent, type scale, shadows; Inter and JetBrains Mono), and
+its components rebuilt in `crates/shhh-app/src/ui/comp.rs` (composer, two-line row, message, panel
+header, buttons, banner, menu, dialog, switch, shortcut, count, tag). Change one and every screen
+follows. Rows carry each source's logo; Shhh never uses sparkles.
 
 ![The window, dark](docs/screenshots/window-dark.png)
 

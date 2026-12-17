@@ -498,7 +498,13 @@ impl Connector for DiscordConnector {
             match result {
                 Ok(()) => failures = 0,
                 Err(gateway::GatewayError::Auth) => {
-                    tracing::warn!(user_id = %self.secret.user_id, build, "discord gateway auth rejected (4004)");
+                    let rest_ok = self.rest().await.get("/users/@me").await.is_ok();
+                    tracing::warn!(
+                        user_id = %self.secret.user_id,
+                        build,
+                        rest_still_valid = rest_ok,
+                        "discord gateway auth rejected (4004)"
+                    );
                     return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
                 }
                 Err(gateway::GatewayError::Sink(e)) => {

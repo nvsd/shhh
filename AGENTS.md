@@ -2,6 +2,8 @@
 
 Working rules for anyone (human or agent) building Shhh.
 
+**Goal: maximum productivity and iteration speed. Get from request to the running app as fast as possible.**
+
 ## How we work
 
 - **Implement, drive the app, iterate.** Using the app is the test. Build the feature, run it, use it, fix what you see. No lint, no tests, no verification passes. Just build it at the end.

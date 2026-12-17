@@ -61,7 +61,7 @@ impl ConnectorFactory for GmFactory {
         let session: Value = serde_json::from_slice(&init.secret)
             .map_err(|_| ConnectorError::NeedsSignIn("Pair with your phone again".into()))?;
         Ok(Arc::new(GmConnector {
-            session,
+            session: Mutex::new(session),
             sink: init.sink,
             helper: Mutex::new(None),
             seen: Mutex::new(HashMap::new()),
@@ -185,7 +185,7 @@ impl Login for GmLogin {
 // ---- the connector -------------------------------------------------------------------------
 
 pub struct GmConnector {
-    session: Value,
+    session: Mutex<Value>,
     sink: EventSink,
     helper: Mutex<Option<Helper>>,
     /// Message timestamps (microseconds), for backfill cursors.
@@ -205,6 +205,7 @@ impl GmConnector {
         let d = &ev.data;
         match ev.event.as_str() {
             "session" => {
+                *self.session.lock().unwrap() = d.clone();
                 let secret = serde_json::to_vec(d).unwrap_or_default();
                 self.sink.emit(Event::Secret { secret }).await?;
             }
@@ -365,7 +366,8 @@ impl Connector for GmConnector {
     async fn run(self: Arc<Self>, cursor: Option<String>) -> Result<(), ConnectorError> {
         let (helper, mut events) = Helper::spawn().await.map_err(|e| ConnectorError::Fatal(e.to_string()))?;
         *self.helper.lock().unwrap() = Some(helper.clone());
-        let start = helper.call("start", json!({ "session": self.session, "full_sync": cursor.is_none() }));
+        let session = self.session.lock().unwrap().clone();
+        let start = helper.call("start", json!({ "session": session, "full_sync": cursor.is_none() }));
         let mut start = std::pin::pin!(start);
         let mut started = false;
         loop {

@@ -212,7 +212,22 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        self.migrate()
+        self.migrate()?;
+        self.drop_echoed_copies()
+    }
+
+    /// Earlier builds could keep both our copy of a sent message and the network's echo of it
+    /// (the echo carried no tmp id). Drops our copy wherever the echo is already here.
+    fn drop_echoed_copies(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM messages WHERE from_me = 1 AND remote_id LIKE 'local:%' AND status != 'failed'
+               AND EXISTS (SELECT 1 FROM messages e WHERE e.thread_id = messages.thread_id
+                   AND e.from_me = 1 AND e.remote_id NOT LIKE 'local:%'
+                   AND e.body_text = messages.body_text AND abs(e.sent_at - messages.sent_at) <= 300);
+             DELETE FROM outbox WHERE state != 'queued'
+               AND local_id NOT IN (SELECT local_id FROM messages WHERE local_id IS NOT NULL);",
+        )?;
+        Ok(())
     }
 
     fn migrate(&mut self) -> Result<()> {
@@ -1432,8 +1447,24 @@ fn upsert_message(
     let parts = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
     let id = MessageId::scoped(account, &m.remote_id);
 
-    // Our own send echoed back: adopt the pending row instead of adding a second one.
-    if let Some(local) = &m.local_id {
+    // Our own send echoed back: adopt the pending row instead of adding a second one. Some
+    // networks drop our tmp id on the echo; then the same text from us in the same thread
+    // within five minutes is the match.
+    let echo_of: Option<String> = match (&m.local_id, m.from_me) {
+        (Some(l), _) => Some(l.clone()),
+        (None, true) => tx
+            .query_row(
+                "SELECT local_id FROM messages WHERE thread_id = ?1 AND from_me = 1
+                     AND remote_id LIKE 'local:%' AND local_id IS NOT NULL AND body_text = ?2
+                     AND abs(sent_at - ?3) <= 300 AND id != ?4
+                 ORDER BY seq LIMIT 1",
+                params![thread.0, text, m.sent_at as i64, id.0],
+                |r| r.get(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    if let Some(local) = &echo_of {
         let pending: Option<String> = tx
             .query_row(
                 "SELECT id FROM messages WHERE local_id = ?1 AND account_id = ?2",

@@ -123,8 +123,7 @@ impl PendingAuth {
         let verifier = random_token(48);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let state = random_token(16);
-        let mut url =
-            url::Url::parse(&client.auth_url).map_err(|e| OAuthError::Other(e.to_string()))?;
+        let mut url = url::Url::parse(&client.auth_url).map_err(|e| OAuthError::Other(e.to_string()))?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("response_type", "code")
@@ -266,10 +265,7 @@ async fn token_request(
         .await
         .map_err(|e| OAuthError::Http(e.to_string()))?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| OAuthError::Http(e.to_string()))?;
+    let text = resp.text().await.map_err(|e| OAuthError::Http(e.to_string()))?;
     if !status.is_success() {
         let err: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         let code = err["error"].as_str().unwrap_or_default();
@@ -306,9 +302,7 @@ pub struct GoogleClient {
 
 impl std::fmt::Debug for GoogleClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GoogleClient")
-            .field("project", &self.project)
-            .finish_non_exhaustive()
+        f.debug_struct("GoogleClient").field("project", &self.project).finish_non_exhaustive()
     }
 }
 
@@ -318,15 +312,10 @@ impl GoogleClient {
     pub fn parse(text: &str) -> Result<GoogleClient, String> {
         let text = text.trim();
         if text.starts_with('{') {
-            let v: serde_json::Value = serde_json::from_str(text)
-                .map_err(|_| "That isn't the JSON file Google gave you.".to_owned())?;
+            let v: serde_json::Value =
+                serde_json::from_str(text).map_err(|_| "That isn't the JSON file Google gave you.".to_owned())?;
             let c = v.get("installed").or_else(|| v.get("web")).unwrap_or(&v);
-            let field = |k: &str| {
-                c[k].as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            };
+            let field = |k: &str| c[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             let client_id = field("client_id").ok_or("That file has no client_id.")?;
             return Self::checked(GoogleClient {
                 client_id,
@@ -335,15 +324,8 @@ impl GoogleClient {
             });
         }
         let mut words = text.split_whitespace();
-        let client_id = words
-            .next()
-            .ok_or("Paste your Google OAuth client.")?
-            .to_owned();
-        Self::checked(GoogleClient {
-            client_id,
-            client_secret: words.next().map(str::to_owned),
-            project: None,
-        })
+        let client_id = words.next().ok_or("Paste your Google OAuth client.")?.to_owned();
+        Self::checked(GoogleClient { client_id, client_secret: words.next().map(str::to_owned), project: None })
     }
 
     fn checked(c: GoogleClient) -> Result<GoogleClient, String> {
@@ -359,8 +341,7 @@ impl GoogleClient {
 pub const GOOGLE_CLIENT_KEY: &str = "google-oauth-client";
 
 static RUNTIME_GOOGLE: std::sync::RwLock<Option<GoogleClient>> = std::sync::RwLock::new(None);
-static GOOGLE_STORE: std::sync::OnceLock<std::sync::Arc<dyn shhh_core::SecretStore>> =
-    std::sync::OnceLock::new();
+static GOOGLE_STORE: std::sync::OnceLock<std::sync::Arc<dyn shhh_core::SecretStore>> = std::sync::OnceLock::new();
 
 /// Loads the Google client saved in `store`, and saves there whatever [`set_google_client`]
 /// gets later. Called once at start.
@@ -376,34 +357,23 @@ pub fn use_google_store(store: std::sync::Arc<dyn shhh_core::SecretStore>) {
 /// Uses `client` from now on, and keeps it in the keychain when there is one.
 pub fn set_google_client(client: GoogleClient) -> Result<(), String> {
     if let Some(store) = GOOGLE_STORE.get() {
-        store.put(
-            GOOGLE_CLIENT_KEY,
-            &serde_json::to_vec(&client).map_err(|e| e.to_string())?,
-        )?;
+        store.put(GOOGLE_CLIENT_KEY, &serde_json::to_vec(&client).map_err(|e| e.to_string())?)?;
     }
     *RUNTIME_GOOGLE.write().unwrap() = Some(client);
     Ok(())
 }
 
 fn env_or_baked(name: &str, baked: Option<&'static str>) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .or_else(|| baked.map(str::to_owned))
-        .filter(|s| !s.is_empty())
+    std::env::var(name).ok().or_else(|| baked.map(str::to_owned)).filter(|s| !s.is_empty())
 }
 
 /// The Google client in use: environment, then the one the person pasted, then one baked in
 /// from `.env.google` (developer builds only; releases have none).
 pub fn google_client() -> Option<GoogleClient> {
-    if let Some(client_id) = std::env::var("SHHH_GOOGLE_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(client_id) = std::env::var("SHHH_GOOGLE_CLIENT_ID").ok().filter(|s| !s.is_empty()) {
         return Some(GoogleClient {
             client_id,
-            client_secret: std::env::var("SHHH_GOOGLE_CLIENT_SECRET")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            client_secret: std::env::var("SHHH_GOOGLE_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
             project: env_or_baked("SHHH_GOOGLE_PROJECT", option_env!("SHHH_GOOGLE_PROJECT")),
         });
     }
@@ -411,15 +381,9 @@ pub fn google_client() -> Option<GoogleClient> {
         return Some(c);
     }
     Some(GoogleClient {
-        client_id: option_env!("SHHH_GOOGLE_CLIENT_ID")
-            .filter(|s| !s.is_empty())?
-            .to_owned(),
-        client_secret: option_env!("SHHH_GOOGLE_CLIENT_SECRET")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        project: option_env!("SHHH_GOOGLE_PROJECT")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        client_id: option_env!("SHHH_GOOGLE_CLIENT_ID").filter(|s| !s.is_empty())?.to_owned(),
+        client_secret: option_env!("SHHH_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()).map(str::to_owned),
+        project: option_env!("SHHH_GOOGLE_PROJECT").filter(|s| !s.is_empty()).map(str::to_owned),
     })
 }
 
@@ -430,11 +394,7 @@ pub fn google_project() -> Option<String> {
 
 /// Google's OAuth endpoints with the client in use, asking for `scopes` plus OpenID.
 pub fn google(scopes: &[&str]) -> Option<OAuthClient> {
-    let GoogleClient {
-        client_id,
-        client_secret,
-        ..
-    } = google_client()?;
+    let GoogleClient { client_id, client_secret, .. } = google_client()?;
     let mut all = vec!["openid", "email", "profile"];
     all.extend_from_slice(scopes);
     Some(OAuthClient {

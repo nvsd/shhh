@@ -24,16 +24,9 @@ impl Connector for TestConnector {
         Channel::Discord
     }
 
-    async fn run(
-        self: Arc<Self>,
-        cursor: Option<String>,
-    ) -> std::result::Result<(), ConnectorError> {
+    async fn run(self: Arc<Self>, cursor: Option<String>) -> std::result::Result<(), ConnectorError> {
         assert_eq!(self.secret, b"token");
-        self.sink
-            .emit(Event::Account {
-                state: AccountState::Live,
-            })
-            .await?;
+        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
         if cursor.is_none() {
             self.sink
                 .emit(Event::Message(MessageUpsert {
@@ -46,16 +39,8 @@ impl Connector for TestConnector {
                     ..Default::default()
                 }))
                 .await?;
-            self.sink
-                .emit(Event::Cursor {
-                    cursor: "c1".into(),
-                })
-                .await?;
-            self.sink
-                .emit(Event::Secret {
-                    secret: b"token".to_vec(),
-                })
-                .await?;
+            self.sink.emit(Event::Cursor { cursor: "c1".into() }).await?;
+            self.sink.emit(Event::Secret { secret: b"token".to_vec() }).await?;
         }
         std::future::pending::<()>().await;
         Ok(())
@@ -121,10 +106,7 @@ impl ConnectorFactory for TestFactory {
         Channel::Discord
     }
 
-    fn build(
-        &self,
-        init: ConnectorInit,
-    ) -> std::result::Result<Arc<dyn Connector>, ConnectorError> {
+    fn build(&self, init: ConnectorInit) -> std::result::Result<Arc<dyn Connector>, ConnectorError> {
         Ok(Arc::new(TestConnector {
             sink: init.sink,
             secret: init.secret,
@@ -137,10 +119,7 @@ impl ConnectorFactory for TestFactory {
     }
 }
 
-async fn wait_for<T>(
-    engine: &EngineHandle,
-    f: impl Fn(&Store) -> Option<T> + Send + Clone + 'static,
-) -> T
+async fn wait_for<T>(engine: &EngineHandle, f: impl Fn(&Store) -> Option<T> + Send + Clone + 'static) -> T
 where
     T: Send + 'static,
 {
@@ -163,18 +142,13 @@ async fn sign_in_sync_send_retry_and_backfill() {
     let engine = Engine::start(EngineConfig {
         db_path: dir.path().join("shhh.db"),
         secrets: secrets.clone(),
-        registry: Registry::new().with(TestFactory {
-            sends: sends.clone(),
-        }),
+        registry: Registry::new().with(TestFactory { sends: sends.clone() }),
         encrypt: true,
         autostart: true,
     })
     .await
     .unwrap();
-    assert!(
-        secrets.get(DB_KEY_ID).unwrap().is_some(),
-        "database key generated"
-    );
+    assert!(secrets.get(DB_KEY_ID).unwrap().is_some(), "database key generated");
     let mut changes = engine.subscribe();
 
     let mut flow = engine.login(Channel::Discord, None).unwrap();
@@ -188,10 +162,7 @@ async fn sign_in_sync_send_retry_and_backfill() {
 
     let thread = ThreadId::scoped(&account, "dm1");
     let t = thread.clone();
-    wait_for(&engine, move |s| {
-        s.thread(&t).ok().flatten().filter(|t| t.unread == 1)
-    })
-    .await;
+    wait_for(&engine, move |s| s.thread(&t).ok().flatten().filter(|t| t.unread == 1)).await;
     let got = tokio::time::timeout(Duration::from_secs(5), changes.recv())
         .await
         .unwrap()
@@ -199,10 +170,7 @@ async fn sign_in_sync_send_retry_and_backfill() {
     assert!(got.secrets.is_empty(), "secrets never reach listeners");
     let a = account.clone();
     wait_for(&engine, move |s| {
-        s.account(&a)
-            .ok()
-            .flatten()
-            .filter(|a| a.state == AccountState::Live)
+        s.account(&a).ok().flatten().filter(|a| a.state == AccountState::Live)
     })
     .await;
     let a = account.clone();
@@ -213,19 +181,15 @@ async fn sign_in_sync_send_retry_and_backfill() {
     // First attempt fails transiently, so it stays pending and goes back in the queue.
     let i = id.clone();
     wait_for(&engine, move |s| {
-        s.message(&i)
-            .ok()
-            .flatten()
-            .filter(|m| m.status == MessageStatus::Pending)
+        s.message(&i).ok().flatten().filter(|m| m.status == MessageStatus::Pending)
     })
     .await;
     engine.inner.outbox_wake.notify_one();
     let t = thread.clone();
     let sent = wait_for(&engine, move |s| {
-        s.messages(&t, None, 10).ok().and_then(|m| {
-            m.into_iter()
-                .find(|m| m.from_me && m.status == MessageStatus::Sent)
-        })
+        s.messages(&t, None, 10)
+            .ok()
+            .and_then(|m| m.into_iter().find(|m| m.from_me && m.status == MessageStatus::Sent))
     })
     .await;
     assert!(sent.remote_id.starts_with("sent-"));
@@ -239,12 +203,7 @@ async fn sign_in_sync_send_retry_and_backfill() {
     .await;
     // Backfilled history isn't unread.
     assert_eq!(
-        engine
-            .query({
-                let t = thread.clone();
-                move |s| s.thread(&t).unwrap().unwrap().unread
-            })
-            .await,
+        engine.query({ let t = thread.clone(); move |s| s.thread(&t).unwrap().unwrap().unread }).await,
         0
     );
 
@@ -258,10 +217,7 @@ async fn sign_in_sync_send_retry_and_backfill() {
 fn a_repeated_account_state_in_one_batch_is_dropped() {
     let a = AccountId::new(Channel::Ai, "claude-projects");
     let b = AccountId::new(Channel::Discord, "123");
-    let env = |id: &AccountId, state: AccountState| Envelope {
-        account: id.clone(),
-        event: Event::Account { state },
-    };
+    let env = |id: &AccountId, state: AccountState| Envelope { account: id.clone(), event: Event::Account { state } };
     let mut batch = vec![
         env(&a, AccountState::Connecting),
         env(&b, AccountState::Connecting),

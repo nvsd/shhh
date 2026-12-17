@@ -369,10 +369,7 @@ impl EngineHandle {
     pub async fn ingest(&self, account: &AccountId, events: Vec<Event>) -> Result<()> {
         let batch: Vec<Envelope> = events
             .into_iter()
-            .map(|event| Envelope {
-                account: account.clone(),
-                event,
-            })
+            .map(|event| Envelope { account: account.clone(), event })
             .collect();
         self.write(move |s| match s.apply(&batch) {
             Ok(ch) => (Ok(()), ch),
@@ -659,14 +656,12 @@ impl EngineHandle {
     }
 
     pub async fn set_muted(&self, thread: &ThreadId, muted: bool) -> Result<()> {
-        self.thread_write(thread, move |s, t| s.set_muted(t, muted))
-            .await
+        self.thread_write(thread, move |s, t| s.set_muted(t, muted)).await
     }
 
     /// Archive is local to Shhh for now (the UX spec's default for chat channels).
     pub async fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
-        self.thread_write(thread, move |s, t| s.set_archived(t, archived))
-            .await
+        self.thread_write(thread, move |s, t| s.set_archived(t, archived)).await
     }
 
     pub async fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
@@ -737,9 +732,7 @@ impl LoginFlow {
 fn drop_repeated_states(batch: &mut Vec<Envelope>) {
     let mut last: HashMap<AccountId, AccountState> = HashMap::new();
     batch.retain(|env| match &env.event {
-        Event::Account { state } => {
-            last.insert(env.account.clone(), state.clone()).as_ref() != Some(state)
-        }
+        Event::Account { state } => last.insert(env.account.clone(), state.clone()).as_ref() != Some(state),
         _ => true,
     });
 }

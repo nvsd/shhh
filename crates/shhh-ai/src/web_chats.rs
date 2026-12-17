@@ -88,9 +88,7 @@ impl Default for ChatGptLogin {
 impl Login for ChatGptLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         match input {
-            Some(LoginInput::Cancel) => LoginStep::Failed {
-                reason: "Cancelled".into(),
-            },
+            Some(LoginInput::Cancel) => LoginStep::Failed { reason: "Cancelled".into() },
             Some(LoginInput::Cookies(found)) => {
                 let email = found.get("email").cloned().unwrap_or_default();
                 let name = found.get("name").cloned().unwrap_or_default();
@@ -111,9 +109,7 @@ impl Login for ChatGptLogin {
                     visible: true,
                 }
             }
-            _ => LoginStep::Failed {
-                reason: "Waiting for the sign-in window".into(),
-            },
+            _ => LoginStep::Failed { reason: "Waiting for the sign-in window".into() },
         }
     }
 }
@@ -134,16 +130,11 @@ pub struct ChatGptConnector {
 
 impl ChatGptConnector {
     pub fn new(sink: EventSink) -> Self {
-        ChatGptConnector {
-            sink,
-            web: Mutex::new(None),
-            state: Mutex::default(),
-        }
+        ChatGptConnector { sink, web: Mutex::new(None), state: Mutex::default() }
     }
 
     async fn sync(&self, first: bool) -> Result<(), ConnectorError> {
-        let known =
-            serde_json::to_string(&self.state.lock().await.known).unwrap_or_else(|_| "{}".into());
+        let known = serde_json::to_string(&self.state.lock().await.known).unwrap_or_else(|_| "{}".into());
         let js = SYNC_JS
             .replace("KNOWN", &known)
             .replace("FIRST_RUN", if first { "true" } else { "false" })
@@ -165,14 +156,9 @@ impl ChatGptConnector {
                 }
             }
         };
-        let v: Value = answer
-            .get("result")
-            .and_then(|r| serde_json::from_str(r).ok())
-            .unwrap_or_default();
+        let v: Value = answer.get("result").and_then(|r| serde_json::from_str(r).ok()).unwrap_or_default();
         if v["signed_out"].as_bool() == Some(true) {
-            return Err(ConnectorError::NeedsSignIn(
-                "Sign in to ChatGPT again".into(),
-            ));
+            return Err(ConnectorError::NeedsSignIn("Sign in to ChatGPT again".into()));
         }
         let events = self.apply(&v, first).await;
         for e in events {
@@ -187,12 +173,8 @@ impl ChatGptConnector {
         let mut events = Vec::new();
         let chats = v["chats"].as_object().cloned().unwrap_or_default();
         for item in v["items"].as_array().into_iter().flatten() {
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            let Some(msgs) = chats.get(id).and_then(Value::as_array) else {
-                continue;
-            };
+            let Some(id) = item["id"].as_str() else { continue };
+            let Some(msgs) = chats.get(id).and_then(Value::as_array) else { continue };
             let updated = item["updated"].as_str().unwrap_or_default();
             let historical = first || !st.known.contains_key(id);
             st.known.insert(id.to_owned(), updated.to_owned());
@@ -200,28 +182,15 @@ impl ChatGptConnector {
             events.push(Event::Thread(ThreadUpsert {
                 remote_id: id.to_owned(),
                 kind: ThreadKind::AiChat,
-                title: Some(
-                    item["title"]
-                        .as_str()
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or("ChatGPT chat")
-                        .to_owned(),
-                ),
+                title: Some(item["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("ChatGPT chat").to_owned()),
                 subtitle: Some("ChatGPT".into()),
-                participants: vec![Participant {
-                    remote_id: "chatgpt".into(),
-                    name: "ChatGPT".into(),
-                    handle: None,
-                    is_me: false,
-                }],
+                participants: vec![Participant { remote_id: "chatgpt".into(), name: "ChatGPT".into(), handle: None, is_me: false }],
                 last_activity: Some(last),
                 ..Default::default()
             }));
             let seen = st.messages.entry(id.to_owned()).or_default();
             for m in msgs {
-                let Some(mid) = m["id"].as_str() else {
-                    continue;
-                };
+                let Some(mid) = m["id"].as_str() else { continue };
                 if seen.iter().any(|s| s.remote_id == mid) {
                     continue;
                 }
@@ -255,11 +224,7 @@ impl Connector for ChatGptConnector {
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
         self.sync(true).await?;
-        self.sink
-            .emit(Event::Account {
-                state: AccountState::Live,
-            })
-            .await?;
+        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
         loop {
             tokio::time::sleep(POLL).await;
             self.sync(false).await?;
@@ -274,26 +239,16 @@ impl Connector for ChatGptConnector {
         ))
     }
 
-    async fn backfill(
-        &self,
-        thread: &str,
-        before: Option<&str>,
-        limit: u32,
-    ) -> Result<Backfill, ConnectorError> {
+    async fn backfill(&self, thread: &str, before: Option<&str>, limit: u32) -> Result<Backfill, ConnectorError> {
         let st = self.state.lock().await;
         let all = st.messages.get(thread).cloned().unwrap_or_default();
-        let end = before
-            .and_then(|b| all.iter().position(|m| m.remote_id == b))
-            .unwrap_or(all.len());
+        let end = before.and_then(|b| all.iter().position(|m| m.remote_id == b)).unwrap_or(all.len());
         let start = end.saturating_sub(limit as usize);
         let messages = all[start..end].iter().cloned().map(|mut m| {
             m.historical = true;
             m
         });
-        Ok(Backfill {
-            messages: messages.collect(),
-            more: start > 0,
-        })
+        Ok(Backfill { messages: messages.collect(), more: start > 0 })
     }
 }
 
@@ -336,16 +291,7 @@ mod tests {
                              {"id": "m3", "me": false, "text": "Here's day one.", "t": 3.0}]}
         });
         let ev = c.apply(&v2, false).await;
-        let msgs: Vec<_> = ev
-            .iter()
-            .filter_map(|e| {
-                if let Event::Message(m) = e {
-                    Some(m)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let msgs: Vec<_> = ev.iter().filter_map(|e| if let Event::Message(m) = e { Some(m) } else { None }).collect();
         assert_eq!(msgs.len(), 1);
         assert!(!msgs[0].historical);
         let b = c.backfill("c1", Some("m3"), 10).await.unwrap();
@@ -354,10 +300,7 @@ mod tests {
 
     #[test]
     fn the_sync_script_is_filled_in() {
-        let js = SYNC_JS
-            .replace("KNOWN", "{}")
-            .replace("FIRST_RUN", "true")
-            .replace("FIRST", "40");
+        let js = SYNC_JS.replace("KNOWN", "{}").replace("FIRST_RUN", "true").replace("FIRST", "40");
         assert!(js.ends_with("})({}, true)"));
         assert!(js.contains("slice(0, first ? 40 : 20)"));
     }

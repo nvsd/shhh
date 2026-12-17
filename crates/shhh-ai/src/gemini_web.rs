@@ -113,11 +113,7 @@ impl GeminiWebClient {
         let base_url = secret
             .base_url
             .clone()
-            .or_else(|| {
-                std::env::var("SHHH_GEMINI_WEB_BASE")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
+            .or_else(|| std::env::var("SHHH_GEMINI_WEB_BASE").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| DEFAULT_GEMINI_BASE.to_owned())
             .trim_end_matches('/')
             .to_owned();
@@ -209,34 +205,28 @@ impl GeminiWebClient {
         for attempt in 0..2 {
             let tok = self.session_tokens(attempt > 0).await?;
             let reqid = self.next_req_id();
-            let mut qs = format!("rpcids={rpc_id}&source-path=%2Fapp&hl=en&_reqid={reqid}&rt=c");
+            let mut qs = format!(
+                "rpcids={rpc_id}&source-path=%2Fapp&hl=en&_reqid={reqid}&rt=c"
+            );
             if let Some(bl) = tok.bl.as_deref() {
                 qs.push_str("&bl=");
-                qs.push_str(
-                    &url::form_urlencoded::byte_serialize(bl.as_bytes()).collect::<String>(),
-                );
+                qs.push_str(&url::form_urlencoded::byte_serialize(bl.as_bytes()).collect::<String>());
             }
             if let Some(fsid) = tok.fsid.as_deref() {
                 qs.push_str("&f.sid=");
-                qs.push_str(
-                    &url::form_urlencoded::byte_serialize(fsid.as_bytes()).collect::<String>(),
-                );
+                qs.push_str(&url::form_urlencoded::byte_serialize(fsid.as_bytes()).collect::<String>());
             }
             let url = format!("{}/_/BardChatUi/data/batchexecute?{qs}", self.base_url);
             let inner_payload = serde_json::to_string(payload).map_err(ConnectorError::fatal)?;
-            let f_req =
-                serde_json::to_string(&json!([[[rpc_id, inner_payload, Value::Null, "generic"]]]))
-                    .map_err(ConnectorError::fatal)?;
+            let f_req = serde_json::to_string(&json!([[[rpc_id, inner_payload, Value::Null, "generic"]]]))
+                .map_err(ConnectorError::fatal)?;
 
             let form = form_encode(&[("f.req", &f_req), ("at", &tok.at)]);
             let resp = self
                 .with_common_headers(
                     self.http
                         .post(&url)
-                        .header(
-                            "Content-Type",
-                            "application/x-www-form-urlencoded;charset=UTF-8",
-                        )
+                        .header("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
                         .body(form),
                 )
                 .send()
@@ -245,16 +235,13 @@ impl GeminiWebClient {
 
             let status = resp.status();
             let body = resp.text().await.map_err(ConnectorError::transient)?;
-            if (status == reqwest::StatusCode::BAD_REQUEST
-                || status == reqwest::StatusCode::UNAUTHORIZED)
+            if (status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED)
                 && attempt == 0
             {
                 *self.session.lock().await = None;
                 continue;
             }
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
                 return Err(ConnectorError::NeedsSignIn(
                     "Gemini session expired. Sign in to Google again.".into(),
                 ));
@@ -273,10 +260,7 @@ impl GeminiWebClient {
     }
 
     /// Lists recent conversations via `MaZiqc`.
-    pub async fn list_conversations(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<GeminiConversation>, ConnectorError> {
+    pub async fn list_conversations(&self, limit: u32) -> Result<Vec<GeminiConversation>, ConnectorError> {
         let payload = json!([limit.clamp(1, 100), Value::Null, [0, Value::Null, 1]]);
         let inner = self.batch_execute("MaZiqc", &payload).await?;
         Ok(parse_conversation_list(&inner))
@@ -288,19 +272,9 @@ impl GeminiWebClient {
         conversation_id: &str,
         limit: u32,
     ) -> Result<Vec<GeminiTurn>, ConnectorError> {
-        let cid = canonical_id(conversation_id).ok_or_else(|| {
-            ConnectorError::fatal(format!("Invalid Gemini conversation id: {conversation_id}"))
-        })?;
-        let payload = json!([
-            format!("c_{cid}"),
-            limit.clamp(1, 100),
-            Value::Null,
-            1,
-            [0],
-            [4],
-            Value::Null,
-            1
-        ]);
+        let cid = canonical_id(conversation_id)
+            .ok_or_else(|| ConnectorError::fatal(format!("Invalid Gemini conversation id: {conversation_id}")))?;
+        let payload = json!([format!("c_{cid}"), limit.clamp(1, 100), Value::Null, 1, [0], [4], Value::Null, 1]);
         let inner = self.batch_execute("hNvQHb", &payload).await?;
         Ok(parse_turns(&inner))
     }
@@ -319,15 +293,11 @@ impl GeminiWebClient {
             let mut qs = format!("hl=en&_reqid={reqid}&rt=c");
             if let Some(bl) = tok.bl.as_deref() {
                 qs.push_str("&bl=");
-                qs.push_str(
-                    &url::form_urlencoded::byte_serialize(bl.as_bytes()).collect::<String>(),
-                );
+                qs.push_str(&url::form_urlencoded::byte_serialize(bl.as_bytes()).collect::<String>());
             }
             if let Some(fsid) = tok.fsid.as_deref() {
                 qs.push_str("&f.sid=");
-                qs.push_str(
-                    &url::form_urlencoded::byte_serialize(fsid.as_bytes()).collect::<String>(),
-                );
+                qs.push_str(&url::form_urlencoded::byte_serialize(fsid.as_bytes()).collect::<String>());
             }
             let url = format!(
                 "{}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?{qs}",
@@ -341,28 +311,9 @@ impl GeminiWebClient {
             let meta_rid = rid.unwrap_or_default();
             let meta_rcid = rcid.unwrap_or_default();
             let inner_req = json!([
-                [
-                    prompt,
-                    0,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    0
-                ],
+                [prompt, 0, Value::Null, Value::Null, Value::Null, Value::Null, 0],
                 ["en"],
-                [
-                    meta_cid,
-                    meta_rid,
-                    meta_rcid,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    ""
-                ]
+                [meta_cid, meta_rid, meta_rcid, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, ""]
             ]);
             let inner_str = serde_json::to_string(&inner_req).map_err(ConnectorError::fatal)?;
             let f_req = serde_json::to_string(&json!([Value::Null, inner_str]))
@@ -373,10 +324,7 @@ impl GeminiWebClient {
                 .with_common_headers(
                     self.http
                         .post(&url)
-                        .header(
-                            "Content-Type",
-                            "application/x-www-form-urlencoded;charset=UTF-8",
-                        )
+                        .header("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
                         .body(form),
                 )
                 .send()
@@ -385,16 +333,13 @@ impl GeminiWebClient {
 
             let status = resp.status();
             let body = resp.text().await.map_err(ConnectorError::transient)?;
-            if (status == reqwest::StatusCode::BAD_REQUEST
-                || status == reqwest::StatusCode::UNAUTHORIZED)
+            if (status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED)
                 && attempt == 0
             {
                 *self.session.lock().await = None;
                 continue;
             }
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
                 return Err(ConnectorError::NeedsSignIn(
                     "Gemini session expired. Sign in to Google again.".into(),
                 ));
@@ -430,11 +375,7 @@ pub fn extract_wiz_value(html: &str, key: &str) -> Option<String> {
     let rest = &html[start..];
     let end = rest.find('"')?;
     let val = &rest[..end];
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_owned())
-    }
+    if val.is_empty() { None } else { Some(val.to_owned()) }
 }
 
 /// Normalizes a Gemini conversation id (`c_<hex>` or `<hex>`) into canonical lowercase `<hex>`.
@@ -460,9 +401,7 @@ pub fn parse_batchexecute(text: &str, rpc_id: &str) -> Result<Value, ConnectorEr
             continue;
         };
         for entry in outer {
-            let Some(arr) = entry.as_array() else {
-                continue;
-            };
+            let Some(arr) = entry.as_array() else { continue };
             if arr.first().and_then(Value::as_str) != Some("wrb.fr") {
                 continue;
             }
@@ -470,18 +409,13 @@ pub fn parse_batchexecute(text: &str, rpc_id: &str) -> Result<Value, ConnectorEr
                 continue;
             }
             if let Some(inner_str) = arr.get(2).and_then(Value::as_str) {
-                return serde_json::from_str(inner_str).map_err(|e| {
-                    ConnectorError::fatal(format!("Malformed {rpc_id} payload: {e}"))
-                });
+                return serde_json::from_str(inner_str)
+                    .map_err(|e| ConnectorError::fatal(format!("Malformed {rpc_id} payload: {e}")));
             }
-            return Err(ConnectorError::fatal(format!(
-                "Empty {rpc_id} response from Gemini"
-            )));
+            return Err(ConnectorError::fatal(format!("Empty {rpc_id} response from Gemini")));
         }
     }
-    Err(ConnectorError::fatal(format!(
-        "No {rpc_id} frame in Gemini response"
-    )))
+    Err(ConnectorError::fatal(format!("No {rpc_id} frame in Gemini response")))
 }
 
 fn parse_gemini_time(v: Option<&Value>) -> Option<u64> {
@@ -510,11 +444,7 @@ pub fn parse_conversation_list(inner: &Value) -> Vec<GeminiConversation> {
             .unwrap_or("Gemini chat")
             .to_owned();
         let updated_at = parse_gemini_time(arr.get(5));
-        out.push(GeminiConversation {
-            id,
-            title,
-            updated_at,
-        });
+        out.push(GeminiConversation { id, title, updated_at });
     }
     out
 }
@@ -550,10 +480,7 @@ pub fn parse_turns(inner: &Value) -> Vec<GeminiTurn> {
             let chosen = answer.get(3).and_then(Value::as_str);
             let picked = cands.and_then(|cs| {
                 chosen
-                    .and_then(|id| {
-                        cs.iter()
-                            .find(|c| c.get(0).and_then(Value::as_str) == Some(id))
-                    })
+                    .and_then(|id| cs.iter().find(|c| c.get(0).and_then(Value::as_str) == Some(id)))
                     .or_else(|| cs.first())
             });
             if let Some(c) = picked {
@@ -597,9 +524,7 @@ pub fn parse_stream_generate(text: &str) -> Result<GeneratedReply, ConnectorErro
             continue;
         };
         for entry in outer {
-            let Some(arr) = entry.as_array() else {
-                continue;
-            };
+            let Some(arr) = entry.as_array() else { continue };
             if arr.first().and_then(Value::as_str) != Some("wrb.fr") {
                 continue;
             }
@@ -801,17 +726,9 @@ impl Connector for GeminiWebConnector {
     }
 
     async fn run(self: Arc<Self>, _cursor: Option<String>) -> Result<(), ConnectorError> {
-        self.sink
-            .emit(Event::Account {
-                state: AccountState::Connecting,
-            })
-            .await?;
+        self.sink.emit(Event::Account { state: AccountState::Connecting }).await?;
         self.sync_once(true).await?;
-        self.sink
-            .emit(Event::Account {
-                state: AccountState::Live,
-            })
-            .await?;
+        self.sink.emit(Event::Account { state: AccountState::Live }).await?;
 
         loop {
             let _ = tokio::time::timeout(POLL_IDLE, self.wake.notified()).await;
@@ -912,10 +829,7 @@ impl Connector for GeminiWebConnector {
         for t in &turns {
             messages.extend(turn_to_upserts(thread, t, true));
         }
-        Ok(Backfill {
-            messages,
-            more: false,
-        })
+        Ok(Backfill { messages, more: false })
     }
 }
 
@@ -930,9 +844,7 @@ impl Default for GeminiWebLogin {
     fn default() -> Self {
         Self {
             asked: false,
-            base_url: std::env::var("SHHH_GEMINI_WEB_BASE")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            base_url: std::env::var("SHHH_GEMINI_WEB_BASE").ok().filter(|s| !s.is_empty()),
         }
     }
 }
@@ -950,9 +862,7 @@ impl GeminiWebLogin {
 impl Login for GeminiWebLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         match input {
-            Some(LoginInput::Cancel) => LoginStep::Failed {
-                reason: "Cancelled".into(),
-            },
+            Some(LoginInput::Cancel) => LoginStep::Failed { reason: "Cancelled".into() },
             Some(LoginInput::Cookies(map)) if self.asked => {
                 let psid = map
                     .get("__Secure-1PSID")
@@ -960,21 +870,13 @@ impl Login for GeminiWebLogin {
                     .filter(|s| !s.is_empty());
                 let Some(psid) = psid else {
                     return LoginStep::Failed {
-                        reason:
-                            "Google sign-in didn't return a Gemini session cookie (__Secure-1PSID)."
-                                .into(),
+                        reason: "Google sign-in didn't return a Gemini session cookie (__Secure-1PSID).".into(),
                     };
                 };
                 let secret = GeminiWebSecret {
                     psid,
-                    psidts: map
-                        .get("__Secure-1PSIDTS")
-                        .cloned()
-                        .filter(|s| !s.is_empty()),
-                    psidcc: map
-                        .get("__Secure-1PSIDCC")
-                        .cloned()
-                        .filter(|s| !s.is_empty()),
+                    psidts: map.get("__Secure-1PSIDTS").cloned().filter(|s| !s.is_empty()),
+                    psidcc: map.get("__Secure-1PSIDCC").cloned().filter(|s| !s.is_empty()),
                     base_url: self.base_url.clone(),
                 };
                 let client = GeminiWebClient::new(crate::providers::http(), secret.clone());
@@ -987,9 +889,7 @@ impl Login for GeminiWebLogin {
                         secret: serde_json::to_vec(&crate::AiSecret::gemini_web(secret))
                             .unwrap_or_default(),
                     }),
-                    Err(e) => LoginStep::Failed {
-                        reason: e.to_string(),
-                    },
+                    Err(e) => LoginStep::Failed { reason: e.to_string() },
                 }
             }
             _ => {
@@ -1031,18 +931,9 @@ mod unit_tests {
     #[test]
     fn extracts_wiz_tokens_from_html() {
         let html = r#"window.WIZ_global_data = {"SNlM0e":"AJvZy_test_at","cfb2h":"boq_assistant_20261216","FdrFJe":"-123456789"};"#;
-        assert_eq!(
-            extract_wiz_value(html, "SNlM0e").as_deref(),
-            Some("AJvZy_test_at")
-        );
-        assert_eq!(
-            extract_wiz_value(html, "cfb2h").as_deref(),
-            Some("boq_assistant_20261216")
-        );
-        assert_eq!(
-            extract_wiz_value(html, "FdrFJe").as_deref(),
-            Some("-123456789")
-        );
+        assert_eq!(extract_wiz_value(html, "SNlM0e").as_deref(), Some("AJvZy_test_at"));
+        assert_eq!(extract_wiz_value(html, "cfb2h").as_deref(), Some("boq_assistant_20261216"));
+        assert_eq!(extract_wiz_value(html, "FdrFJe").as_deref(), Some("-123456789"));
     }
 
     #[test]
@@ -1050,20 +941,10 @@ mod unit_tests {
         let inner_list = serde_json::to_string(&json!([
             Value::Null,
             Value::Null,
-            [[
-                "c_0123456789abcdef",
-                "Ultra plan test",
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                [1792164349, 0]
-            ]]
+            [["c_0123456789abcdef", "Ultra plan test", Value::Null, Value::Null, Value::Null, [1792164349, 0]]]
         ]))
         .unwrap();
-        let raw_list = format!(
-            ")]}}'\n\n123\n{}\n",
-            json!([["wrb.fr", "MaZiqc", inner_list]])
-        );
+        let raw_list = format!(")]}}'\n\n123\n{}\n", json!([["wrb.fr", "MaZiqc", inner_list]]));
         let parsed = parse_batchexecute(&raw_list, "MaZiqc").unwrap();
         let convos = parse_conversation_list(&parsed);
         assert_eq!(convos.len(), 1);
@@ -1071,23 +952,19 @@ mod unit_tests {
         assert_eq!(convos[0].title, "Ultra plan test");
         assert_eq!(convos[0].updated_at, Some(1_792_164_349));
 
-        let inner_turns = serde_json::to_string(&json!([[[
-            ["c_0123456789abcdef", "r_001"],
-            Value::Null,
-            [["Hello Gemini"]],
+        let inner_turns = serde_json::to_string(&json!([
             [
-                [["rc_001", ["Hi from Ultra!"]]],
-                Value::Null,
-                Value::Null,
-                "rc_001"
-            ],
-            [1792164349, 0]
-        ]]]))
+                [
+                    ["c_0123456789abcdef", "r_001"],
+                    Value::Null,
+                    [["Hello Gemini"]],
+                    [[["rc_001", ["Hi from Ultra!"]]], Value::Null, Value::Null, "rc_001"],
+                    [1792164349, 0]
+                ]
+            ]
+        ]))
         .unwrap();
-        let raw_turns = format!(
-            ")]}}'\n\n123\n{}\n",
-            json!([["wrb.fr", "hNvQHb", inner_turns]])
-        );
+        let raw_turns = format!(")]}}'\n\n123\n{}\n", json!([["wrb.fr", "hNvQHb", inner_turns]]));
         let parsed_turns = parse_batchexecute(&raw_turns, "hNvQHb").unwrap();
         let turns = parse_turns(&parsed_turns);
         assert_eq!(turns.len(), 1);

@@ -45,7 +45,11 @@ pub async fn sign_in(
     use shhh_auth::client::{Client, Cookies};
     use std::time::Instant;
     let dir = data_dir.to_path_buf();
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| url.to_owned());
+    let names: Vec<&str> = cookies.iter().map(|c| c.name.as_str()).collect();
+    tracing::info!(%host, ?names, "browser sign-in: looking for a session");
     let Some(client) = tokio::task::spawn_blocking(move || Client::connect(&dir)).await.ok().flatten() else {
+        tracing::warn!("browser sign-in: shhh-auth isn't available; using the built-in window");
         return Ok(Outcome::Unavailable);
     };
     let wanted = wanted(cookies);
@@ -54,8 +58,12 @@ pub async fn sign_in(
     };
     let mut problem = None;
     match look(client.clone(), wanted.clone()).await? {
-        Cookies::Found { browser, cookies } => return Ok(Outcome::Found { browser, cookies: cookies.0 }),
+        Cookies::Found { browser, cookies } => {
+            tracing::info!(%host, %browser, "browser sign-in: found a session");
+            return Ok(Outcome::Found { browser, cookies: cookies.0 });
+        }
         Cookies::Missing { default_browser, problem: p } => {
+            tracing::info!(%host, ?default_browser, problem = ?p, "browser sign-in: not signed in yet; opening the page");
             problem = p.or(problem);
             crate::oauth::open_in_browser(url);
             opened(default_browser);
@@ -65,11 +73,19 @@ pub async fn sign_in(
     while Instant::now() < until {
         tokio::time::sleep(POLL).await;
         match look(client.clone(), wanted.clone()).await? {
-            Cookies::Found { browser, cookies } => return Ok(Outcome::Found { browser, cookies: cookies.0 }),
-            Cookies::Missing { problem: p, .. } => problem = p.or(problem),
+            Cookies::Found { browser, cookies } => {
+                tracing::info!(%host, %browser, "browser sign-in: found a session");
+                return Ok(Outcome::Found { browser, cookies: cookies.0 });
+            }
+            Cookies::Missing { problem: p, .. } => {
+                if p.is_some() && p != problem {
+                    tracing::warn!(%host, problem = ?p, "browser sign-in: can't read a browser");
+                }
+                problem = p.or(problem);
+            }
         }
     }
-    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| url.to_owned());
+    tracing::warn!(%host, ?problem, "browser sign-in: gave up waiting");
     Err(match problem {
         Some(p) => format!("Didn't see you signed in to {host} in your browser ({p})."),
         None => format!("Didn't see you signed in to {host} in your browser. Sign in there, then try again."),

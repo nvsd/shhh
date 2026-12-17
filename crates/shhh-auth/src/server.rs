@@ -134,7 +134,19 @@ fn delete(key: &str) -> Result<(), String> {
 
 pub fn answer(req: Request) -> Reply {
     match req {
-        Request::Hello => Reply { version: Some(PROTOCOL_VERSION), pid: Some(std::process::id()), ..Reply::ok() },
+        Request::Hello => Reply {
+            version: Some(PROTOCOL_VERSION),
+            pid: Some(std::process::id()),
+            build: Some(crate::BUILD.to_owned()),
+            ..Reply::ok()
+        },
+        Request::Quit => {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::process::exit(0);
+            });
+            Reply::ok()
+        }
         Request::Get { key } => match get(&key) {
             Ok(v) => Reply { value: v, ..Reply::ok() },
             Err(e) => Reply::err(e),
@@ -145,6 +157,7 @@ pub fn answer(req: Request) -> Reply {
         },
         Request::Delete { key } => delete(&key).map_or_else(Reply::err, |()| Reply::ok()),
         Request::Cookies { wanted } => match browsers::find(&wanted) {
+            // (Logged by the app, which owns the log file; never the values.)
             Ok(Some(f)) => Reply { cookies: Some(f.cookies), browser: Some(f.browser), ..Reply::ok() },
             Ok(None) => Reply { browser: browsers::default_browser(), ..Reply::ok() },
             Err(e) => Reply { browser: browsers::default_browser(), ..Reply::err(e) },

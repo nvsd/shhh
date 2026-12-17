@@ -24,6 +24,8 @@ pub enum Request {
     Delete { key: String },
     /// Looks for these cookies in the browsers on this computer, the default browser first.
     Cookies { wanted: Vec<Wanted> },
+    /// Exit (a newer app wants a newer keeper).
+    Quit,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -45,6 +47,9 @@ pub struct Reply {
     pub version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// `hello`: the keeper's [`crate::BUILD`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 impl std::fmt::Debug for Reply {

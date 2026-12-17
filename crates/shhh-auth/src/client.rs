@@ -54,8 +54,11 @@ impl Client {
     /// it can't be reached or started.
     pub fn connect(data_dir: &Path) -> Option<Client> {
         let c = Client { socket: data_dir.join(SOCKET) };
-        if c.hello().is_ok() {
-            return Some(c);
+        match c.hello_full() {
+            Ok(r) if r.build.as_deref() == Some(crate::BUILD) => return Some(c),
+            // A keeper built from other code (an older Shhh): replace it.
+            Ok(r) => c.retire(r.pid),
+            Err(_) => {}
         }
         let bin = locate()?;
         let _ = std::fs::create_dir_all(data_dir);
@@ -100,6 +103,32 @@ impl Client {
     fn ok(&self, req: &Request) -> Result<Reply, String> {
         let r = self.call(req, Duration::from_secs(60))?;
         if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "shhh-auth refused".into())) }
+    }
+
+    fn hello_full(&self) -> Result<Reply, String> {
+        self.call(&Request::Hello, Duration::from_secs(2))
+    }
+
+    /// Asks a keeper to exit, and makes sure it did (an old one doesn't know `quit`).
+    fn retire(&self, pid: Option<u32>) {
+        let _ = self.call(&Request::Quit, Duration::from_secs(2));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            if UnixStream::connect(&self.socket).is_err() {
+                return;
+            }
+        }
+        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0) {
+            // SAFETY: plain signal to a process id the keeper reported for itself.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    /// The keeper's build id.
+    pub fn build(&self) -> Option<String> {
+        self.hello_full().ok().and_then(|r| r.build)
     }
 
     /// The keeper's protocol version.

@@ -1212,7 +1212,18 @@ impl State {
                     }
                     L::Confirming { who } => Some(Connect::Waiting { who }),
                     L::WebSignIn { url, .. } => Some(Connect::Waiting {
-                        who: if url.contains("chatgpt.com") { "ChatGPT".into() } else { "Google".into() },
+                        who: if url.contains("chatgpt.com") {
+                            "ChatGPT"
+                        } else if url.contains("claude.ai") {
+                            "Claude"
+                        } else if url.contains("gemini.google") {
+                            "Gemini"
+                        } else if url.contains("messages.google") {
+                            "Google Messages"
+                        } else {
+                            "Google"
+                        }
+                        .into(),
                     }),
                     L::ConfirmEmoji { emoji } => Some(Connect::Emoji { emoji }),
                     L::AskSecret { label, hint, url } => {

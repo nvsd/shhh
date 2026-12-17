@@ -325,3 +325,43 @@ pub async fn proxy_to_app() -> Option<Result<(), String>> {
 pub async fn proxy_to_app() -> Option<Result<(), String>> {
     None
 }
+
+/// Calls one tool in the running app (over `mcp.sock`), so a CLI change lands in the app's own
+/// engine instead of a second one the app would overwrite. `None`: the app isn't running.
+#[cfg(unix)]
+pub async fn call_app(tool: &str, args: Value) -> Option<Result<Value, String>> {
+    let stream = tokio::net::UnixStream::connect(socket_path()).await.ok()?;
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "shhh-cli", "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}}),
+    ];
+    for r in reqs {
+        if w.write_all(format!("{r}\n").as_bytes()).await.is_err() {
+            return Some(Err("the app closed the connection".into()));
+        }
+    }
+    let answer = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if v["id"] != 2 {
+                continue;
+            }
+            let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+            return if v["result"]["isError"] == true || v.get("error").is_some() {
+                Err(if text.is_empty() { v["error"]["message"].as_str().unwrap_or("the app refused").to_owned() } else { text })
+            } else {
+                Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+            };
+        }
+        Err("the app didn't answer".to_owned())
+    };
+    Some(tokio::time::timeout(Duration::from_secs(60), answer).await.unwrap_or_else(|_| Err("the app didn't answer in time".into())))
+}
+
+#[cfg(not(unix))]
+pub async fn call_app(_tool: &str, _args: Value) -> Option<Result<Value, String>> {
+    None
+}

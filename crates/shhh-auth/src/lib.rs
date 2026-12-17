@@ -35,5 +35,8 @@ pub const KEYCHAIN_SERVICE: &str = "app.shhh";
 pub const VAULT_SERVICE: &str = "app.shhh.keeper";
 pub const VAULT_ACCOUNT: &str = "saved-logins";
 
+/// This build of the keeper's code; an app restarts a keeper whose build differs.
+pub const BUILD: &str = env!("SHHH_AUTH_BUILD");
+
 /// What `hello` reports, so an app can tell an old keeper from a new one.
 pub const PROTOCOL_VERSION: u32 = 1;

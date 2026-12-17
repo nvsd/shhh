@@ -4,6 +4,7 @@ description = "Shhh's sign-in keeper: a small long-lived process that owns saved
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "shhh-auth"

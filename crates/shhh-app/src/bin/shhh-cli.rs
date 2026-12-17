@@ -127,6 +127,20 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
             std::process::exit(0);
         }
     }
+    // Removing while the app is open goes through the app, or the app would keep (and save
+    // again) the account it is running.
+    if cmd == "remove" && let Some(account) = args.iter().find(|a| !a.starts_with("--")).cloned() {
+        let delete = args.iter().any(|a| a == "--delete-data");
+        if let Some(r) = mcp::call_app("remove_account", serde_json::json!({"account": account, "delete_data": delete})).await {
+            let v = r?;
+            if json {
+                println!("{v}");
+            } else {
+                println!("Removed {account} in the open app.");
+            }
+            return Ok(());
+        }
+    }
     shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.
     let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");

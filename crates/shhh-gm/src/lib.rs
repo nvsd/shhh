@@ -79,6 +79,7 @@ impl ConnectorFactory for GmFactory {
 pub struct GmLogin {
     helper: Option<(Helper, tokio::sync::mpsc::Receiver<HelperEvent>)>,
     cookies: BTreeMap<String, String>,
+    profile: Option<String>,
     waiting_for_emoji: bool,
     started: bool,
 }
@@ -126,6 +127,9 @@ impl Login for GmLogin {
                 LoginStep::Failed { reason: "Cancelled".into() }
             }
             Some(LoginInput::Cookies(mut c)) => {
+                if let Some(p) = c.remove("__shhh_profile").filter(|s| !s.is_empty()) {
+                    self.profile = Some(p);
+                }
                 let botguard = c.remove("botguard_token");
                 if self.cookies.is_empty() {
                     let missing: Vec<String> = wanted_cookies()
@@ -155,7 +159,12 @@ impl Login for GmLogin {
                     }
                 }
                 match (result, session) {
-                    (Ok(v), Some(session)) => {
+                    (Ok(v), Some(mut session)) => {
+                        if let Some(p) = &self.profile
+                            && let Some(obj) = session.as_object_mut()
+                        {
+                            obj.insert("shhh_profile".into(), Value::String(p.clone()));
+                        }
                         let email = v["email"].as_str().unwrap_or_default().to_lowercase();
                         LoginStep::Done(NewAccount {
                             channel: Channel::GoogleMessages,
@@ -362,7 +371,18 @@ impl GmConnector {
     /// session) and patches `self.session["cookies"]` so rotated `__Secure-1PSIDTS` / `OSID`
     /// cookies never bounce Google Messages out on reconnect.
     async fn refresh_cookies(&self) -> bool {
-        let mut w = match shhh_sync::web_window::WebWindow::open() {
+        let profile = self
+            .session
+            .lock()
+            .unwrap()
+            .get("shhh_profile")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let opened = match profile.as_deref() {
+            Some(p) => shhh_sync::web_window::WebWindow::open_profile(p),
+            None => shhh_sync::web_window::WebWindow::open(),
+        };
+        let mut w = match opened {
             Ok(w) => w,
             Err(e) => {
                 tracing::warn!(error = %e, "google messages silent cookie refresh: couldn't open shhh-web");

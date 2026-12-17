@@ -57,6 +57,9 @@ pub struct GeminiWebSecret {
     /// (used whenever macOS blocks reading Chrome's cookies).
     #[serde(default)]
     pub web_window: bool,
+    /// Isolated `shhh-web` profile name for multi-account cookie separation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
 }
@@ -150,7 +153,11 @@ impl GeminiWebClient {
                 let mut guard = self.web.lock().await;
                 let fresh = guard.is_none();
                 if fresh {
-                    let w = shhh_sync::web_window::WebWindow::open().map_err(ConnectorError::Fatal)?;
+                    let w = match self.secret.profile.as_deref() {
+                        Some(p) => shhh_sync::web_window::WebWindow::open_profile(p),
+                        None => shhh_sync::web_window::WebWindow::open(),
+                    }
+                    .map_err(ConnectorError::Fatal)?;
                     *guard = Some(w);
                 }
                 let w = guard.as_mut().expect("opened");
@@ -1075,8 +1082,10 @@ impl Login for GeminiWebLogin {
                         None => ACCOUNT_WHO.into(),
                     };
                     let handle = email.unwrap_or_else(|| "gemini.google.com".into());
+                    let profile = map.get("__shhh_profile").cloned().filter(|s| !s.is_empty());
                     let secret = GeminiWebSecret {
                         web_window: true,
+                        profile,
                         base_url: self.base_url.clone(),
                         ..Default::default()
                     };
@@ -1098,9 +1107,10 @@ impl Login for GeminiWebLogin {
                         reason: "Google sign-in didn't return a Gemini session cookie (__Secure-1PSID).".into(),
                     };
                 };
+                let profile = map.get("__shhh_profile").cloned().filter(|s| !s.is_empty());
                 let cookies: std::collections::BTreeMap<String, String> = map
                     .iter()
-                    .filter(|(_, v)| !v.trim().is_empty())
+                    .filter(|(k, v)| k.as_str() != "__shhh_profile" && !v.trim().is_empty())
                     .map(|(k, v)| (k.clone(), v.trim().to_owned()))
                     .collect();
                 let secret = GeminiWebSecret {
@@ -1110,6 +1120,7 @@ impl Login for GeminiWebLogin {
                     cookies,
                     web_window: false,
                     base_url: self.base_url.clone(),
+                    profile,
                 };
                 let client = GeminiWebClient::new(crate::providers::http(), secret.clone());
                 match client.probe().await {

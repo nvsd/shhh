@@ -38,6 +38,9 @@ use crate::rest::Rest;
 pub struct DiscordSecret {
     pub token: String,
     pub user_id: String,
+    /// Isolated `shhh-web` profile name for multi-account cookie/storage separation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 impl std::fmt::Debug for DiscordSecret {
@@ -148,7 +151,7 @@ impl DiscordLogin {
         DiscordLogin { endpoints, progress: None, task: None, qr, asked: false }
     }
 
-    async fn finish(&self, token: String, id: String, username: String, global_name: String) -> LoginStep {
+    async fn finish(&self, token: String, id: String, username: String, global_name: String, profile: Option<String>) -> LoginStep {
         let (id, username, label) = if !id.is_empty() && !username.is_empty() {
             let label = if global_name.is_empty() { username.clone() } else { global_name };
             (id, username, label)
@@ -164,7 +167,7 @@ impl DiscordLogin {
                 Err(e) => return LoginStep::Failed { reason: format!("Discord didn't accept the sign-in: {e}") },
             }
         };
-        let secret = serde_json::to_vec(&DiscordSecret { token, user_id: id.clone() }).unwrap_or_default();
+        let secret = serde_json::to_vec(&DiscordSecret { token, user_id: id.clone(), profile }).unwrap_or_default();
         LoginStep::Done(NewAccount {
             channel: Channel::Discord,
             who: id,
@@ -207,13 +210,14 @@ impl Login for DiscordLogin {
                 let id = found.get("id").cloned().unwrap_or_default();
                 let username = found.get("username").cloned().unwrap_or_default();
                 let global_name = found.get("global_name").cloned().unwrap_or_default();
+                let profile = found.get("__shhh_profile").cloned().filter(|s| !s.is_empty());
                 tracing::info!(
                     token_len = token.len(),
                     has_dots = token.matches('.').count(),
                     has_user = !id.is_empty(),
                     "discord web sign-in: got a token"
                 );
-                return self.finish(token, id, username, global_name).await;
+                return self.finish(token, id, username, global_name, profile).await;
             }
             if !self.asked {
                 self.asked = true;
@@ -242,7 +246,7 @@ impl Login for DiscordLogin {
                 hint: "Open Discord on your phone, go to Settings, tap Scan QR Code, and point it here.".into(),
             },
             Some(Progress::Scanned { username, .. }) => LoginStep::Confirming { who: username },
-            Some(Progress::Token { token, id, username }) => self.finish(token, id, username, String::new()).await,
+            Some(Progress::Token { token, id, username }) => self.finish(token, id, username, String::new(), None).await,
             Some(Progress::Failed(reason)) => LoginStep::Failed { reason },
             None => LoginStep::Failed { reason: "The sign-in stopped.".into() },
         }
@@ -334,6 +338,7 @@ impl DiscordConnector {
         let secret = serde_json::to_vec(&DiscordSecret {
             token: new_tok,
             user_id: self.secret.user_id.clone(),
+            profile: self.secret.profile.clone(),
         })
         .unwrap_or_default();
         if !secret.is_empty() {
@@ -428,8 +433,11 @@ impl DiscordConnector {
             let answer = {
                 let mut guard = self.web.lock().await;
                 if guard.is_none() {
-                    let mut w = shhh_sync::web_window::WebWindow::open()
-                        .map_err(|e| ConnectorError::Transient(format!("Discord: {e}")))?;
+                    let mut w = match self.secret.profile.as_deref() {
+                        Some(p) => shhh_sync::web_window::WebWindow::open_profile(p),
+                        None => shhh_sync::web_window::WebWindow::open(),
+                    }
+                    .map_err(|e| ConnectorError::Transient(format!("Discord: {e}")))?;
                     let init_js = r#"new Promise(resolve => {
                         const check = () => {
                             if (location.hostname === "discord.com") { resolve({ ready: "1" }); return; }

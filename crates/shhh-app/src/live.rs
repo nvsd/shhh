@@ -540,7 +540,7 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
     let _busy = SigningIn::start();
     let mut answer: Option<LoginInput> = None;
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
-    let mut web: Option<shhh_sync::web_window::WebWindow> = None;
+    let mut web: Option<(shhh_sync::web_window::WebWindow, String)> = None;
     // A session picked up from the person's browser, set in the window if a later step needs it.
     let mut picked: Vec<(String, String, String)> = Vec::new();
     loop {
@@ -602,10 +602,11 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                     }
                 }
                 if web.is_none() {
-                    match shhh_sync::web_window::WebWindow::open() {
+                    let prof = format!("acct-{}", shhh_core::local_id());
+                    match shhh_sync::web_window::WebWindow::open_profile(&prof) {
                         Ok(mut w) => {
                             w.set_session(std::mem::take(&mut picked));
-                            web = Some(w);
+                            web = Some((w, prof));
                         }
                         Err(reason) => {
                             out.send(Update::Login(LoginStep::Failed { reason }));
@@ -613,9 +614,12 @@ async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: Unbounde
                         }
                     }
                 }
-                let w = web.as_mut().expect("opened");
+                let (w, prof) = web.as_mut().expect("opened");
                 match w.ask(&shhh_sync::browser_sign_in::sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
-                    Ok(map) => answer = Some(LoginInput::Cookies(map)),
+                    Ok(mut map) => {
+                        map.insert("__shhh_profile".into(), prof.clone());
+                        answer = Some(LoginInput::Cookies(map));
+                    }
                     Err(reason) => {
                         tracing::warn!(%url, %reason, "sign-in window failed");
                         out.send(Update::Login(LoginStep::Failed { reason }));

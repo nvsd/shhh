@@ -1108,7 +1108,10 @@ impl ClaudeProjectsLogin {
         match client.probe().await {
             Ok(org_id) => LoginStep::Done(NewAccount {
                 channel: Channel::Ai,
-                who: ACCOUNT_WHO.into(),
+                who: match org_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(id) => format!("{ACCOUNT_WHO}:{id}"),
+                    None => ACCOUNT_WHO.into(),
+                },
                 label: "Claude Projects".into(),
                 handle: "claude.ai/code".into(),
                 secret: serde_json::to_vec(&crate::AiSecret::claude_projects(ClaudeProjectsSecret {

@@ -177,11 +177,35 @@ pub struct AiLogin {
 impl AiLogin {
     fn done(&self, secret: AiSecret) -> LoginStep {
         let p = self.provider;
+        let key = secret.api_key.as_deref().unwrap_or_default();
+        let mut h: u64 = 14695981039346656037;
+        for b in key.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        let who = if key.is_empty() {
+            p.key().to_owned()
+        } else {
+            format!("{}:{:08x}", p.key(), h as u32)
+        };
+        let suffix: String = key
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let handle = if suffix.is_empty() {
+            p.chat_model().to_owned()
+        } else {
+            format!("{} · …{suffix}", p.chat_model())
+        };
         LoginStep::Done(NewAccount {
             channel: Channel::Ai,
-            who: p.key().into(),
+            who,
             label: p.name().into(),
-            handle: p.chat_model().into(),
+            handle,
             secret: serde_json::to_vec(&secret).unwrap_or_default(),
         })
     }

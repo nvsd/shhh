@@ -118,7 +118,7 @@ pub const ALL: &[ConnectorSpec] = &[
         variant: Some("chatgpt-web"),
         brand: Brand::OpenAi,
         kind: Kind::AiWeb,
-        in_prompt: true,
+        in_prompt: false,
     },
     ConnectorSpec {
         id: "claude-code",

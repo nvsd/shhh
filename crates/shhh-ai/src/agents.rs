@@ -70,13 +70,15 @@ impl Agent {
         }
     }
 
-    /// Where the agent keeps its transcripts. `SHHH_CLAUDE_PROJECTS` / `SHHH_CODEX_SESSIONS` /
-    /// `SHHH_ANTIGRAVITY_BRAIN` point elsewhere (tests).
+    /// Where the agent keeps its interactive transcripts. `SHHH_CLAUDE_PROJECTS` /
+    /// `SHHH_CODEX_SESSIONS` / `SHHH_ANTIGRAVITY_BRAIN` point elsewhere (tests).
+    /// Antigravity uses `~/.gemini/antigravity-cli/brain` because only `agy` CLI sessions can be
+    /// replied to via `agy --resume` (desktop-app sessions are isolated and read-only).
     pub fn root(self) -> Option<PathBuf> {
         let (var, rel) = match self {
             Agent::ClaudeCode => ("SHHH_CLAUDE_PROJECTS", ".claude/projects"),
             Agent::Codex => ("SHHH_CODEX_SESSIONS", ".codex/sessions"),
-            Agent::Antigravity => ("SHHH_ANTIGRAVITY_BRAIN", ".gemini/antigravity/brain"),
+            Agent::Antigravity => ("SHHH_ANTIGRAVITY_BRAIN", ".gemini/antigravity-cli/brain"),
         };
         if let Some(p) = std::env::var_os(var) {
             return Some(PathBuf::from(p));
@@ -85,19 +87,9 @@ impl Agent {
         Some(PathBuf::from(home).join(rel))
     }
 
-    /// All directories where the agent keeps transcripts (Antigravity splits desktop app and CLI).
+    /// All directories where the agent keeps interactive transcripts.
     pub fn roots(self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        if let Some(r) = self.root() {
-            out.push(r);
-        }
-        if self == Agent::Antigravity
-            && std::env::var_os("SHHH_ANTIGRAVITY_BRAIN").is_none()
-            && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        {
-            out.push(PathBuf::from(home).join(".gemini/antigravity-cli/brain"));
-        }
-        out
+        self.root().into_iter().collect()
     }
 
     /// Agents with transcripts on this computer.
@@ -1106,6 +1098,23 @@ impl AgentConnector {
             for (cid, m) in &ag_meta {
                 if m.is_subagent {
                     events.push(Event::ThreadGone { thread: cid.clone() });
+                }
+            }
+            // Remove any previously ingested non-interactive Antigravity desktop-app threads.
+            if std::env::var_os("SHHH_ANTIGRAVITY_BRAIN").is_none()
+                && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
+                let desktop_brain = PathBuf::from(home).join(".gemini/antigravity/brain");
+                let cli_ids: std::collections::HashSet<String> =
+                    files.iter().map(|(p, _)| session_id_for(Agent::Antigravity, p)).collect();
+                if let Ok(rd) = std::fs::read_dir(desktop_brain) {
+                    for e in rd.flatten() {
+                        if let Some(id) = e.file_name().to_str()
+                            && !cli_ids.contains(id)
+                        {
+                            events.push(Event::ThreadGone { thread: id.to_owned() });
+                        }
+                    }
                 }
             }
         }

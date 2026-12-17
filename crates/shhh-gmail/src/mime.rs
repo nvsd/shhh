@@ -85,6 +85,11 @@ impl GmailMessage {
     pub fn is_sent(&self) -> bool {
         self.label_ids.iter().any(|l| l == "SENT")
     }
+
+    /// Gmail filed it as spam, or it is in the trash.
+    pub fn is_spam_or_trash(&self) -> bool {
+        self.label_ids.iter().any(|l| l == "SPAM" || l == "TRASH")
+    }
 }
 
 /// `"Ada Lovelace" <ada@example.com>` → (name, address). Bare addresses keep the address as

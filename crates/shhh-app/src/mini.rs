@@ -959,7 +959,7 @@ stroke_icon!(I_HOLD, "mini-hold", "M9 6v12M15 6v12");
 stroke_icon!(
     I_AI,
     "mini-ai",
-    "M12 3l1.9 5.6a2 2 0 0 0 1.5 1.5L21 12l-5.6 1.9a2 2 0 0 0-1.5 1.5L12 21l-1.9-5.6a2 2 0 0 0-1.5-1.5L3 12l5.6-1.9a2 2 0 0 0 1.5-1.5Z"
+    "M12 8V4H8M8 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2zM2 14h2M20 14h2M15 13v2M9 13v2"
 );
 stroke_icon!(I_ALERT, "mini-alert", "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 8v4M12 16h.01");
 stroke_icon!(I_OPEN, "mini-open", "M7 7h10v10M7 17 17 7");

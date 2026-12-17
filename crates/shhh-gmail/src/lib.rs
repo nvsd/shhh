@@ -254,15 +254,22 @@ impl GmailConnector {
     }
 
     /// Emits a whole thread: its row, then every message (upserts make repeats harmless).
+    /// Mail Gmail filed as spam or put in the trash never shows: those messages are dropped (or
+    /// taken away if they were shown before), and a thread with nothing else left is gone.
     async fn emit_thread(&self, t: &GmailThread) -> Result<(), ConnectorError> {
-        if t.messages.is_empty() {
+        let (hidden, shown): (Vec<_>, Vec<_>) = t.messages.iter().cloned().partition(|m| m.is_spam_or_trash());
+        if shown.is_empty() {
             return self.sink.emit(Event::ThreadGone { thread: t.id.clone() }).await;
         }
-        for m in &t.messages {
+        for m in &hidden {
+            self.sink.emit(Event::MessageGone { thread: t.id.clone(), message: m.id.clone() }).await?;
+        }
+        for m in &shown {
             self.sink.emit(Event::Message(mime::to_message(m, &self.email))).await?;
         }
+        let t = if hidden.is_empty() { t.clone() } else { GmailThread { messages: shown, ..t.clone() } };
         // After the messages, so the network's unread count wins over local counting.
-        self.sink.emit(Event::Thread(mime::to_thread(t, &self.email))).await
+        self.sink.emit(Event::Thread(mime::to_thread(&t, &self.email))).await
     }
 
     async fn sync_thread(&self, id: &str) -> Result<(), ConnectorError> {

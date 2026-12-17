@@ -10,7 +10,7 @@ use super::comp::{
     button, card, channel, conv_header, group_label, icon, icon_button, inbox_list, key_chip, link, option,
     switch, waiting_dots,
 };
-use super::icons::Glyph;
+use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
 use crate::model::{self, Scope};
@@ -208,7 +208,7 @@ fn scope_menu(s: &State, t: &Theme) -> El {
     let item = |label: &str, glyph: Option<Glyph>, ch: Option<Channel>, key: &str, scope: &Scope, count: u32| OptionItem {
         label: label.into(),
         glyph,
-        channel: ch,
+        channel: ch.map(Into::into),
         key: key.into(),
         selected: &s.scope == scope,
         count: if count > 0 { count.to_string() } else { String::new() },
@@ -279,7 +279,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     };
     let head = HeadItem {
         title: c.title.clone(),
-        channel: c.channel,
+        brand: c.brand(),
         meta,
         back: narrow,
         actions: true,
@@ -406,7 +406,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
 }
 
 fn summary_block(sum: &Summary, t: &Theme) -> El {
-    let tag = row().gap(6.0).center_y().child(icon(Glyph::Ai, 12.0, t.ai)).child(text("Summary").font(ty::META_600).color(t.ai));
+    let tag = text("Summary").font(ty::META_600).color(t.ai);
     let c = col().key("summary").w_full().gap(8.0).padding(16.0).radius(12.0).border(1.0, t.line);
     match sum {
         Summary::Consent => c
@@ -465,7 +465,7 @@ fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
     let mut out = Vec::new();
     let convo = |c: &model::Convo| OptionItem {
         label: c.title.clone(),
-        channel: Some(c.channel),
+        channel: Some(c.brand()),
         sub: {
             let l = s.account_label(&c.account);
             if l.is_empty() { c.subtitle.clone() } else { l }
@@ -648,7 +648,7 @@ fn settings(s: &State, t: &Theme) -> El {
             .on_press(move |s: &mut State| {
                 s.expanded = if s.expanded.as_ref() == Some(&id) { None } else { Some(id.clone()) };
             })
-            .child(channel(a.channel, Tone::Color, 16.0, t))
+            .child(channel(Brand::of(a.channel, a.id.as_str()), Tone::Color, 16.0, t))
             .child(text(a.label.clone()).font(ty::UI_500).color(t.ink))
             .child(text(a.handle.clone()).font(ty::SM).color(t.ink3).shrink().truncate())
             .child(spacer());

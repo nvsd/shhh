@@ -115,6 +115,25 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// The colour of a source's mark: the channel's colour, or the AI provider's own.
+    pub fn brand(&self, b: super::icons::Brand) -> Color {
+        use super::icons::Brand;
+        let dark = self.dark;
+        match b {
+            Brand::Messages => self.c_sms,
+            Brand::Fi => self.c_fi,
+            Brand::Discord => self.c_dc,
+            Brand::Gmail => self.c_mail,
+            Brand::Claude => Color::srgb(if dark { 0xE08A6C } else { 0xC15F3C }),
+            Brand::OpenAi => self.ink,
+            Brand::Gemini => Color::srgb(if dark { 0xA996E0 } else { 0x6E56B8 }),
+            Brand::Ai => self.ink2,
+            Brand::Other => self.ink3,
+        }
+    }
+}
+
 /// Type roles. Inter for everything in the app; Newsreader only for the first-run headline and
 /// empty states; Geist Mono only for code.
 pub mod ty {

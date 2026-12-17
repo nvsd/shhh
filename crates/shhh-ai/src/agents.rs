@@ -224,7 +224,11 @@ impl Session {
                 if text.is_empty() || is_injected(text) {
                     return None;
                 }
-                Some(Entry { id, from_me: true, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+                let text = spoken(text);
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: true, text, at: at.unwrap_or(self.last_at) })
             }
             "assistant" => {
                 let content = &v["message"]["content"];
@@ -274,7 +278,11 @@ impl Session {
                 if text.is_empty() || is_injected(text) {
                     return None;
                 }
-                Some(Entry { id, from_me: true, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+                let text = spoken(text);
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Entry { id, from_me: true, text, at: at.unwrap_or(self.last_at) })
             }
             ("event_msg", "agent_message") => {
                 let text = p["message"].as_str().unwrap_or_default().trim();
@@ -332,6 +340,84 @@ fn content_text(content: &Value, kinds: &[&str]) -> String {
             .join("\n\n"),
         _ => String::new(),
     }
+}
+
+/// What a person actually said in a prompt that arrived wrapped in markup. Sessions started by
+/// another program (a wake with `<message …>` inside, a relay with `<note>`) carry the words in
+/// those elements; anything else wrapped in tags is reduced to its text. Plain prompts come back
+/// unchanged.
+pub fn spoken(text: &str) -> String {
+    let text = text.trim();
+    if !text.starts_with('<') {
+        return text.to_owned();
+    }
+    let mut said: Vec<String> = Vec::new();
+    for tag in ["message", "cited", "note"] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut rest = text;
+        while let Some(i) = rest.find(&open) {
+            let after = &rest[i + open.len()..];
+            // `<messages>` or `<notes>` are other elements.
+            if !after.starts_with(['>', ' ', '\n', '\t']) {
+                rest = after;
+                continue;
+            }
+            let Some(gt) = after.find('>') else { break };
+            let body = &after[gt + 1..];
+            let Some(end) = body.find(&close) else { break };
+            let t = strip_tags(&body[..end]);
+            if !t.is_empty() {
+                said.push(t);
+            }
+            rest = &body[end + close.len()..];
+        }
+        if !said.is_empty() {
+            break;
+        }
+    }
+    if said.is_empty() {
+        strip_tags(text)
+    } else {
+        said.join("\n\n")
+    }
+}
+
+/// Text with every `<…>` tag and `<system-reminder>` block removed and common entities decoded.
+fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if tail.starts_with("<system-reminder>") {
+            match tail.find("</system-reminder>") {
+                Some(e) => rest = &tail[e + "</system-reminder>".len()..],
+                None => rest = "",
+            }
+            continue;
+        }
+        match tail.find('>') {
+            Some(e) => {
+                out.push(' ');
+                rest = &tail[e + 1..];
+            }
+            None => {
+                out.push_str(tail);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    let out = out
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    lines.join("\n").split("\n\n\n").collect::<Vec<_>>().join("\n\n").trim().to_owned()
 }
 
 /// Text the agent or its harness put in the user's turn, not something the person typed.
@@ -683,6 +769,20 @@ impl Connector for AgentConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_prompts_give_what_was_said() {
+        let wake = "<wake reason=\"mention\" current-time=\"x\">\n  <project id=\"p\">\n    <thread ts=\"t\">\n      <message trigger=\"true\" from=\"human\" author=\"Z\" id=\"m\">can you also add a test?</message>\n    </thread>\n  </project>\n</wake>";
+        assert_eq!(spoken(wake), "can you also add a test?");
+        let relay = "<coordinator-relay><relay from=\"coordinator\"><note>Build the &quot;mini&quot; mode.</note></relay></coordinator-relay>";
+        assert_eq!(spoken(relay), "Build the \"mini\" mode.");
+        assert_eq!(spoken("<foo>hello</foo> world").split_whitespace().collect::<Vec<_>>(), ["hello", "world"]);
+        assert_eq!(spoken("fix the build"), "fix the build");
+        let mut s = Session::new("s".into());
+        let line = serde_json::json!({"type":"user","uuid":"u","message":{"content": wake}}).to_string() + "\n";
+        s.feed(Agent::ClaudeCode, &line);
+        assert_eq!(s.title(), "can you also add a test?");
+    }
 
     #[test]
     fn reads_a_claude_code_transcript() {

@@ -33,6 +33,11 @@ pub struct Convo {
 }
 
 impl Convo {
+    /// The logo this conversation shows: its channel, or for AI threads the provider.
+    pub fn brand(&self) -> crate::ui::icons::Brand {
+        crate::ui::icons::Brand::of(self.channel, self.account.as_str())
+    }
+
     pub fn is_email(&self) -> bool {
         self.channel == Channel::Email
     }

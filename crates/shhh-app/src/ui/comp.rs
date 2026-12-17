@@ -7,7 +7,7 @@
 use rune::{Align, Color, Cursor, El, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text, text_input};
 use shhh_core::{Channel, MessageStatus, ThreadId};
 
-use super::icons::{Glyph, mark};
+use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
 use crate::State;
@@ -31,14 +31,16 @@ pub enum Tone {
     Ink,
 }
 
-/// A channel's mark in its colour (or muted), with its name for assistive technology.
-pub fn channel(c: Channel, tone: Tone, size: f32, t: &Theme) -> El {
+/// A source's mark (channel, or the AI provider) in its colour (or muted), with its name for
+/// assistive technology.
+pub fn channel(b: impl Into<Brand>, tone: Tone, size: f32, t: &Theme) -> El {
+    let b = b.into();
     let color = match tone {
-        Tone::Color => t.channel(c),
+        Tone::Color => t.brand(b),
         Tone::Muted => t.ink3,
         Tone::Ink => t.ink,
     };
-    rune_icon(mark(c), size).color(color).role("img").label(c.name())
+    rune_icon(b.mark(), size).color(color).role("img").label(b.name())
 }
 
 // ── Small shared pieces ─────────────────────────────────────────────────────────────────────
@@ -158,7 +160,7 @@ pub fn button(key: impl Into<String>, label: &str, kind: Kind, t: &Theme) -> El 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OptionItem {
     pub label: String,
-    pub channel: Option<Channel>,
+    pub channel: Option<Brand>,
     pub glyph: Option<Glyph>,
     pub count: String,
     pub sub: String,
@@ -223,7 +225,7 @@ pub fn group_label(label: &str, t: &Theme) -> El {
 pub struct RowItem {
     pub id: Option<ThreadId>,
     pub name: String,
-    pub channel: Option<Channel>,
+    pub channel: Option<Brand>,
     /// The mailbox label, only when the channel has several accounts.
     pub account: String,
     pub pinned: bool,
@@ -248,7 +250,7 @@ impl RowItem {
         RowItem {
             id: Some(c.id.clone()),
             name: c.title.clone(),
-            channel: Some(c.channel),
+            channel: Some(c.brand()),
             account: account.to_owned(),
             pinned: c.pinned,
             muted: c.muted,
@@ -678,7 +680,7 @@ pub fn inbox_list(
 /// What the conversation header shows.
 pub struct HeadItem {
     pub title: String,
-    pub channel: Channel,
+    pub brand: Brand,
     pub meta: String,
     pub back: bool,
     /// Ask AI, pin, mute, archive, open in the original app.
@@ -701,7 +703,7 @@ pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
             ),
         );
     }
-    r = r.child(channel(h.channel, Tone::Color, 16.0, t)).child(
+    r = r.child(channel(h.brand, Tone::Color, 16.0, t)).child(
         row()
             .grow(1.0)
             .shrink()
@@ -730,7 +732,6 @@ pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
                     .hover_fill(t.hov)
                     .focus_ring(2.0, 0.0, t.sig)
                     .on_press(|s: &mut State, tx: &mut Tx| s.summarize(tx))
-                    .child(icon(Glyph::Ai, 16.0, t.ai))
                     .child(text("Ask AI").font(ty::SM_500).color(t.ai)),
             );
         }
@@ -777,7 +778,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
     c = if mine { c.items_end() } else { c.items_start() };
 
     if m.ai && !mine {
-        c = c.child(row().gap(6.0).center_y().child(icon(Glyph::Ai, 12.0, t.ai)).child(text("AI").font(ty::META_600).color(t.ai)));
+        c = c.child(text("AI").font(ty::META_600).color(t.ai));
     }
     if v.name && !mine {
         c = c.child(
@@ -1128,7 +1129,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
     if it.note.is_some() || it.note_tag.is_some() {
         let mut n = row().key("composer/note").w_full().min_h(18.0).gap(12.0).center_y();
         if let Some(tag) = &it.note_tag {
-            n = n.child(row().gap(6.0).center_y().child(icon(Glyph::Ai, 12.0, t.ai)).child(text(tag.clone()).font(ty::SM_500).color(t.ai)));
+            n = n.child(text(tag.clone()).font(ty::SM_500).color(t.ai));
         }
         if let Some((note, color)) = &it.note {
             n = n.child(text(note.clone()).font(ty::SM).color(*color).shrink().wrap());

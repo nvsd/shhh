@@ -551,8 +551,8 @@ impl Ops {
         Ok(json!({
             "data_dir": crate::backend::data_dir().display().to_string(),
             "keychain": if keychain.is_persistent() { "system keychain" } else { "none: secrets last for this run only, database unencrypted" },
-            "google_sign_in": if google { "configured" } else { "missing: build with SHHH_GOOGLE_CLIENT_ID / SHHH_GOOGLE_CLIENT_SECRET" },
-            "gemini_google_project": std::env::var("SHHH_GOOGLE_PROJECT").ok().or(option_env!("SHHH_GOOGLE_PROJECT").map(str::to_owned)),
+            "google_sign_in": if google { "configured" } else { "missing: you'll be asked for your own Google OAuth client the first time you add Gmail" },
+            "gemini_google_project": shhh_sync::oauth::google_project(),
             "google_messages_helper": helper.map(|p| p.display().to_string()).unwrap_or_else(|| "missing: install Go and rebuild, or set SHHH_GM_BIN".into()),
             "network": reach,
             "accounts_needing_attention": accounts.iter().filter(|a| a.state.detail().is_some()).map(account_json).collect::<Vec<_>>(),

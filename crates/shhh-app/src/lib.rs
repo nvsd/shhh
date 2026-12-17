@@ -123,6 +123,8 @@ pub struct State {
     pub palette: TextEdit,
     pub palette_sel: usize,
     pub key_field: TextEdit,
+    /// The key sheet is answering a sign-in that asked for it, not starting an AI one.
+    pub key_answers_login: bool,
     pub theme: ThemePref,
     /// Notifications are held: the hold bar's words.
     pub hold: Option<String>,
@@ -167,6 +169,7 @@ impl State {
             palette: TextEdit::default(),
             palette_sel: 0,
             key_field: TextEdit::default(),
+            key_answers_login: false,
             theme: ThemePref::System,
             hold: None,
             dismissed: BTreeSet::new(),
@@ -613,6 +616,7 @@ impl State {
         if let Some(Overlay::Connect(_)) = &self.overlay {
             self.cmd(live::Cmd::CancelLogin);
         }
+        self.key_answers_login = false;
         self.overlay = None;
         if self.selected.is_some() {
             tx.focus("composer", false);
@@ -638,7 +642,10 @@ impl State {
                 fi: c == Channel::GoogleFi,
             },
             Channel::Discord => Connect::DiscordRisk,
-            Channel::Ai => Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() },
+            Channel::Ai => {
+                self.key_answers_login = false;
+                Connect::Key { label: "Claude API key".into(), hint: "Starts with sk-ant-".into() }
+            }
             Channel::Other => {
                 self.begin_login(Channel::Other, None, tx);
                 return;
@@ -686,6 +693,11 @@ impl State {
             "gemini"
         };
         self.key_field.clear();
+        if std::mem::take(&mut self.key_answers_login) {
+            self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "Google".into() }));
+            self.cmd(live::Cmd::LoginSecret(key));
+            return;
+        }
         self.overlay = Some(Overlay::Connect(Connect::Waiting { who: "your AI provider".into() }));
         if self.live.is_some() {
             self.cmd(live::Cmd::LoginKey(provider, key));
@@ -893,7 +905,14 @@ impl State {
                         who: if url.contains("chatgpt.com") { "ChatGPT".into() } else { "Google".into() },
                     }),
                     L::ConfirmEmoji { emoji } => Some(Connect::Emoji { emoji }),
-                    L::AskSecret { label, hint, .. } => Some(Connect::Key { label, hint }),
+                    L::AskSecret { label, hint, url } => {
+                        // Where to make the thing it asks for (a Google Cloud client).
+                        if let Some(url) = url {
+                            let _ = tx.open_url_redacted(&url);
+                        }
+                        self.key_answers_login = true;
+                        Some(Connect::Key { label, hint })
+                    }
                     L::Done(_) => None,
                     L::Failed { reason } => Some(Connect::Failed { reason }),
                 };

@@ -92,9 +92,12 @@ pub async fn start(autostart: bool) -> Result<EngineHandle, shhh_sync::EngineErr
     // The database key lives in the keychain. Without one that persists, an encrypted database
     // couldn't be opened again next time, so it stays plain (dev boxes, CI).
     let encrypt = secrets.is_persistent();
+    let secrets: Arc<dyn SecretStore> = Arc::new(secrets);
+    // The person's own Google client, if they pasted one before.
+    shhh_sync::oauth::use_google_store(secrets.clone());
     let engine = Engine::start(EngineConfig {
         db_path: dir.join(if encrypt { "shhh.db" } else { "shhh-plain.db" }),
-        secrets: Arc::new(secrets),
+        secrets,
         registry: registry(),
         encrypt,
         autostart,

@@ -38,6 +38,8 @@ pub enum Cmd {
     Login(Channel, Option<&'static str>),
     /// An API key for `provider`.
     LoginKey(&'static str, String),
+    /// The answer to the sign-in's text field (an `AskSecret` step).
+    LoginSecret(String),
     CancelLogin,
     Remove(AccountId),
     Restart(AccountId),
@@ -281,6 +283,10 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                             }
                             Err(x) => { o.send(Update::Login(LoginStep::Failed { reason: x.to_string() })); Ok(()) }
                         }
+                    }
+                    Cmd::LoginSecret(text) => {
+                        if let Some(tx) = login_input.lock().await.as_ref() { let _ = tx.send(LoginInput::Secret(text)); }
+                        Ok(())
                     }
                     Cmd::CancelLogin => {
                         if let Some(tx) = login_input.lock().await.take() { let _ = tx.send(LoginInput::Cancel); }

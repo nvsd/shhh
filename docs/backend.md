@@ -53,9 +53,14 @@ cargo test --workspace
   `SHHH_GM_BIN` points at a helper built elsewhere.
 - `scripts/bundle-mac.sh` always rebuilds, then copies `shhh`, `shhh-cli`, `shhh-gm` and
   `shhh-web` into `Shhh.app`. Google Messages needs both helpers in the bundle.
-- **Google sign-in** needs a Desktop OAuth client, baked in at build time. Put it in
-  `.env.google` at the repo root (git ignores it) and every `cargo build`/`cargo run` picks it
-  up; exported variables of the same names win:
+- **Google sign-in** uses each person's own Desktop OAuth client. Release builds carry none.
+  The first time someone adds Gmail (or Gemini with Google sign-in), Shhh opens Google Cloud's
+  "create client" page and asks for one field: paste the downloaded `client_secret_….json`
+  (or the client ID, a space, and the secret). It goes in the keychain under
+  `google-oauth-client` and is used from then on.
+
+  For your own dev builds, `.env.google` at the repo root (git ignored) still bakes a client in,
+  and exported variables of the same names win over both:
 
   ```sh
   SHHH_GOOGLE_CLIENT_ID=…apps.googleusercontent.com
@@ -63,7 +68,8 @@ cargo test --workspace
   SHHH_GOOGLE_PROJECT=my-project     # optional: lets Gemini use Google sign-in instead of a key
   ```
 
-  `shhh-cli doctor` says whether the build has it.
+  Order: environment, then the pasted client, then `.env.google`. CI never writes `.env.google`.
+  `shhh-cli doctor` says whether a client is set.
 
   Setup in Google Cloud Console: create a project, enable the Gmail API (and the Generative
   Language API for Gemini), set up the OAuth consent screen with the `https://mail.google.com/`

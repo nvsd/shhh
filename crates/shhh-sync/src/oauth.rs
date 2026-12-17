@@ -288,26 +288,120 @@ async fn token_request(
     })
 }
 
-/// Shhh's own Google OAuth client (a Desktop app client in Zack's Google Cloud project), baked
-/// in at build time from `SHHH_GOOGLE_CLIENT_ID` and `SHHH_GOOGLE_CLIENT_SECRET`. The same
-/// variables at run time override them, for development. Desktop client secrets are not
-/// secret by Google's own definition, so shipping them in the binary is the intended use.
+/// A Google "Desktop app" OAuth client: what each person creates in their own Google Cloud
+/// project. Release builds carry none, so everyone brings their own.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleClient {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The Cloud project that owns the client (Gemini calls bill to it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl std::fmt::Debug for GoogleClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleClient").field("project", &self.project).finish_non_exhaustive()
+    }
+}
+
+impl GoogleClient {
+    /// Reads what someone pasted: the `client_secret_….json` Google downloads (`installed` or
+    /// `web`), or the client ID, optionally followed by the secret, separated by spaces.
+    pub fn parse(text: &str) -> Result<GoogleClient, String> {
+        let text = text.trim();
+        if text.starts_with('{') {
+            let v: serde_json::Value =
+                serde_json::from_str(text).map_err(|_| "That isn't the JSON file Google gave you.".to_owned())?;
+            let c = v.get("installed").or_else(|| v.get("web")).unwrap_or(&v);
+            let field = |k: &str| c[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let client_id = field("client_id").ok_or("That file has no client_id.")?;
+            return Self::checked(GoogleClient {
+                client_id,
+                client_secret: field("client_secret"),
+                project: field("project_id"),
+            });
+        }
+        let mut words = text.split_whitespace();
+        let client_id = words.next().ok_or("Paste your Google OAuth client.")?.to_owned();
+        Self::checked(GoogleClient { client_id, client_secret: words.next().map(str::to_owned), project: None })
+    }
+
+    fn checked(c: GoogleClient) -> Result<GoogleClient, String> {
+        if c.client_id.ends_with(".apps.googleusercontent.com") {
+            Ok(c)
+        } else {
+            Err("That doesn't look like a Google OAuth client ID (it ends in .apps.googleusercontent.com).".into())
+        }
+    }
+}
+
+/// Where the keychain keeps the person's own Google client.
+pub const GOOGLE_CLIENT_KEY: &str = "google-oauth-client";
+
+static RUNTIME_GOOGLE: std::sync::RwLock<Option<GoogleClient>> = std::sync::RwLock::new(None);
+static GOOGLE_STORE: std::sync::OnceLock<std::sync::Arc<dyn shhh_core::SecretStore>> = std::sync::OnceLock::new();
+
+/// Loads the Google client saved in `store`, and saves there whatever [`set_google_client`]
+/// gets later. Called once at start.
+pub fn use_google_store(store: std::sync::Arc<dyn shhh_core::SecretStore>) {
+    if let Ok(Some(bytes)) = store.get(GOOGLE_CLIENT_KEY)
+        && let Ok(c) = serde_json::from_slice::<GoogleClient>(&bytes)
+    {
+        *RUNTIME_GOOGLE.write().unwrap() = Some(c);
+    }
+    let _ = GOOGLE_STORE.set(store);
+}
+
+/// Uses `client` from now on, and keeps it in the keychain when there is one.
+pub fn set_google_client(client: GoogleClient) -> Result<(), String> {
+    if let Some(store) = GOOGLE_STORE.get() {
+        store.put(GOOGLE_CLIENT_KEY, &serde_json::to_vec(&client).map_err(|e| e.to_string())?)?;
+    }
+    *RUNTIME_GOOGLE.write().unwrap() = Some(client);
+    Ok(())
+}
+
+fn env_or_baked(name: &str, baked: Option<&'static str>) -> Option<String> {
+    std::env::var(name).ok().or_else(|| baked.map(str::to_owned)).filter(|s| !s.is_empty())
+}
+
+/// The Google client in use: environment, then the one the person pasted, then one baked in
+/// from `.env.google` (developer builds only; releases have none).
+pub fn google_client() -> Option<GoogleClient> {
+    if let Some(client_id) = std::env::var("SHHH_GOOGLE_CLIENT_ID").ok().filter(|s| !s.is_empty()) {
+        return Some(GoogleClient {
+            client_id,
+            client_secret: std::env::var("SHHH_GOOGLE_CLIENT_SECRET").ok().filter(|s| !s.is_empty()),
+            project: env_or_baked("SHHH_GOOGLE_PROJECT", option_env!("SHHH_GOOGLE_PROJECT")),
+        });
+    }
+    if let Some(c) = RUNTIME_GOOGLE.read().unwrap().clone() {
+        return Some(c);
+    }
+    Some(GoogleClient {
+        client_id: option_env!("SHHH_GOOGLE_CLIENT_ID").filter(|s| !s.is_empty())?.to_owned(),
+        client_secret: option_env!("SHHH_GOOGLE_CLIENT_SECRET").filter(|s| !s.is_empty()).map(str::to_owned),
+        project: option_env!("SHHH_GOOGLE_PROJECT").filter(|s| !s.is_empty()).map(str::to_owned),
+    })
+}
+
+/// The Cloud project that Gemini OAuth calls bill to (the one owning the client).
+pub fn google_project() -> Option<String> {
+    env_or_baked("SHHH_GOOGLE_PROJECT", None).or_else(|| google_client()?.project)
+}
+
+/// Google's OAuth endpoints with the client in use, asking for `scopes` plus OpenID.
 pub fn google(scopes: &[&str]) -> Option<OAuthClient> {
-    let id = std::env::var("SHHH_GOOGLE_CLIENT_ID")
-        .ok()
-        .or_else(|| option_env!("SHHH_GOOGLE_CLIENT_ID").map(str::to_owned))
-        .filter(|s| !s.is_empty())?;
-    let secret = std::env::var("SHHH_GOOGLE_CLIENT_SECRET")
-        .ok()
-        .or_else(|| option_env!("SHHH_GOOGLE_CLIENT_SECRET").map(str::to_owned))
-        .filter(|s| !s.is_empty());
+    let GoogleClient { client_id, client_secret, .. } = google_client()?;
     let mut all = vec!["openid", "email", "profile"];
     all.extend_from_slice(scopes);
     Some(OAuthClient {
         auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
         token_url: "https://oauth2.googleapis.com/token".into(),
-        client_id: id,
-        client_secret: secret,
+        client_id,
+        client_secret,
         scopes: all.into_iter().map(str::to_owned).collect(),
         extra_auth_params: vec![
             ("access_type".into(), "offline".into()),
@@ -320,10 +414,22 @@ pub fn google(scopes: &[&str]) -> Option<OAuthClient> {
     })
 }
 
-/// Why Google sign-in isn't available in this build, in words for the sign-in sheet.
-pub const GOOGLE_NOT_CONFIGURED: &str = "This build has no Google sign-in client. Build Shhh \
-with SHHH_GOOGLE_CLIENT_ID (and SHHH_GOOGLE_CLIENT_SECRET) set to a Desktop OAuth client; \
-see docs/backend.md.";
+/// No Google client yet: the person pastes their own, once.
+pub fn ask_for_google_client() -> shhh_core::LoginStep {
+    shhh_core::LoginStep::AskSecret {
+        label: "Your Google OAuth client".into(),
+        hint: "Paste the client JSON you downloaded (Desktop app client)".into(),
+        url: Some(GOOGLE_CLIENT_HELP.into()),
+    }
+}
+
+/// Where a person creates their Desktop OAuth client.
+pub const GOOGLE_CLIENT_HELP: &str = "https://console.cloud.google.com/auth/clients/create";
+
+/// Kept for callers that can't ask (the CLI without a terminal, connectors starting up).
+pub const GOOGLE_NOT_CONFIGURED: &str = "No Google OAuth client yet. Sign in again and paste \
+the client JSON for a Desktop app client from your own Google Cloud project, or set \
+SHHH_GOOGLE_CLIENT_ID (and SHHH_GOOGLE_CLIENT_SECRET); see docs/backend.md.";
 
 /// Keeps an OAuth token fresh for a connector, and reports each refresh so the engine can put
 /// it in the keychain.
@@ -388,6 +494,20 @@ pub fn open_in_browser(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_pasted_google_client() {
+        let json = r#"{"installed":{"client_id":"123-abc.apps.googleusercontent.com","project_id":"my-proj","client_secret":"GOCSPX-x","redirect_uris":["http://localhost"]}}"#;
+        let c = GoogleClient::parse(json).unwrap();
+        assert_eq!(c.client_id, "123-abc.apps.googleusercontent.com");
+        assert_eq!(c.client_secret.as_deref(), Some("GOCSPX-x"));
+        assert_eq!(c.project.as_deref(), Some("my-proj"));
+        let c = GoogleClient::parse("  123-abc.apps.googleusercontent.com GOCSPX-y ").unwrap();
+        assert_eq!(c.client_secret.as_deref(), Some("GOCSPX-y"));
+        assert!(GoogleClient::parse("sk-ant-nope").is_err());
+        assert!(GoogleClient::parse("{not json").is_err());
+        assert!(!format!("{c:?}").contains("GOCSPX"));
+    }
 
     #[tokio::test]
     async fn loopback_takes_the_code_and_checks_state() {

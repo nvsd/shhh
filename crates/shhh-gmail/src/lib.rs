@@ -109,8 +109,19 @@ impl Login for GmailLogin {
             return LoginStep::Failed { reason: "Cancelled".into() };
         }
         let Some(pending) = self.pending.take() else {
+            // No client yet: ask for the person's own, keep it, then carry on.
+            if let Some(LoginInput::Secret(text)) = &input {
+                match oauth::GoogleClient::parse(text) {
+                    Ok(c) => {
+                        if let Err(e) = oauth::set_google_client(c) {
+                            return LoginStep::Failed { reason: format!("Couldn't keep your Google client: {e}") };
+                        }
+                    }
+                    Err(e) => return LoginStep::Failed { reason: e },
+                }
+            }
             let Some(client) = oauth::google(&[GMAIL_SCOPE]) else {
-                return LoginStep::Failed { reason: oauth::GOOGLE_NOT_CONFIGURED.into() };
+                return oauth::ask_for_google_client();
             };
             return match PendingAuth::start(client).await {
                 Ok(p) => {
@@ -605,12 +616,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn login_explains_a_missing_client() {
+    async fn login_asks_for_a_client_when_there_is_none() {
         if oauth::google(&[]).is_some() {
             return;
         }
         let step = GmailLogin::default().next(None).await;
-        assert!(matches!(step, LoginStep::Failed { reason } if reason.contains("SHHH_GOOGLE_CLIENT_ID")));
+        assert!(matches!(step, LoginStep::AskSecret { .. }));
     }
 
     #[test]

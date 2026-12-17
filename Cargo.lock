@@ -3644,6 +3644,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "html5ever",
  "reqwest",
  "serde",
  "serde_json",

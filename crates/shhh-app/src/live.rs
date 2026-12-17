@@ -156,6 +156,24 @@ async fn snapshot(engine: &EngineHandle, out: &Out, last: &mut Last) {
     out.send(Update::Data { accounts, convos });
 }
 
+/// A better text for a stored email whose text part reads badly, from its HTML part.
+fn reread_html(m: &shhh_store::StoredMessage) -> Option<String> {
+    use shhh_core::model::Part;
+    let text = m.parts.iter().find_map(|p| match p {
+        Part::Text { text } => Some(text.as_str()),
+        _ => None,
+    })?;
+    if !shhh_gmail::html::looks_generated(text) {
+        return None;
+    }
+    let html = m.parts.iter().find_map(|p| match p {
+        Part::Html { html } => Some(html.as_str()),
+        _ => None,
+    })?;
+    let fresh = shhh_gmail::html::html_to_text(html);
+    (!fresh.is_empty()).then_some(fresh)
+}
+
 async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
     let id = thread.clone();
     let (stored, email) = engine
@@ -168,8 +186,14 @@ async fn messages(engine: &EngineHandle, thread: &ThreadId, out: &Out) {
         .iter()
         .cloned()
         .map(|m| {
+            // Mail synced before the HTML reader improved kept link soup or raw entities; read
+            // its stored HTML again.
+            let html = if email { reread_html(&m) } else { None };
             let mut m = Msg::from_stored(m, &stored);
             if email {
+                if let Some(text) = html {
+                    m.text = text;
+                }
                 m.text = crate::model::clean_mail(&m.text);
             }
             m

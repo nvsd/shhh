@@ -360,8 +360,8 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 ("Bcc".into(), String::new()),
                 ("Subject".into(), format!("Re: {}", c.subject)),
             ];
-        } else {
-            let first = first.split(' ').next().unwrap_or("").to_owned();
+        } else if !c.no_reply() {
+            // The whole name: "To Olde Soul Barbershop", not "To Olde".
             it.summary = match others {
                 0 => format!("To {first}"),
                 1 => format!("To {first} and 1 other"),
@@ -385,6 +385,10 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     {
         let name = if label.is_empty() { a.label.clone() } else { format!("{} mail", label) };
         it.locked = Some((format!("{} is signed out. Your draft is kept.", capital(&name)), Some("Sign in again".into())));
+    } else if c.no_reply() {
+        it.note = None;
+        it.note_key = None;
+        it.locked = Some((format!("{} doesn't read replies.", c.title), None));
     }
 
     // The header and the composer float over the messages, on blurred see-through surfaces like

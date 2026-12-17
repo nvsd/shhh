@@ -191,51 +191,7 @@ fn walk(p: &Payload, text: &mut Vec<String>, html: &mut Vec<String>, files: &mut
     }
 }
 
-/// Very small HTML-to-text for previews and search when a message has no plain part.
-pub fn html_to_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() / 2);
-    let mut in_tag = false;
-    let mut tag = String::new();
-    let mut skip = false;
-    for c in html.chars() {
-        match (in_tag, c) {
-            (false, '<') => {
-                in_tag = true;
-                tag.clear();
-            }
-            (true, '>') => {
-                in_tag = false;
-                let t = tag.trim_start_matches('/').split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if t == "style" || t == "script" || t == "head" {
-                    skip = !tag.starts_with('/');
-                }
-                if matches!(t.as_str(), "br" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3") {
-                    out.push('\n');
-                }
-            }
-            (true, c) => tag.push(c),
-            (false, c) if !skip => out.push(c),
-            _ => {}
-        }
-    }
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    decoded
-        .lines()
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .split("\n\n\n")
-        .collect::<Vec<_>>()
-        .join("\n\n")
-        .trim()
-        .to_owned()
-}
+pub use crate::html::html_to_text;
 
 /// Drops quoted history ("On Tue, Ada wrote:" and `>` lines) so a reply reads like a chat
 /// message. The full text stays in the HTML part.
@@ -264,12 +220,15 @@ pub fn to_message(m: &GmailMessage, me: &str) -> MessageUpsert {
     }
     let from = m.header("From").map(parse_address).unwrap_or_default();
     let from_me = m.is_sent() || from.1.eq_ignore_ascii_case(me);
-    let body = if !text.is_empty() {
-        text.join("\n")
+    // The plain part, unless it was machine-made from the HTML (link soup); then our own
+    // rendering of the HTML reads better.
+    let plain = text.join("\n");
+    let body = if !plain.trim().is_empty() && (html.is_empty() || !crate::html::looks_generated(&plain)) {
+        crate::html::tidy(&plain)
     } else if !html.is_empty() {
         html_to_text(&html.join("\n"))
     } else {
-        m.snippet.clone()
+        crate::html::tidy(&m.snippet)
     };
     let mut parts = vec![Part::text(strip_quoted(&body))];
     if let Some(h) = html.first() {
@@ -538,6 +497,26 @@ mod tests {
         let long = "word ".repeat(30);
         let s = first_line_subject(&long);
         assert!(s.ends_with('…') && s.chars().count() <= 73, "{s}");
+    }
+
+    #[test]
+    fn link_soup_plain_part_gives_way_to_html() {
+        let b64 = |s: &str| URL_SAFE.encode(s);
+        let part = |mime: &str, body: &str| Payload {
+            mime_type: mime.into(),
+            body: Body { data: Some(b64(body)), ..Body::default() },
+            ..Payload::default()
+        };
+        let mut m = sample();
+        let p = m.payload.as_mut().unwrap();
+        p.mime_type = "multipart/alternative".into();
+        p.body = Body::default();
+        p.parts = vec![
+            part("text/plain", "Your Orders\n\nhttps://a.example/o\n\nBuy Again\n\nhttps://a.example/b\n\ntransactional-holiday-shop\n\nhttps://a.example/h\n"),
+            part("text/html", "<table><tr><td><a href=\"https://a.example/o\">Your Orders</a></td><td><a href=\"https://a.example/b\">Buy Again</a></td></tr></table><p>Thanks for your order!</p>"),
+        ];
+        let up = to_message(&m, "ada@gmail.com");
+        assert_eq!(shhh_core::model::plain_text(&up.parts[..1]), "Your Orders Buy Again\n\nThanks for your order!");
     }
 
     #[test]

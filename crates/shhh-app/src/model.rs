@@ -361,6 +361,34 @@ pub fn recipients(c: &Convo) -> (String, usize) {
     (first, others)
 }
 
+/// Whether an address is a robot's that nobody reads: "no-reply@", "donotreply@", or the
+/// automated senders shops use for receipts and tracking ("auto-confirm@amazon.com").
+pub fn is_no_reply(addr: &str) -> bool {
+    let Some((local, _)) = addr.trim().rsplit_once('@') else { return false };
+    let l: String = local.to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    l.contains("noreply")
+        || l.contains("donotreply")
+        || l.contains("dontreply")
+        || matches!(
+            l.as_str(),
+            "autoconfirm" | "shipmenttracking" | "orderupdate" | "mailerdaemon" | "postmaster" | "bounce" | "bounces"
+        )
+}
+
+impl Convo {
+    /// An email thread whose only other side is a no-reply address, so there is no one to answer.
+    pub fn no_reply(&self) -> bool {
+        if !self.is_email() || self.subtitle.contains(',') {
+            return false;
+        }
+        let (addr, more) = match self.subtitle.rsplit_once(" +") {
+            Some((a, n)) if n.trim().parse::<usize>().is_ok() => (a, true),
+            _ => (self.subtitle.as_str(), false),
+        };
+        !more && is_no_reply(addr)
+    }
+}
+
 /// The empty composer's sentence: the kind of message and who it goes to.
 pub fn destination(c: &Convo, several_accounts: bool, account_label: &str) -> String {
     let (first, others) = recipients(c);
@@ -580,5 +608,20 @@ mod start_tests {
         assert_eq!(as_phone("jordan"), None);
         assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude")), Some("Claude"));
         assert_eq!(chat_name(&AccountId::new(Channel::Ai, "claude-code")), None);
+    }
+}
+
+#[cfg(test)]
+mod no_reply_tests {
+    use super::is_no_reply;
+
+    #[test]
+    fn robots_are_spotted() {
+        for a in ["no-reply@x.com", "noreply@github.com", "do_not_reply@bank.com", "auto-confirm@amazon.com", "shipment-tracking@amazon.com", "notifications-noreply@linkedin.com"] {
+            assert!(is_no_reply(a), "{a}");
+        }
+        for a in ["help@oldesoulbarbershop.com", "priya@example.com", "replies@x.com", "not-an-address"] {
+            assert!(!is_no_reply(a), "{a}");
+        }
     }
 }

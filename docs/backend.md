@@ -123,9 +123,15 @@ points it at another database (the default is the app's).
 accounts stay connected and an agent can send something, then `wait_for_events` to see what
 came back.
 
-The repo's `.mcp.json` registers it for Claude Code, using `.shhh-dev/` as its data folder so
-testing never touches the real inbox. To work against the real accounts instead:
-`claude mcp add shhh -- /path/to/shhh-cli mcp`.
+While the Shhh app is open it serves the same tools on `mcp.sock` in its data folder, and
+`shhh-cli mcp` just relays stdio to it, so an agent drives the app's own engine (no second set of
+connections, no double sends, changes show in the window). With the app closed, `shhh-cli mcp`
+starts its own engine on the same data. `shhh-cli mcp --sandbox` uses `./.shhh-dev` instead.
+
+The repo's `.mcp.json` registers two servers through `scripts/shhh-mcp.sh`, which runs an
+already-built `shhh-cli` (so Claude Code doesn't time out waiting for cargo): `shhh` (real data,
+the open app) and `shhh-sandbox` (`.shhh-dev/`). Build once with
+`cargo build --release -p shhh-app --bin shhh-cli`; `SHHH_CLI` picks a specific binary.
 
 ### The sandbox network
 

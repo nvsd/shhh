@@ -172,6 +172,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
             return;
         }
     };
+    // Agents (shhh-cli mcp) drive this engine through a socket while the window is open.
+    crate::mcp::listen(crate::ops::Ops::new(engine.clone()));
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;

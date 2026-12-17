@@ -1,9 +1,12 @@
 {
   "mcpServers": {
     "shhh": {
-      "command": "cargo",
-      "args": ["run", "-q", "-p", "shhh-app", "--bin", "shhh-cli", "--", "mcp"],
-      "env": { "SHHH_DATA_DIR": ".shhh-dev" }
+      "command": "./scripts/shhh-mcp.sh",
+      "args": []
+    },
+    "shhh-sandbox": {
+      "command": "./scripts/shhh-mcp.sh",
+      "args": ["--sandbox"]
     }
   }
 }

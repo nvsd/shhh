@@ -37,12 +37,17 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  mcp";
+  mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
+                       --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let json = take_flag(&mut args, "--json");
     let serving = args.first().map(String::as_str) == Some("mcp");
+    if serving && take_flag(&mut args, "--sandbox") && std::env::var_os("SHHH_DATA_DIR").is_none() {
+        // Before logging and the runtime start, so nothing else reads the environment yet.
+        unsafe { std::env::set_var("SHHH_DATA_DIR", ".shhh-dev") };
+    }
     logs::init(!serving);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
     if let Err(e) = rt.block_on(run(args, json)) {
@@ -110,6 +115,17 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
             }
         }
         return Ok(());
+    }
+    if cmd == "mcp" {
+        // The app is open on this data folder: drive it instead of starting a second engine.
+        if let Some(done) = mcp::proxy_to_app().await {
+            // Exit outright: the stdin reader is a blocking thread the runtime would wait on.
+            if let Err(e) = done {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
     }
     shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.

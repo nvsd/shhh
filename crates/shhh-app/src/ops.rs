@@ -97,6 +97,7 @@ impl Default for LiveBrain {
     }
 }
 
+#[derive(Clone)]
 pub struct Ops {
     pub engine: EngineHandle,
     pub brain: Arc<Mutex<LiveBrain>>,

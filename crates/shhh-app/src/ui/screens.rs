@@ -550,7 +550,32 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
     let wrap = col().key("overlay").absolute(0.0, 0.0).w_full().h_full().fill(t.scrim).items_center().px(24.0);
     let wrap = if top { wrap.pt(96.0).pb(48.0) } else { wrap.justify_center() };
     wrap.on_background_press(|s: &mut State, tx: &mut Tx| s.close_overlay(tx))
-        .child(row().w_full().justify_center().child(inner.modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_overlay(tx))))
+        .child(row().key(format!("overlay/{}", overlay_tag(o))).w_full().justify_center().child(inner.modal_tx(true, |s: &mut State, tx: &mut Tx| s.close_overlay(tx))))
+}
+
+/// Which card the overlay shows. Each card (and each connect step) mounts fresh under its own
+/// key, so macOS accessibility never keeps the last card's frames and actions: pressing a row
+/// of one step must not run the row that sat there on the step before.
+fn overlay_tag(o: &Overlay) -> &'static str {
+    match o {
+        Overlay::Palette { new: true } => "new",
+        Overlay::Palette { new: false } => "palette",
+        Overlay::Settings => "settings",
+        Overlay::Remove(_) => "remove",
+        Overlay::Connect(c) => match c {
+            Connect::Pick => "pick",
+            Connect::Google { .. } => "google",
+            Connect::Waiting { .. } => "waiting",
+            Connect::DiscordRisk => "discord-risk",
+            Connect::Qr { .. } => "qr",
+            Connect::Emoji { .. } => "emoji",
+            Connect::Key { .. } => "key",
+            Connect::Failed { .. } => "failed",
+            Connect::Done { .. } => "done",
+            #[allow(unreachable_patterns)]
+            _ => "other",
+        },
+    }
 }
 
 /// A row in the palette: what it opens or does.

@@ -117,23 +117,70 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Claude Code's saved sign-in. It may exist more than once (one keychain item per config
+/// folder or account, plus `.credentials.json`), and old copies stay behind, so every copy is
+/// read and the one that lasts longest wins.
 async fn read_raw_credentials_json() -> Option<String> {
+    let mut found: Vec<String> = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = tokio::process::Command::new("security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
-            .output()
-            .await
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !s.is_empty() {
-                return Some(s);
+        for (service, account) in claude_keychain_items().await {
+            let mut args = vec!["find-generic-password".to_owned(), "-s".into(), service];
+            if let Some(a) = account {
+                args.push("-a".into());
+                args.push(a);
+            }
+            args.push("-w".into());
+            let run = tokio::process::Command::new("/usr/bin/security").args(&args).output();
+            if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(60), run).await
+                && out.status.success()
+            {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !s.is_empty() {
+                    found.push(s);
+                }
             }
         }
     }
-    let path = claude_config_dir()?.join(".credentials.json");
-    std::fs::read_to_string(path).ok()
+    if let Some(s) = claude_config_dir().and_then(|d| std::fs::read_to_string(d.join(".credentials.json")).ok()) {
+        found.push(s);
+    }
+    let expiry = |s: &String| {
+        serde_json::from_str::<Value>(s).ok().and_then(|v| v["claudeAiOauth"]["expiresAt"].as_u64()).unwrap_or(0)
+    };
+    found.into_iter().max_by_key(expiry)
+}
+
+/// Every keychain item named `Claude Code-credentials…` (names only; no secrets are read here).
+#[cfg(target_os = "macos")]
+async fn claude_keychain_items() -> Vec<(String, Option<String>)> {
+    let mut items = vec![("Claude Code-credentials".to_owned(), None)];
+    let run = tokio::process::Command::new("/usr/bin/security").arg("dump-keychain").output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(20), run).await else { return items };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = |line: &str| line.split_once("=\"").map(|(_, v)| v.trim_end().trim_end_matches('"').to_owned());
+    let (mut svce, mut acct): (Option<String>, Option<String>) = (None, None);
+    let mut flush = |svce: &mut Option<String>, acct: &mut Option<String>| {
+        if let Some(s) = svce.take().filter(|s| s.starts_with("Claude Code-credentials")) {
+            let pair = (s, acct.clone());
+            if !items.contains(&pair) {
+                items.push(pair);
+            }
+        }
+        *acct = None;
+    };
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("keychain:") {
+            flush(&mut svce, &mut acct);
+        } else if t.starts_with("\"svce\"") {
+            svce = value(t);
+        } else if t.starts_with("\"acct\"") {
+            acct = value(t);
+        }
+    }
+    flush(&mut svce, &mut acct);
+    items
 }
 
 /// Parses Claude Code's `.credentials.json` + `.claude.json` blobs into [`ClaudeCodeCreds`].
@@ -974,7 +1021,13 @@ impl Login for ClaudeProjectsLogin {
             self.api_base.clone(),
             self.creds_provider.clone(),
         );
-        match client.probe().await {
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(90), client.probe()).await;
+        let probe = probe.unwrap_or_else(|_| {
+            Err(ConnectorError::NeedsSignIn(
+                "Couldn't read Claude Code's sign-in in time. If macOS asked for keychain access, allow it, then try again.".into(),
+            ))
+        });
+        match probe {
             Ok(org_id) => {
                 let secret = crate::AiSecret::claude_projects(ClaudeProjectsSecret {
                     organization_id: org_id,

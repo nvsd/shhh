@@ -219,14 +219,46 @@ fn scope_menu(s: &State, t: &Theme) -> El {
     opts = add(opts, "scope/unread".into(), item("Unread", Some(Glyph::Dot), None, "⌘2", &Scope::Unread, 0), Scope::Unread);
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
     for (i, ch) in model::CHANNELS.iter().enumerate() {
-        let accounts: Vec<_> = s.accounts.iter().filter(|a| a.channel == *ch).collect();
-        // Fi has no account of its own: its texts come through the Google Messages pairing.
-        if accounts.is_empty() && !s.convos.iter().any(|c| c.channel == *ch) {
+        let accounts: Vec<_> = s
+            .accounts
+            .iter()
+            .filter(|a| {
+                if *ch == Channel::GoogleFi {
+                    matches!(a.channel, Channel::GoogleFi | Channel::GoogleMessages)
+                } else {
+                    a.channel == *ch
+                }
+            })
+            .collect();
+        let has_convos = s.convos.iter().any(|c| {
+            if *ch == Channel::GoogleFi {
+                matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
+            } else {
+                c.channel == *ch
+            }
+        });
+        if accounts.is_empty() && !has_convos {
+            continue;
+        }
+        if *ch == Channel::Ai {
+            for a in accounts {
+                let sc = Scope::Account(a.id.clone());
+                let brand = Brand::of(a.channel, a.id.as_str());
+                let it = item(&a.label, None, Some(brand), "", &sc, unread_in(&|c| c.account == a.id));
+                opts = add(opts, format!("scope/{}", a.id.as_str()), it, sc);
+            }
             continue;
         }
         let sc = Scope::Channel(*ch);
         let key = format!("⌘{}", i + 3);
-        opts = add(opts, format!("scope/{}", model::short(*ch)), item(model::short(*ch), None, Some((*ch).into()), &key, &sc, unread_in(&|c| c.channel == *ch)), sc);
+        let count = unread_in(&|c| {
+            if *ch == Channel::GoogleFi {
+                matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
+            } else {
+                c.channel == *ch
+            }
+        });
+        opts = add(opts, format!("scope/{}", model::short(*ch)), item(model::short(*ch), None, Some((*ch).into()), &key, &sc, count), sc);
         if accounts.len() > 1 {
             for a in accounts {
                 let sc = Scope::Account(a.id.clone());
@@ -238,7 +270,7 @@ fn scope_menu(s: &State, t: &Theme) -> El {
         }
     }
     opts = opts.child(el().w_full().h(0.5).my(4.0).fill(t.line));
-    opts = add(opts, "scope/archived".into(), item("Archived", Some(Glyph::Archive), None, "⌘8", &Scope::Archived, 0), Scope::Archived);
+    opts = add(opts, "scope/archived".into(), item("Archived", Some(Glyph::Archive), None, "⌘6", &Scope::Archived, 0), Scope::Archived);
     menu_card(t)
         .key("scope/menu")
         .role("listbox")

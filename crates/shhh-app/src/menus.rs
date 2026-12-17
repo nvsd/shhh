@@ -12,29 +12,25 @@ fn key(s: &str) -> Shortcut {
     s.parse().unwrap_or_else(|e| panic!("menu shortcut {s}: {e:?}"))
 }
 
-/// The scope each of ⌘1–⌘8 shows, with its menu title.
-pub const SCOPES: [(char, &str); 8] = [
+/// The scope each of ⌘1–⌘6 shows, with its menu title.
+pub const SCOPES: [(char, &str); 6] = [
     ('1', "Inbox"),
     ('2', "Unread"),
-    ('3', "Google Messages"),
-    ('4', "Google Fi"),
-    ('5', "Discord"),
-    ('6', "Email"),
-    ('7', "AI"),
-    ('8', "Archived"),
+    ('3', "Google Fi"),
+    ('4', "Discord"),
+    ('5', "Email"),
+    ('6', "Archived"),
 ];
 
-/// The scope `digit` (1–8) switches to.
+/// The scope `digit` (1–6) switches to.
 pub fn scope_for(digit: u32) -> Option<Scope> {
     Some(match digit {
         1 => Scope::Inbox,
         2 => Scope::Unread,
-        3 => Scope::Channel(Channel::GoogleMessages),
-        4 => Scope::Channel(Channel::GoogleFi),
-        5 => Scope::Channel(Channel::Discord),
-        6 => Scope::Channel(Channel::Email),
-        7 => Scope::Channel(Channel::Ai),
-        8 => Scope::Archived,
+        3 => Scope::Channel(Channel::GoogleFi),
+        4 => Scope::Channel(Channel::Discord),
+        5 => Scope::Channel(Channel::Email),
+        6 => Scope::Archived,
         _ => return None,
     })
 }

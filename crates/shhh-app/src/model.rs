@@ -394,6 +394,9 @@ impl Scope {
         match self {
             Scope::Inbox => c.in_inbox(),
             Scope::Unread => c.in_inbox() && c.unread > 0,
+            Scope::Channel(Channel::GoogleFi) => {
+                !c.archived && matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
+            }
             Scope::Channel(ch) => !c.archived && c.channel == *ch,
             Scope::Account(a) => !c.archived && &c.account == a,
             Scope::Archived => c.archived,
@@ -413,9 +416,9 @@ pub fn short(c: Channel) -> &'static str {
     }
 }
 
-/// The order channels appear in the scope control and the connect list.
-pub const CHANNELS: [Channel; 5] =
-    [Channel::GoogleMessages, Channel::GoogleFi, Channel::Discord, Channel::Email, Channel::Ai];
+/// The order channels appear in the scope control.
+pub const CHANNELS: [Channel; 4] =
+    [Channel::GoogleFi, Channel::Discord, Channel::Email, Channel::Ai];
 
 /// What a channel's sign-in asks of the person, in the connect list.
 pub fn connect_hint(c: Channel) -> &'static str {

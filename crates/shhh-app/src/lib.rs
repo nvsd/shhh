@@ -1200,28 +1200,57 @@ impl State {
         push(0.2, "scope:inbox".into(), "Show Inbox".into(), "Switch to Inbox".into(), "⌘1", Some(Glyph::Inbox), None, Slash::Scope(Scope::Inbox));
         push(0.2, "scope:unread".into(), "Show Unread".into(), "Switch to Unread".into(), "⌘2", Some(Glyph::Dot), None, Slash::Scope(Scope::Unread));
         for (i, ch) in model::CHANNELS.iter().enumerate() {
-            let accounts: Vec<_> = self.accounts.iter().filter(|a| a.channel == *ch).collect();
-            if accounts.is_empty() && !self.convos.iter().any(|c| c.channel == *ch) {
+            let accounts: Vec<_> = self
+                .accounts
+                .iter()
+                .filter(|a| {
+                    if *ch == Channel::GoogleFi {
+                        matches!(a.channel, Channel::GoogleFi | Channel::GoogleMessages)
+                    } else {
+                        a.channel == *ch
+                    }
+                })
+                .collect();
+            let has_convos = self.convos.iter().any(|c| {
+                if *ch == Channel::GoogleFi {
+                    matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
+                } else {
+                    c.channel == *ch
+                }
+            });
+            if accounts.is_empty() && !has_convos {
+                continue;
+            }
+            if *ch == Channel::Ai {
+                for a in accounts {
+                    push(
+                        0.15,
+                        format!("scope:{}", a.id.as_str()),
+                        format!("Show {}", a.label),
+                        format!("Filter list to {}", if a.handle.is_empty() { &a.label } else { &a.handle }),
+                        "",
+                        None,
+                        Some(Brand::of(a.channel, a.id.as_str())),
+                        Slash::Scope(Scope::Account(a.id.clone())),
+                    );
+                }
                 continue;
             }
             let key: &'static str = match i {
                 0 => "⌘3",
                 1 => "⌘4",
                 2 => "⌘5",
-                3 => "⌘6",
-                4 => "⌘7",
                 _ => "",
             };
             let short = model::short(*ch);
-            let scope_brand = if *ch == Channel::Ai { ai_brand } else { Some((*ch).into()) };
             push(
                 0.15,
                 format!("scope:{}", ch.key()),
                 format!("Show {short}"),
                 format!("Filter list to {short}"),
                 key,
-                scope_brand.is_none().then_some(Glyph::Inbox),
-                scope_brand,
+                None,
+                Some((*ch).into()),
                 Slash::Scope(Scope::Channel(*ch)),
             );
             if accounts.len() > 1 {
@@ -1239,7 +1268,7 @@ impl State {
                 }
             }
         }
-        push(0.15, "scope:archived".into(), "Show Archived".into(), "Switch to Archived".into(), "⌘8", Some(Glyph::Archive), None, Slash::Scope(Scope::Archived));
+        push(0.15, "scope:archived".into(), "Show Archived".into(), "Switch to Archived".into(), "⌘6", Some(Glyph::Archive), None, Slash::Scope(Scope::Archived));
 
         // Connect accounts, driven from the unified ConnectorSpec registry.
         for spec in connectors::prompt_specs() {

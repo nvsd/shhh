@@ -176,7 +176,9 @@ fn slash_followed_by_text_is_sent_as_text() {
     rt.update(|s, _| s.draft.replace_text("/shrug ok"));
     settle(&mut rt);
     assert!(rt.find("slash/menu").is_none());
+}
 
+#[test]
 fn catch_up_opens_nothing_and_marks_nothing_read() {
     let mut rt = runtime();
     let before = rt.state.selected.clone();

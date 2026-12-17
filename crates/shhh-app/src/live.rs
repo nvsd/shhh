@@ -262,6 +262,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Cmd::Login(channel, variant) => {
                         if let Some(h) = login.take() { h.abort(); }
+                        crate::backend::note_added(channel, variant);
                         match e.login(channel, variant) {
                             Ok(flow) => {
                                 let (itx, irx) = unbounded_channel();
@@ -293,7 +294,11 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         if let Some(h) = login.take() { h.abort(); }
                         Ok(())
                     }
-                    Cmd::Remove(a) => e.remove_account(&a, true).await.map_err(err),
+                    Cmd::Remove(a) => {
+                        let r = e.remove_account(&a, true).await.map_err(err);
+                        crate::backend::note_removed(&a);
+                        r
+                    }
                     Cmd::Restart(a) => { e.stop_account(&a); e.start_account(&a); Ok(()) }
                 };
                 if let Err(x) = r {

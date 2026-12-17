@@ -47,6 +47,11 @@ pub trait ConnectorFactory: Send + Sync {
     fn needs_secret(&self) -> bool {
         true
     }
+
+    /// The same, for one account: some accounts of a channel have nothing to sign in to.
+    fn needs_secret_for(&self, _account: &AccountId) -> bool {
+        self.needs_secret()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -760,7 +765,7 @@ async fn supervise(
         let key = account.0.clone();
         let secret = match blocking(move || secrets.get(&key)).await {
             Ok(Some(s)) => s,
-            Ok(None) if !factory.needs_secret() => Vec::new(),
+            Ok(None) if !factory.needs_secret_for(&account) => Vec::new(),
             Ok(None) => {
                 emit_state(AccountState::NeedsSignIn("Sign in again".into())).await;
                 return;

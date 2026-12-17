@@ -56,7 +56,7 @@ fn tools() -> Vec<Value> {
         tool("pin_thread", "Pins or unpins a thread.", json!({"thread": thread, "pinned": {"type": "boolean"}}), &["thread", "pinned"]),
         tool("wait_for_events", "Waits and reports what changed: account states, updated threads, new messages with text, typing. Use after sending or to watch a sync.", json!({
             "seconds": {"type": "integer", "description": "How long to listen (default 10, max 120)"}, "max_batches": limit}), &[]),
-        tool("sign_in_start", "Starts adding an account. Returns the first step and a flow id for sign_in_next. Networks: gmail, discord, messages, claude, openai, gemini, sandbox (offline test network).", json!({"network": {"type": "string"}}), &["network"]),
+        tool("sign_in_start", "Starts adding an account. Returns the first step and a flow id for sign_in_next. Networks: gmail, discord, messages, claude, claude-projects, gemini-ultra, openai, gemini, claude-code, codex, chatgpt-history, sandbox (offline test network).", json!({"network": {"type": "string"}}), &["network"]),
         tool("sign_in_next", "Continues a sign-in. With no input it waits for the step in progress (browser, QR scan, emoji tap). Give `secret` for ask_secret, `cookies` for web_sign_in, or `cancel`.", json!({
             "flow": {"type": "string"}, "secret": {"type": "string"}, "cookies": {"type": "object", "additionalProperties": {"type": "string"}}, "cancel": {"type": "boolean"}}), &["flow"]),
         tool("remove_account", "Removes an account and its keychain entry; delete_data also drops its messages.", json!({"account": {"type": "string"}, "delete_data": {"type": "boolean"}}), &["account"]),
@@ -111,6 +111,7 @@ impl Server {
             "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
             "sign_in_start" => {
                 let (channel, variant) = ops::network(need(a, "network")?)?;
+                crate::backend::note_added(channel, variant);
                 let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
                 let step = flow.next(None).await;
                 let id = format!("flow{}", shhh_core::local_id());

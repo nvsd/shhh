@@ -101,8 +101,13 @@ impl ConnectorFactory for AiFactory {
     }
 
     fn build(&self, init: ConnectorInit) -> Result<Arc<dyn Connector>, ConnectorError> {
+        // Coding agents on this computer (`ai:claude-code`, `ai:codex`) go by the account id,
+        // never by what the keychain holds: they have no key, and a missing or stray entry must
+        // not send them down the API-key path ("Add the key again").
+        if let Some(agent) = agents::Agent::from_account(&init.account) {
+            return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
+        }
         let raw: serde_json::Value = serde_json::from_slice(&init.secret).unwrap_or_default();
-        // Coding agents on this computer (`ai:claude-code`, `ai:codex`).
         if let Some(agent) = raw["agent"].as_str().and_then(agents::Agent::from_key) {
             return Ok(Arc::new(agents::AgentConnector::new(agent, init.sink)?));
         }
@@ -126,6 +131,11 @@ impl ConnectorFactory for AiFactory {
             model: Box::new(client),
             sink: init.sink,
         }))
+    }
+
+    /// Coding agents read files on this computer; they start without a keychain entry.
+    fn needs_secret_for(&self, account: &shhh_core::AccountId) -> bool {
+        agents::Agent::from_account(account).is_none()
     }
 
     /// `variant` is the provider key: `claude`, `claude-projects`, `gemini-ultra`, `openai` or

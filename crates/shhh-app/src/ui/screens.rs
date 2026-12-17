@@ -679,11 +679,10 @@ fn settings(s: &State, t: &Theme) -> El {
             r = r.child(text(state).font(ty::SM).color(color).shrink().truncate());
         }
         if let Some(act) = action {
-            let ch = a.channel;
             let id = a.id.clone();
             r = r.child(link(format!("acct/{}/fix", a.id.as_str()), act, ty::SM_500, t.sig, t).on_press(move |s: &mut State, tx: &mut Tx| {
                 if matches!(s.account(&id).map(|a| &a.state), Some(AccountState::NeedsSignIn(_))) {
-                    s.sign_in(ch, tx)
+                    s.sign_in_account(&id, tx)
                 } else {
                     s.notice_action(id.as_str(), tx)
                 }
@@ -908,7 +907,8 @@ fn connect(s: &State, step: &Connect, t: &Theme) -> El {
                     .child(
                         button("connect/chatgpt", "Sign in to ChatGPT", Kind::Secondary, t)
                             .on_press(|s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some("chatgpt-web"), tx)),
-                    ),
+                    )
+                    .child(agent_buttons(t)),
             )
             .child(words("Or paste an API key to start new chats here. It stays in your keychain.", t))
             .child(
@@ -1012,4 +1012,18 @@ impl Margin for El {
     fn ml_frac_safe(self) -> Self {
         self.ml(200.0).shrink()
     }
+}
+
+/// Claude Code and Codex, when their sessions are on this computer: one press adds them, no
+/// sign-in. Also how a removed one comes back.
+fn agent_buttons(t: &Theme) -> El {
+    let mut r = row().w_full().gap(8.0);
+    for a in shhh_ai::agents::Agent::present() {
+        let key = a.key();
+        r = r.child(
+            button(format!("connect/{key}"), a.name(), Kind::Secondary, t)
+                .on_press(move |s: &mut State, tx: &mut Tx| s.begin_login(Channel::Ai, Some(key), tx)),
+        );
+    }
+    r
 }

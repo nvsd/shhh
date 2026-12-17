@@ -393,7 +393,9 @@ impl Ops {
     }
 
     pub async fn remove(&self, account: &str, delete_data: bool) -> OpResult {
-        self.engine.remove_account(&AccountId(account.to_owned()), delete_data).await.map_err(err)?;
+        let id = AccountId(account.to_owned());
+        self.engine.remove_account(&id, delete_data).await.map_err(err)?;
+        crate::backend::note_removed(&id);
         Ok(json!({"removed": account, "deleted_data": delete_data}))
     }
 

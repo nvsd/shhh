@@ -29,7 +29,7 @@ use shhh_core::{LoginInput, LoginStep, relative_label};
 
 const USAGE: &str = "usage: shhh-cli [--json] <command>
   status | doctor | logs [n] | update [--check] [--force]
-  add <gmail|discord|messages|claude|claude-projects|gemini-ultra|openai|gemini|sandbox> | remove <account> [--delete-data]
+  add <gmail|discord|messages|claude|claude-projects|gemini-ultra|openai|gemini|claude-code|codex|chatgpt-history|sandbox> | remove <account> [--delete-data]
   sync [seconds]
   inbox [--unread] [--channel email|discord|gmessages|fi|ai|other] [n]
   read <thread> [n] [--mark-read] | send <thread> <text> | retry <local-id>
@@ -175,6 +175,7 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
 
 async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
     let (channel, variant) = ops::network(network)?;
+    backend::note_added(channel, variant);
     let mut flow = o.engine.login(channel, variant).map_err(|e| e.to_string())?;
     let mut input = None;
     let mut web: Option<shhh_app::web_window::WebWindow> = None;

@@ -109,24 +109,45 @@ pub async fn start(autostart: bool) -> Result<EngineHandle, shhh_sync::EngineErr
     Ok(engine)
 }
 
-/// Adds Claude Code and Codex as AI accounts the first time their sessions are found on this
-/// computer: nothing to sign in to. Each is added once; removing it keeps it removed.
+/// Keeps Claude Code and Codex as AI accounts whenever their sessions are on this computer:
+/// nothing to sign in to. Runs on every start, so an agent account that went missing or got
+/// stuck signed out comes back by itself. Only removing it on purpose keeps it away (a
+/// `removed-<key>` marker in the data folder, cleared when it's added again).
 pub async fn add_local_agents(engine: &EngineHandle, dir: &std::path::Path) {
-    let have: Vec<String> = engine
-        .accounts()
-        .await
-        .map(|a| a.into_iter().map(|a| a.id.to_string()).collect())
-        .unwrap_or_default();
+    let have = engine.accounts().await.unwrap_or_default();
     for agent in shhh_ai::agents::Agent::present() {
-        let id = AccountId::new(Channel::Ai, agent.key()).to_string();
-        let marker = dir.join(format!("added-{}", agent.key()));
-        if have.contains(&id) || marker.exists() {
+        // Earlier builds marked "added once" and then never looked again.
+        let _ = std::fs::remove_file(dir.join(format!("added-{}", agent.key())));
+        if dir.join(removed_marker(agent.key())).exists() {
+            continue;
+        }
+        let id = AccountId::new(Channel::Ai, agent.key());
+        if have.iter().any(|a| a.id == id && !matches!(a.state, shhh_core::model::AccountState::NeedsSignIn(_))) {
             continue;
         }
         let Ok(mut flow) = engine.login(Channel::Ai, Some(agent.key())) else { continue };
         if let shhh_core::LoginStep::Done(_) = flow.next(None).await {
-            let _ = std::fs::write(&marker, b"");
             tracing::info!(agent = agent.key(), "added local agent sessions");
         }
+    }
+}
+
+fn removed_marker(key: &str) -> String {
+    format!("removed-{key}")
+}
+
+/// Call when someone removes an account: a removed Claude Code or Codex stays removed.
+pub fn note_removed(id: &AccountId) {
+    if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
+        let _ = std::fs::write(data_dir().join(removed_marker(a.key())), b"");
+    }
+}
+
+/// Call when someone adds an account by hand: Claude Code or Codex comes back on every start.
+pub fn note_added(channel: Channel, variant: Option<&str>) {
+    if channel == Channel::Ai
+        && let Some(a) = variant.and_then(shhh_ai::agents::Agent::from_key)
+    {
+        let _ = std::fs::remove_file(data_dir().join(removed_marker(a.key())));
     }
 }

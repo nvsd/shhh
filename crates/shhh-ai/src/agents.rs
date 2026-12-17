@@ -47,6 +47,11 @@ impl Agent {
         Agent::ALL.into_iter().find(|a| a.key() == k)
     }
 
+    /// The agent an AI account id names (`ai:claude-code`, `ai:codex`).
+    pub fn from_account(id: &shhh_core::AccountId) -> Option<Agent> {
+        (id.channel() == Some(Channel::Ai)).then(|| Agent::from_key(id.who())).flatten()
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "Claude Code",
@@ -169,7 +174,14 @@ impl Session {
         while let Some(i) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=i).collect();
             self.lines += 1;
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let line = line.trim();
+            // Some writers put a record number before the JSON; read from the first brace.
+            let Some(v) = serde_json::from_str::<Value>(line)
+                .ok()
+                .or_else(|| serde_json::from_str(&line[line.find('{')?..]).ok())
+            else {
+                continue;
+            };
             let entry = match agent {
                 Agent::ClaudeCode => self.claude_line(&v),
                 Agent::Codex => self.codex_line(&v),
@@ -248,7 +260,36 @@ impl Session {
         }
     }
 
+    /// Whether `text` from that side already arrived in this turn. Codex writes each message
+    /// twice in some versions (an `event_msg` and a `response_item`) and once in others (Codex
+    /// Desktop), so both are read and the second copy dropped.
+    fn said_this_turn(&self, from_me: bool, text: &str) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|e| e.from_me == from_me)
+            .any(|e| e.text.trim() == text.trim())
+    }
+
     fn codex_line(&mut self, v: &Value) -> Option<Entry> {
+        // Codex Desktop numbers its records ("ordinal") and may wrap the record in an envelope.
+        let v = if v["type"].is_string() {
+            v
+        } else {
+            ["item", "record", "rollout_item", "entry", "line"]
+                .iter()
+                .map(|k| &v[*k])
+                .find(|x| x["type"].is_string())
+                .unwrap_or(v)
+        };
+        let entry = self.codex_record(v)?;
+        if self.said_this_turn(entry.from_me, &entry.text) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn codex_record(&mut self, v: &Value) -> Option<Entry> {
         let p = &v["payload"];
         let at = v["timestamp"].as_str().and_then(iso_time);
         if let Some(t) = at {
@@ -290,6 +331,58 @@ impl Session {
                     return None;
                 }
                 Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            ("response_item", "message") => {
+                let from_me = match p["role"].as_str() {
+                    Some("user") => true,
+                    Some("assistant") => false,
+                    _ => return None,
+                };
+                // Codex Desktop labels each piece: only "user.text" is the person; AGENTS.md and
+                // other instructions also arrive as role "user".
+                let kinds = &p["internal_chat_message_metadata_passthrough"]["content_item_kinds"];
+                if from_me
+                    && let Some(k) = kinds.as_array()
+                    && !k.iter().any(|k| k == "user.text")
+                {
+                    return None;
+                }
+                let text = content_text(&p["content"], &["input_text", "output_text", "text"]);
+                let text = text.trim();
+                if text.is_empty() || is_injected(text) || text.starts_with("# AGENTS.md instructions") {
+                    return None;
+                }
+                if from_me {
+                    self.mid_turn = true;
+                    let text = spoken(text);
+                    if text.is_empty() {
+                        return None;
+                    }
+                    return Some(Entry { id, from_me, text, at: at.unwrap_or(self.last_at) });
+                }
+                Some(Entry { id, from_me, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
+            }
+            // Codex Desktop also reports finished items as events.
+            ("event_msg", "item_completed") => {
+                let item = &p["item"];
+                let from_me = match item["type"].as_str() {
+                    Some("UserMessage") => true,
+                    Some("AgentMessage") => false,
+                    _ => return None,
+                };
+                let text = content_text(&item["content"], &["text", "Text", "input_text", "output_text"]);
+                let text = text.trim();
+                if text.is_empty() || is_injected(text) {
+                    return None;
+                }
+                let text = if from_me { spoken(text) } else { text.to_owned() };
+                if text.is_empty() {
+                    return None;
+                }
+                if from_me {
+                    self.mid_turn = true;
+                }
+                Some(Entry { id, from_me, text, at: at.unwrap_or(self.last_at) })
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
                 self.mid_turn = true;
@@ -842,6 +935,46 @@ mod tests {
         assert_eq!(s.title(), "add a test");
         assert_eq!(s.activity(0, 10), Activity::Waiting);
         assert_eq!(s.subtitle(Activity::Waiting), "app · dev · waiting on you");
+    }
+
+    #[test]
+    fn reads_a_codex_desktop_rollout() {
+        // Codex Desktop (0.177.1): numbered records; each message as a response item and an
+        // item_completed event; AGENTS.md arrives as role "user".
+        let t = [
+            r##"{"timestamp":"2026-12-17T08:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":"d-1","session_id":"d-1","cwd":"/Users/z/app","originator":"Codex Desktop","cli_version":"0.177.1","account_scoped":true,"creator_user_id":"u","source":"vscode"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":2,"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"be good"}]}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:01Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /Users/z/app"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:02Z","ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the build"}],"internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:02Z","ordinal":5,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"m1","content":[{"type":"text","text":"fix the build"}]}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:03Z","ordinal":6,"type":"response_item","payload":{"type":"custom_tool_call","call_id":"c","name":"exec","input":"ls"}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:09Z","ordinal":7,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"Fixed."}],"phase":"final"}}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:09Z","ordinal":8,"type":"response_item","payload":{"type":"message","role":"assistant","status":"completed","phase":"final","content":[{"type":"output_text","text":"Fixed.","annotations":[]}]}}"##,
+            r##"{"timestamp":"2026-12-17T08:00:10Z","ordinal":9,"type":"event_msg","payload":{"type":"task_complete"}}"##,
+        ];
+        let mut s = Session::new("x".into());
+        let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
+        assert_eq!(s.id, "d-1");
+        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "fix the build"), (false, "Fixed.")]);
+        assert_eq!(s.title(), "fix the build");
+        assert_eq!(s.activity(0, 10), Activity::Waiting);
+        assert_eq!(s.subtitle(Activity::Waiting), "app · waiting on you");
+    }
+
+    #[test]
+    fn codex_messages_written_twice_show_once() {
+        let t = [
+            r#"{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"c-2"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:02Z","type":"event_msg","payload":{"type":"agent_message","message":"Done."}}"#,
+            r#"{"timestamp":"2026-12-17T08:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}"#,
+            r#"7 {"timestamp":"2026-12-17T08:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"continue"}}"#,
+        ];
+        let mut s = Session::new("x".into());
+        let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
+        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "continue"), (false, "Done."), (true, "continue")]);
     }
 
     #[test]

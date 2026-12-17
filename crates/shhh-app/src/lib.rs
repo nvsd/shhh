@@ -610,7 +610,7 @@ impl State {
             k => {
                 if let Some(a) = self.accounts.iter().find(|a| a.id.as_str() == k).cloned() {
                     match a.state {
-                        AccountState::NeedsSignIn(_) => self.sign_in(a.channel, tx),
+                        AccountState::NeedsSignIn(_) => self.sign_in_account(&a.id, tx),
                         _ if a.channel == Channel::Discord => {
                             let _ = tx.open_url("https://discord.com/app");
                         }
@@ -631,8 +631,8 @@ impl State {
 
     /// The fix for the open conversation's account: sign in again.
     pub fn fix_account(&mut self, tx: &mut Tx) {
-        if let Some(c) = self.current().map(|c| c.channel) {
-            self.sign_in(c, tx);
+        if let Some(id) = self.current().map(|c| c.account.clone()) {
+            self.sign_in_account(&id, tx);
         }
     }
 
@@ -696,6 +696,16 @@ impl State {
         }
     }
 
+    /// Signs one account in again. Claude Code and Codex have nothing to sign in to: they're
+    /// added again straight away.
+    pub fn sign_in_account(&mut self, id: &AccountId, tx: &mut Tx) {
+        if let Some(a) = shhh_ai::agents::Agent::from_account(id) {
+            self.begin_login(Channel::Ai, Some(a.key()), tx);
+        } else if let Some(c) = id.channel() {
+            self.sign_in(c, tx);
+        }
+    }
+
     /// Starts the real sign-in. Without a backend it walks the sample through the same cards.
     pub fn begin_login(&mut self, c: Channel, variant: Option<&'static str>, _tx: &mut Tx) {
         let step = match (c, variant) {
@@ -706,6 +716,9 @@ impl State {
             }
             (Channel::Ai, Some("claude-projects")) => Connect::Waiting { who: "Claude Projects".into() },
             (Channel::Ai, Some("gemini-ultra")) => Connect::Waiting { who: "Gemini Ultra".into() },
+            (Channel::Ai, Some(k)) if shhh_ai::agents::Agent::from_key(k).is_some() => {
+                Connect::Waiting { who: shhh_ai::agents::Agent::from_key(k).map_or("", |a| a.name()).into() }
+            }
             _ => Connect::Waiting { who: "the network".into() },
         };
         self.overlay = Some(Overlay::Connect(step));

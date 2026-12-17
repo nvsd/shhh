@@ -18,32 +18,46 @@ echo "Building release binaries..."
 # Without Go, cargo can't build the Google Messages helper (shhh-gm), so take the one CI built
 # for the latest GitHub release. Set SHHH_NO_FETCH=1 to skip that.
 REPO="${SHHH_RELEASE_REPO:-nvsd/shhh}"
+GM_FROM="cargo build"
 fetch_gm() {
   [[ "$(uname -m)" == "arm64" ]] || { echo "Releases only carry an Apple silicon helper." >&2; return 1; }
   local base="https://github.com/$REPO/releases/latest/download"
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  local get=(curl -fSL --retry 3 --retry-all-errors --connect-timeout 15)
   echo "Go isn't installed, so fetching the Google Messages helper from the latest release..."
-  if curl -fsSL "$base/shhh-gm-macos-arm64" -o "$tmp/shhh-gm"; then
+  echo "  trying $base/shhh-gm-macos-arm64"
+  if "${get[@]}" -s "$base/shhh-gm-macos-arm64" -o "$tmp/shhh-gm" 2>/dev/null; then
     # Check it against the release's checksums when they list it.
-    if curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/sums" && grep -q " shhh-gm-macos-arm64\$" "$tmp/sums"; then
+    if "${get[@]}" -s "$base/SHA256SUMS.txt" -o "$tmp/sums" 2>/dev/null && grep -q " shhh-gm-macos-arm64\$" "$tmp/sums"; then
       local want got
       want="$(awk '$2 == "shhh-gm-macos-arm64" { print $1 }' "$tmp/sums")"
       got="$(shasum -a 256 "$tmp/shhh-gm" | awk '{ print $1 }')"
-      [[ "$want" == "$got" ]] || { echo "The downloaded helper doesn't match the release checksum." >&2; return 1; }
+      [[ "$want" == "$got" ]] || { echo "  the downloaded helper doesn't match the release checksum" >&2; return 1; }
     fi
+    GM_FROM="release asset shhh-gm-macos-arm64"
   else
-    # Older releases only have the app itself: take the helper out of it.
-    curl -fsSL "$base/Shhh-macos-arm64.tar.gz" -o "$tmp/app.tar.gz" || return 1
-    tar -xzf "$tmp/app.tar.gz" -C "$tmp" Shhh.app/Contents/MacOS/shhh-gm || return 1
+    # This release has no separate helper: take it out of the app download.
+    echo "  not there; taking it out of $base/Shhh-macos-arm64.tar.gz"
+    rm -f "$tmp/shhh-gm"
+    "${get[@]}" -# "$base/Shhh-macos-arm64.tar.gz" -o "$tmp/app.tar.gz" || { echo "  couldn't download the app" >&2; return 1; }
+    tar -xzf "$tmp/app.tar.gz" -C "$tmp" Shhh.app/Contents/MacOS/shhh-gm || { echo "  the app download has no shhh-gm" >&2; return 1; }
     mv "$tmp/Shhh.app/Contents/MacOS/shhh-gm" "$tmp/shhh-gm"
+    GM_FROM="Shhh-macos-arm64.tar.gz from the latest release"
   fi
   chmod +x "$tmp/shhh-gm"
-  mv "$tmp/shhh-gm" "$GM"
+  mv -f "$tmp/shhh-gm" "$GM"
 }
 
 if ! command -v go >/dev/null 2>&1 && [[ "${SHHH_NO_FETCH:-0}" == "0" ]]; then
-  fetch_gm || echo "warning: couldn't fetch the Google Messages helper; keeping whatever is in target/release." >&2
+  if ! fetch_gm; then
+    GM_FROM="an older build left in target/release (the download failed)"
+    echo "warning: couldn't fetch the Google Messages helper." >&2
+  fi
+fi
+
+if [[ -x "$GM" ]]; then
+  echo "Google Messages helper: $GM_FROM ($(stat -f '%Sm' "$GM" 2>/dev/null || date -r "$GM"), sha256 $(shasum -a 256 "$GM" | cut -c1-12))"
 fi
 
 if [[ ! -x "$GM" ]]; then

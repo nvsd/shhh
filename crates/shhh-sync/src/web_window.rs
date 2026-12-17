@@ -39,11 +39,24 @@ pub fn locate() -> Option<PathBuf> {
 
 impl WebWindow {
     pub fn open() -> Result<WebWindow, String> {
+        Self::open_with_profile(None)
+    }
+
+    /// Opens `shhh-web` with an isolated, persistent per-account cookie/storage profile on macOS.
+    pub fn open_profile(profile: &str) -> Result<WebWindow, String> {
+        Self::open_with_profile(Some(profile))
+    }
+
+    fn open_with_profile(profile: Option<&str>) -> Result<WebWindow, String> {
         let bin = locate().ok_or(
             "Shhh's web window (shhh-web) isn't installed next to Shhh. Rebuild with \
              `cargo build --release --workspace` and bundle again.",
         )?;
-        let mut child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        if let Some(p) = profile.filter(|s| !s.is_empty()) {
+            cmd.arg("--profile").arg(p);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

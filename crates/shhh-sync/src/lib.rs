@@ -938,7 +938,7 @@ async fn supervise(
         }
         let jitter = Duration::from_millis(rand::random::<u64>() % 1000);
         tokio::time::sleep(backoff + jitter).await;
-        backoff = (backoff * 2).min(Duration::from_secs(300));
+        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 

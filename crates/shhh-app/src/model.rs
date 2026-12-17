@@ -765,11 +765,13 @@ pub fn as_phone(q: &str) -> Option<String> {
 /// The assistant an AI account starts new chats with, when it can ("Claude").
 pub fn chat_name(account: &AccountId) -> Option<&'static str> {
     let (_, who) = account.as_str().split_once(':')?;
-    match who {
-        "gemini-ultra" => Some("Gemini"),
-        "antigravity" => Some("Antigravity"),
-        _ => shhh_ai::Provider::from_key(who).map(|p| p.name()),
+    if who == "gemini-ultra" || who.starts_with("gemini-ultra:") {
+        return Some("Gemini");
     }
+    if who == "antigravity" {
+        return Some("Antigravity");
+    }
+    shhh_ai::Provider::from_key(who).map(|p| p.name())
 }
 
 impl Convo {

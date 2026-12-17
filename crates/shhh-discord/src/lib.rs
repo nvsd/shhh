@@ -257,6 +257,8 @@ const CATCH_UP_MESSAGES: u32 = 25;
 
 pub struct DiscordConnector {
     secret: DiscordSecret,
+    /// Current token (updated in-place if Discord rotates it in `localStorage`).
+    token: Mutex<String>,
     sink: EventSink,
     rest: tokio::sync::RwLock<Rest>,
     /// Hidden `shhh-web` browser window on `discord.com` (real WKWebView TLS + Cloudflare cookies).
@@ -282,8 +284,10 @@ impl DiscordConnector {
         let rest = Rest::with_base(&endpoints.api, Some(secret.token.clone()));
         let mut users = Users::default();
         users.me = secret.user_id.clone();
+        let token = Mutex::new(secret.token.clone());
         DiscordConnector {
             secret,
+            token,
             sink,
             rest: tokio::sync::RwLock::new(rest),
             web: tokio::sync::Mutex::new(None),
@@ -291,6 +295,52 @@ impl DiscordConnector {
             endpoints,
             state: Mutex::new(State { users, ..Default::default() }),
         }
+    }
+
+    fn current_token(&self) -> String {
+        self.token.lock().unwrap().clone()
+    }
+
+    /// Silently re-reads Discord's token from `shhh-web`'s live `localStorage` after a `401`,
+    /// saving the rotated token to the keychain so a routine refresh never signs the user out.
+    async fn refresh_web_token(&self) -> bool {
+        let js = r#"(() => {
+            try {
+                const f = document.createElement("iframe");
+                document.documentElement.appendChild(f);
+                let t = f.contentWindow.localStorage.getItem("token");
+                f.remove();
+                if (!t) return { token: "" };
+                try { t = JSON.parse(t); } catch (e) {}
+                return { token: typeof t === "string" ? t : "" };
+            } catch (e) { return { token: "" }; }
+        })()"#;
+        let found = {
+            let mut guard = self.web.lock().await;
+            let Some(w) = guard.as_mut() else { return false };
+            w.ask("Discord", "", &[], Some(js), false).await.ok()
+        };
+        let Some(new_tok) = found
+            .and_then(|m| m.get("token").cloned())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if new_tok == self.current_token() {
+            return false;
+        }
+        *self.token.lock().unwrap() = new_tok.clone();
+        let secret = serde_json::to_vec(&DiscordSecret {
+            token: new_tok,
+            user_id: self.secret.user_id.clone(),
+        })
+        .unwrap_or_default();
+        if !secret.is_empty() {
+            let _ = self.sink.emit(Event::Secret { secret }).await;
+        }
+        tracing::info!(user_id = %self.secret.user_id, "discord token refreshed silently from web storage");
+        true
     }
 
     fn use_web(&self) -> bool {
@@ -311,70 +361,70 @@ impl DiscordConnector {
     ) -> Result<Value, ConnectorError> {
         use base64::Engine as _;
         let url_path = format!("/api/v9/{}", path.trim_start_matches('/'));
-        let token_js = serde_json::to_string(&self.secret.token).unwrap_or_default();
         let method_js = serde_json::to_string(method).unwrap_or_default();
         let path_js = serde_json::to_string(&url_path).unwrap_or_default();
-        let js = if !files.is_empty() {
-            let payload_str = serde_json::to_string(body_json.unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into());
-            let encoded: Vec<Value> = files
-                .iter()
-                .map(|(n, m, b)| {
-                    json!({
-                        "name": n,
-                        "mime": if m.is_empty() { "application/octet-stream" } else { m.as_str() },
-                        "b64": base64::engine::general_purpose::STANDARD.encode(b),
+        let mut refreshed_token = false;
+        for _ in 0..3 {
+            let token_js = serde_json::to_string(&self.current_token()).unwrap_or_default();
+            let js = if !files.is_empty() {
+                let payload_str = serde_json::to_string(body_json.unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into());
+                let encoded: Vec<Value> = files
+                    .iter()
+                    .map(|(n, m, b)| {
+                        json!({
+                            "name": n,
+                            "mime": if m.is_empty() { "application/octet-stream" } else { m.as_str() },
+                            "b64": base64::engine::general_purpose::STANDARD.encode(b),
+                        })
                     })
-                })
-                .collect();
-            let files_js = serde_json::to_string(&encoded).unwrap_or_else(|_| "[]".into());
-            let payload_js = serde_json::to_string(&payload_str).unwrap_or_default();
-            format!(
-                r#"(async () => {{
-                    const fd = new FormData();
-                    fd.append("payload_json", {payload_js});
-                    const files = {files_js};
-                    for (let i = 0; i < files.length; i++) {{
-                        const bin = atob(files[i].b64);
-                        const arr = new Uint8Array(bin.length);
-                        for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
-                        fd.append("files[" + i + "]", new Blob([arr], {{ type: files[i].mime }}), files[i].name);
-                    }}
-                    const r = await fetch({path_js}, {{
-                        method: {method_js},
-                        headers: {{ Authorization: {token_js} }},
-                        body: fd,
-                        credentials: "include",
-                    }});
-                    return {{ status: String(r.status), body: await r.text() }};
-                }})()"#
-            )
-        } else if let Some(b) = body_json {
-            let body_js = serde_json::to_string(&serde_json::to_string(b).unwrap_or_else(|_| "{}".into())).unwrap_or_default();
-            format!(
-                r#"(async () => {{
-                    const r = await fetch({path_js}, {{
-                        method: {method_js},
-                        headers: {{ Authorization: {token_js}, "Content-Type": "application/json" }},
-                        body: {body_js},
-                        credentials: "include",
-                    }});
-                    return {{ status: String(r.status), body: await r.text() }};
-                }})()"#
-            )
-        } else {
-            format!(
-                r#"(async () => {{
-                    const r = await fetch({path_js}, {{
-                        method: {method_js},
-                        headers: {{ Authorization: {token_js} }},
-                        credentials: "include",
-                    }});
-                    return {{ status: String(r.status), body: await r.text() }};
-                }})()"#
-            )
-        };
-
-        for _ in 0..2 {
+                    .collect();
+                let files_js = serde_json::to_string(&encoded).unwrap_or_else(|_| "[]".into());
+                let payload_js = serde_json::to_string(&payload_str).unwrap_or_default();
+                format!(
+                    r#"(async () => {{
+                        const fd = new FormData();
+                        fd.append("payload_json", {payload_js});
+                        const files = {files_js};
+                        for (let i = 0; i < files.length; i++) {{
+                            const bin = atob(files[i].b64);
+                            const arr = new Uint8Array(bin.length);
+                            for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+                            fd.append("files[" + i + "]", new Blob([arr], {{ type: files[i].mime }}), files[i].name);
+                        }}
+                        const r = await fetch({path_js}, {{
+                            method: {method_js},
+                            headers: {{ Authorization: {token_js} }},
+                            body: fd,
+                            credentials: "include",
+                        }});
+                        return {{ status: String(r.status), body: await r.text() }};
+                    }})()"#
+                )
+            } else if let Some(b) = body_json {
+                let body_js = serde_json::to_string(&serde_json::to_string(b).unwrap_or_else(|_| "{}".into())).unwrap_or_default();
+                format!(
+                    r#"(async () => {{
+                        const r = await fetch({path_js}, {{
+                            method: {method_js},
+                            headers: {{ Authorization: {token_js}, "Content-Type": "application/json" }},
+                            body: {body_js},
+                            credentials: "include",
+                        }});
+                        return {{ status: String(r.status), body: await r.text() }};
+                    }})()"#
+                )
+            } else {
+                format!(
+                    r#"(async () => {{
+                        const r = await fetch({path_js}, {{
+                            method: {method_js},
+                            headers: {{ Authorization: {token_js} }},
+                            credentials: "include",
+                        }});
+                        return {{ status: String(r.status), body: await r.text() }};
+                    }})()"#
+                )
+            };
             let answer = {
                 let mut guard = self.web.lock().await;
                 if guard.is_none() {
@@ -410,6 +460,10 @@ impl DiscordConnector {
                 continue;
             }
             if status == 401 {
+                if !refreshed_token && self.refresh_web_token().await {
+                    refreshed_token = true;
+                    continue;
+                }
                 tracing::warn!(path, "discord web fetch 401 unauthorized");
                 return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));
             }

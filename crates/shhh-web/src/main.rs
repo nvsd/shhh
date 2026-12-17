@@ -53,6 +53,43 @@ mod real {
     use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS, WindowExtMacOS};
     use tao::window::{Window, WindowBuilder};
     use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder};
+    #[cfg(target_os = "macos")]
+    use wry::WebViewBuilderExtDarwin;
+
+    /// Deterministic 16-byte identifier for macOS `WKWebsiteDataStore` profile isolation.
+    #[cfg(target_os = "macos")]
+    fn profile_uuid(name: &str) -> [u8; 16] {
+        let mut h1: u64 = 14695981039346656037;
+        let mut h2: u64 = 0xcbf29ce484222325 ^ 0x9e3779b97f4a7c15;
+        for b in name.as_bytes() {
+            h1 ^= *b as u64;
+            h1 = h1.wrapping_mul(1099511628211);
+            h2 ^= (*b as u64).wrapping_add(0x51);
+            h2 = h2.wrapping_mul(1099511628211);
+        }
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&h1.to_be_bytes());
+        out[8..].copy_from_slice(&h2.to_be_bytes());
+        // RFC 4122 v4/variant bits so WKWebsiteDataStore accepts it as a valid NSUUID.
+        out[6] = (out[6] & 0x0f) | 0x40;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        out
+    }
+
+    fn cli_profile() -> Option<String> {
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            if arg == "--profile" {
+                return it.next().filter(|s| !s.trim().is_empty());
+            }
+            if let Some(rest) = arg.strip_prefix("--profile=") {
+                if !rest.trim().is_empty() {
+                    return Some(rest.to_owned());
+                }
+            }
+        }
+        None
+    }
 
     /// Safari's own user agent. WKWebView's default leaves out "Version/… Safari/…", which
     /// Google reads as an embedded browser and may refuse to sign in.
@@ -263,6 +300,10 @@ mod real {
             });
         if let Some(ua) = USER_AGENT {
             builder = builder.with_user_agent(ua);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(profile) = cli_profile() {
+            builder = builder.with_data_store_identifier(profile_uuid(&profile));
         }
         let webview = match builder.build(&window) {
             Ok(w) => w,

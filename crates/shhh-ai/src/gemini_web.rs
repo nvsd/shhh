@@ -145,44 +145,53 @@ impl GeminiWebClient {
     }
 
     async fn web_fetch(&self, js: &str) -> Result<String, ConnectorError> {
-        let answer = {
-            let mut guard = self.web.lock().await;
-            let fresh = guard.is_none();
-            if fresh {
-                let w = shhh_sync::web_window::WebWindow::open().map_err(ConnectorError::Fatal)?;
-                *guard = Some(w);
-            }
-            let w = guard.as_mut().expect("opened");
-            let url = if fresh { format!("{}/app", self.base_url) } else { String::new() };
-            match w.ask("Gemini", &url, &[], Some(js), false).await {
-                Ok(a) => a,
-                Err(e) => {
-                    *guard = None;
-                    return Err(ConnectorError::Transient(format!("Gemini: {e}")));
+        for attempt in 0..2 {
+            let answer = {
+                let mut guard = self.web.lock().await;
+                let fresh = guard.is_none();
+                if fresh {
+                    let w = shhh_sync::web_window::WebWindow::open().map_err(ConnectorError::Fatal)?;
+                    *guard = Some(w);
                 }
-            }
-        };
-        if answer.get("signed_out").map(String::as_str) == Some("1") {
-            return Err(ConnectorError::NeedsSignIn(
-                "Gemini session expired. Sign in to Google again.".into(),
-            ));
-        }
-        if let Some(status) = answer.get("status").and_then(|s| s.parse::<u16>().ok()) {
-            if status == 401 || status == 403 {
+                let w = guard.as_mut().expect("opened");
+                let url = if fresh { format!("{}/app", self.base_url) } else { String::new() };
+                match w.ask("Gemini", &url, &[], Some(js), false).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        *guard = None;
+                        if attempt == 0 {
+                            tracing::info!(error = %e, "gemini shhh-web hiccup; reloading session");
+                            continue;
+                        }
+                        return Err(ConnectorError::Transient(format!("Gemini: {e}")));
+                    }
+                }
+            };
+            let signed_out = answer.get("signed_out").map(String::as_str) == Some("1");
+            let status = answer.get("status").and_then(|s| s.parse::<u16>().ok());
+            if signed_out || matches!(status, Some(401 | 403)) {
+                *self.web.lock().await = None;
+                if attempt == 0 {
+                    tracing::info!(signed_out, ?status, "gemini web session stale; reloading /app");
+                    continue;
+                }
                 return Err(ConnectorError::NeedsSignIn(
                     "Gemini session expired. Sign in to Google again.".into(),
                 ));
             }
-            if !(200..300).contains(&status) {
+            if let Some(code) = status
+                && !(200..300).contains(&code)
+            {
                 return Err(ConnectorError::transient(format!(
-                    "gemini.google.com returned HTTP {status}"
+                    "gemini.google.com returned HTTP {code}"
                 )));
             }
+            return answer
+                .get("body")
+                .cloned()
+                .ok_or_else(|| ConnectorError::transient("Gemini returned an empty response"));
         }
-        answer
-            .get("body")
-            .cloned()
-            .ok_or_else(|| ConnectorError::transient("Gemini returned an empty response"))
+        Err(ConnectorError::Transient("Gemini session reload failed".into()))
     }
 
     fn next_req_id(&self) -> u64 {
@@ -1022,7 +1031,7 @@ impl Connector for GeminiWebConnector {
 const GEMINI_SIGN_IN_JS: &str = r#"new Promise((resolve) => {
     const check = () => {
         if (location.hostname === "gemini.google.com" && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-            resolve({ web_session: "1" });
+            resolve({ web_session: "1", email: String(window.WIZ_global_data.oPEP7c || "") });
             return;
         }
         setTimeout(check, 400);
@@ -1060,6 +1069,12 @@ impl Login for GeminiWebLogin {
             Some(LoginInput::Cancel) => LoginStep::Failed { reason: "Cancelled".into() },
             Some(LoginInput::Cookies(map)) if self.asked => {
                 if map.get("web_session").map(String::as_str) == Some("1") {
+                    let email = map.get("email").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+                    let who = match &email {
+                        Some(e) => format!("{ACCOUNT_WHO}:{e}"),
+                        None => ACCOUNT_WHO.into(),
+                    };
+                    let handle = email.unwrap_or_else(|| "gemini.google.com".into());
                     let secret = GeminiWebSecret {
                         web_window: true,
                         base_url: self.base_url.clone(),
@@ -1067,9 +1082,9 @@ impl Login for GeminiWebLogin {
                     };
                     return LoginStep::Done(NewAccount {
                         channel: Channel::Ai,
-                        who: ACCOUNT_WHO.into(),
+                        who,
                         label: "Gemini Ultra".into(),
-                        handle: "gemini.google.com".into(),
+                        handle,
                         secret: serde_json::to_vec(&crate::AiSecret::gemini_web(secret))
                             .unwrap_or_default(),
                     });

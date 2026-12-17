@@ -1,0 +1,6 @@
+# <path> <ceiling>: line ceilings for files above 1500. Ceilings only go down.
+# Refresh with scripts/file-size.sh --update-exceptions.
+crates/shhh-app/src/lib.rs 1935
+crates/shhh-app/src/ui/comp.rs 2197
+crates/shhh-app/src/ui/screens.rs 1596
+crates/shhh-store/src/lib.rs 1666

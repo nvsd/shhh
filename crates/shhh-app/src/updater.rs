@@ -45,6 +45,8 @@ pub struct UpdateState {
     pub installed_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_tag: Option<String>,
 }
 
 /// Normalized release info parsed from either GitHub Releases API or a custom manifest.
@@ -164,6 +166,17 @@ fn save_state(data_dir: &Path, state: &UpdateState) {
 
 // ── Version & release parsing ───────────────────────────────────────────────────────────────
 
+/// Returns the last known remote release tag cached in `<data_dir>/update-state.json`.
+pub fn cached_latest_version(data_dir: &Path) -> Option<String> {
+    let state = load_state(data_dir);
+    state.latest_tag.or(state.installed_tag)
+}
+
+/// Formats a version or release tag consistently for display (strips a leading `v`/`V`).
+pub fn display_version(raw: &str) -> &str {
+    raw.trim().trim_start_matches(['v', 'V'])
+}
+
 /// Parses `"v0.1.2"` or `"0.1.2-rc1"` into `(0, 1, 2)`.
 pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let s = s.trim().trim_start_matches(['v', 'V']);
@@ -173,6 +186,28 @@ pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next().unwrap_or("0").parse().ok()?;
     Some((major, minor, patch))
+}
+
+/// Returns `true` when `latest` is a newer version than `current`.
+pub fn is_version_newer(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(rem)) => rem > cur,
+        _ => {
+            let c = display_version(current);
+            let l = display_version(latest);
+            !l.is_empty() && l != c
+        }
+    }
+}
+
+/// Extracts just the release version/tag from a GitHub Releases API or custom manifest payload.
+pub fn parse_release_version(v: &Value) -> Option<String> {
+    v["version"]
+        .as_str()
+        .or_else(|| v["tag_name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Returns `true` if `remote` is newer than `current` + `state`.
@@ -522,7 +557,7 @@ fn replace_file_atomically(staged: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// Spawns the updated app/binary detached and exits this process cleanly.
-fn relaunch_and_exit(current_exe: &Path) -> ! {
+pub fn relaunch_and_exit(current_exe: &Path) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "macos")]
     if let Some(app_bundle) = enclosing_app_bundle(current_exe) {
@@ -562,14 +597,17 @@ pub async fn check_and_install(
     };
 
     if !force && !is_newer(&current, &state, &release) {
+        state.latest_tag = Some(release.tag.clone());
         if new_etag.is_some() {
             state.etag = new_etag;
-            save_state(data_dir, &state);
         }
+        save_state(data_dir, &state);
         return Ok(UpdateOutcome::UpToDate { current });
     }
 
     if check_only {
+        state.latest_tag = Some(release.tag.clone());
+        save_state(data_dir, &state);
         return Ok(UpdateOutcome::Available {
             current,
             latest: release.tag,
@@ -607,6 +645,7 @@ pub async fn check_and_install(
     state.etag = new_etag;
     state.installed_tag = Some(release.tag.clone());
     state.installed_published_at = release.published_at.clone();
+    state.latest_tag = Some(release.tag.clone());
     save_state(data_dir, &state);
 
     info!("updated Shhh from {current} to {} at {}", release.tag, installed_path.display());
@@ -615,6 +654,48 @@ pub async fn check_and_install(
         to: release.tag,
         target: installed_path.display().to_string(),
     })
+}
+
+/// Checks the update endpoint for the latest published release version without downloading or
+/// installing anything. Respects `If-None-Match` ETag caching when a cached tag is already known.
+pub async fn check_latest_version(data_dir: &Path, url: &str) -> Result<String, String> {
+    let client = http_client();
+    let mut state = load_state(data_dir);
+    let mut req = client.get(url).header("Accept", "application/vnd.github+json");
+    if let Some(tok) = auth_token() {
+        req = req.bearer_auth(tok);
+    }
+    if state.latest_tag.is_some()
+        && let Some(tag) = state.etag.as_deref()
+    {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req.send().await.map_err(|e| format!("version check failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some(tag) = state.latest_tag
+    {
+        return Ok(tag);
+    }
+    if !resp.status().is_success() {
+        return Err(format!("version check returned HTTP {}", resp.status().as_u16()));
+    }
+    let new_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("invalid release metadata: {e}"))?;
+    let version = parse_release_version(&body)
+        .ok_or_else(|| "release metadata missing version".to_owned())?;
+    state.latest_tag = Some(version.clone());
+    if new_etag.is_some() {
+        state.etag = new_etag;
+    }
+    save_state(data_dir, &state);
+    Ok(version)
 }
 
 /// Spawns a background auto-update thread for the GUI / Mini app.
@@ -704,6 +785,7 @@ mod tests {
             etag: None,
             installed_tag: Some("latest".into()),
             installed_published_at: Some("2026-12-16T00:00:00Z".into()),
+            latest_tag: None,
         };
         assert!(!is_newer("0.1.0", &rolling_state, &make("latest", Some("2026-12-16T00:00:00Z"))));
         assert!(is_newer("0.1.0", &rolling_state, &make("latest", Some("2026-12-17T01:00:00Z"))));

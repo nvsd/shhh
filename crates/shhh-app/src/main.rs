@@ -29,8 +29,16 @@ fn main() {
             return;
         }
         shhh_app::updater::spawn_background(true);
-        shhh_app::menus::app()
-            .init(|| shhh_app::State::live(shhh_app::live::Bridge::start()))
-            .run();
+        let mut app = shhh_app::menus::app()
+            .keep_running()
+            .on_close_request(|s, tx| {
+                if !s.prefs.run_in_background {
+                    tx.quit();
+                }
+                rune::CloseResponse::Close
+            });
+        let handle = app.handle();
+        app = app.init(move || shhh_app::State::live(shhh_app::live::Bridge::start(), handle));
+        app.run();
     }
 }

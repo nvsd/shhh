@@ -282,14 +282,14 @@ async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {
             LoginStep::WebSignIn { url, cookies, extract_js, .. } => {
                 // The app opens a sign-in window and reads these itself. Here, sign in with a
                 // browser and paste them.
-                if extract_js.is_some() {
+                if extract_js.is_some() && cookies.is_empty() {
                     println!("Google wants a BotGuard check that needs the app's sign-in window.");
                     println!("Open {url}, run the page check, and paste its token (or leave empty):");
                     let token = prompt("token: ");
                     input = Some(LoginInput::Cookies(BTreeMap::from([("botguard_token".into(), token)])));
                     continue;
                 }
-                println!("Sign in at {url} (Firefox works best), then paste the Cookie header");
+                println!("Sign in at {url}, then paste the Cookie header");
                 println!(
                     "from any messages.google.com request in the network tab. Needed: {}",
                     cookies.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")

@@ -78,9 +78,10 @@ fn menus_run_the_same_actions_as_the_keys() {
         s.overlay = None;
         new.invoke(s, tx);
     });
-    assert_eq!(rt.state.overlay, Some(Overlay::Palette { new: true }));
+    assert!(rt.state.cmd_open && rt.state.cmd_new);
     let archived = find("scope-8").clone();
     rt.update(move |s, tx| {
+        s.cmd_open = false;
         s.overlay = None;
         archived.invoke(s, tx);
     });

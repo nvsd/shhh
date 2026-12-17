@@ -15,6 +15,7 @@ use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind, now_unix};
 
 pub mod backend;
+pub mod commands;
 pub mod discord_md;
 pub mod live;
 pub mod logs;
@@ -25,10 +26,11 @@ pub mod model;
 pub mod ops;
 pub mod plain;
 pub mod presence;
+pub mod rank;
 pub mod sample;
 pub mod sandbox;
-pub mod rank;
 pub mod single;
+pub mod tray;
 pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
@@ -74,7 +76,6 @@ pub enum ThemePref {
 /// What sits over the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
-    Palette { new: bool },
     Settings,
     Connect(Connect),
     /// "Remove work mail?"
@@ -149,21 +150,67 @@ pub enum Summary {
     Failed(String),
 }
 
-/// Settings that only change how this window behaves.
+/// An ad-hoc AI answer shown in the thin composer's top drawer.
 #[derive(Clone, Debug, PartialEq)]
+pub enum AiAnswer {
+    Thinking(String),
+    Ready { question: String, answer: String },
+    Failed { question: String, error: String },
+}
+
+/// Latest published Shhh release, shown in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LatestVersion {
+    #[default]
+    Checking,
+    Known(String),
+    Unavailable,
+}
+
+/// Settings that only change how this window behaves.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Prefs {
     /// 0: people only, 1: mentions and people, 2: nothing.
     pub notify: u8,
     pub show_text: bool,
     pub catch_up: bool,
     pub open_at_login: bool,
+    /// Keep Shhh running in the background and show an icon in the top bar / menu bar.
+    pub run_in_background: bool,
     /// Accounts never sent to AI.
     pub private: BTreeSet<AccountId>,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { notify: 1, show_text: true, catch_up: false, open_at_login: true, private: BTreeSet::new() }
+        Prefs {
+            notify: 1,
+            show_text: true,
+            catch_up: false,
+            open_at_login: true,
+            run_in_background: true,
+            private: BTreeSet::new(),
+        }
+    }
+}
+
+impl Prefs {
+    pub fn load(dir: &std::path::Path) -> Prefs {
+        std::fs::read_to_string(dir.join("prefs.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let tmp = dir.join("prefs.json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(tmp, dir.join("prefs.json"));
+            }
+        }
     }
 }
 
@@ -200,6 +247,18 @@ pub struct State {
     /// Emails whose quoted history is unfolded, by message id.
     pub quotes_open: BTreeSet<String>,
     pub overlay: Option<Overlay>,
+    /// `false` = thin composer + slide-up drawers (primary mode); `true` = expanded 2-pane view.
+    pub expanded_view: bool,
+    /// In thin mode, whether the thread/AI drawer behind the composer is open.
+    pub drawer_open: bool,
+    /// Ad-hoc AI answer shown in the thin mode's top drawer.
+    pub ai_answer: Option<AiAnswer>,
+    /// Brief inline feedback note in thin mode (e.g. "Archived Jordan") with Undo.
+    pub status_note: Option<String>,
+    /// Slide-up command drawer behind the composer (`⌘K` or `/`).
+    pub cmd_open: bool,
+    /// When `cmd_open`, filter to conversations (`⌘N`).
+    pub cmd_new: bool,
     pub palette: TextEdit,
     pub palette_sel: usize,
     pub key_field: TextEdit,
@@ -226,10 +285,18 @@ pub struct State {
     pub prefs: Prefs,
     /// The settings row whose options are open.
     pub expanded: Option<AccountId>,
+    /// The latest release version fetched from the update endpoint.
+    pub latest_version: LatestVersion,
+    /// An update download/install is currently in progress.
+    pub updating: bool,
     /// The backend, on a real run. `None` is the sample inbox.
     pub live: Option<live::Bridge>,
     /// Still waiting for the first data from the backend.
     pub loading: bool,
+    /// Handle to the running Rune app (present in live GUI runs).
+    app_handle: Option<rune::AppHandle<State>>,
+    /// Live top bar / menu bar icon when `prefs.run_in_background` is enabled.
+    tray: Option<rune::Tray>,
     /// Photos shown inline, by attachment remote id (`None`: asked for, or couldn't load).
     pub images: BTreeMap<String, Option<rune::image::Image>>,
     pub image_cache: Option<rune::ImageCache>,
@@ -261,6 +328,12 @@ impl State {
             email_open: false,
             quotes_open: BTreeSet::new(),
             overlay: None,
+            expanded_view: false,
+            drawer_open: false,
+            ai_answer: None,
+            status_note: None,
+            cmd_open: false,
+            cmd_new: false,
             palette: TextEdit::default(),
             palette_sel: 0,
             key_field: TextEdit::default(),
@@ -278,8 +351,12 @@ impl State {
             narrow_conv: false,
             prefs: Prefs::default(),
             expanded: None,
+            latest_version: LatestVersion::Checking,
+            updating: false,
             live: None,
             loading: false,
+            app_handle: None,
+            tray: None,
             images: BTreeMap::new(),
             image_cache: None,
             usage: rank::Usage::default(),
@@ -289,6 +366,8 @@ impl State {
     /// The canvas's sample inbox, timed relative to `now`, with Jordan open.
     pub fn sample(now: u64) -> State {
         let mut s = State::empty(now);
+        s.expanded_view = true;
+        s.latest_version = LatestVersion::Known(updater::current_version().to_owned());
         s.accounts = sample::accounts();
         s.convos = sample::convos(now);
         for c in &s.convos {
@@ -302,13 +381,80 @@ impl State {
         s
     }
 
-    /// A real run: everything comes from the backend as it starts.
-    pub fn live(bridge: live::Bridge) -> State {
+    /// A real run: starts in thin composer + drawers mode; `⌘E` promotes to the expanded view.
+    pub fn live(bridge: live::Bridge, app_handle: rune::AppHandle<State>) -> State {
+        let dir = backend::data_dir();
         let mut s = State::empty(now_unix());
+        s.expanded_view = false;
+        s.prefs = Prefs::load(&dir);
+        if let Some(tag) = updater::cached_latest_version(&dir) {
+            s.latest_version = LatestVersion::Known(tag);
+        }
         s.live = Some(bridge);
-        s.usage = rank::Usage::load(backend::data_dir().join("commands.json"));
+        s.app_handle = Some(app_handle);
+        s.usage = rank::Usage::load(dir.join("commands.json"));
         s.loading = true;
         s
+    }
+
+    /// Saves preferences to disk during a live run (no-op in demo/headless/tests).
+    pub fn save_prefs(&self) {
+        if self.app_handle.is_some() {
+            self.prefs.save(&backend::data_dir());
+        }
+    }
+
+    /// Creates or drops the top bar / menu bar icon to match `prefs.run_in_background`.
+    pub fn sync_tray(&mut self) {
+        if self.prefs.run_in_background {
+            let unread = self.unread_total();
+            if let Some(tray) = &self.tray {
+                tray::update_unread(tray, unread);
+            } else if let Some(handle) = self.app_handle.clone() {
+                self.tray = tray::create(handle, unread);
+            }
+        } else {
+            self.tray = None;
+        }
+    }
+
+    /// Toggles background/topbar mode, persisting the preference and updating the tray icon.
+    pub fn toggle_run_in_background(&mut self) {
+        self.prefs.run_in_background = !self.prefs.run_in_background;
+        self.save_prefs();
+        self.sync_tray();
+    }
+
+    /// Returns the newer version string (formatted for display) if an update is available.
+    pub fn update_available(&self) -> Option<&str> {
+        let LatestVersion::Known(tag) = &self.latest_version else {
+            return None;
+        };
+        if updater::is_version_newer(updater::current_version(), tag) {
+            Some(updater::display_version(tag))
+        } else {
+            None
+        }
+    }
+
+    /// Downloads, installs, and relaunches into the latest version.
+    pub fn install_update(&mut self) {
+        if self.updating {
+            return;
+        }
+        self.updating = true;
+        self.error = None;
+        self.cmd(live::Cmd::InstallUpdate);
+    }
+
+    /// Requests a fresh latest-version check from the backend.
+    pub fn refresh_latest_version(&mut self) {
+        if self.live.is_some() {
+            if matches!(self.latest_version, LatestVersion::Unavailable) {
+                self.latest_version = LatestVersion::Checking;
+            }
+            self.cmd(live::Cmd::CheckUpdate);
+        }
     }
 
     fn cmd(&self, c: live::Cmd) {
@@ -417,6 +563,9 @@ impl State {
     pub fn open(&mut self, id: ThreadId, tx: &mut Tx) {
         self.select(id);
         self.narrow_conv = true;
+        self.drawer_open = true;
+        self.ai_answer = None;
+        self.status_note = None;
         self.scope_open = false;
         self.scroll_conv(tx);
     }
@@ -428,6 +577,67 @@ impl State {
             tx.scroll_to_y("conv/scroll", 0.0);
         } else {
             tx.scroll_to_bottom_instant("conv/scroll");
+        }
+    }
+
+    /// Promotes from thin composer + drawers to the expanded 2-pane view, or collapses back,
+    /// preserving the active conversation, draft, and undo stack with zero state loss.
+    pub fn toggle_expanded(&mut self, tx: &mut Tx) {
+        self.expanded_view = !self.expanded_view;
+        self.cmd_open = false;
+        self.status_note = None;
+        if self.expanded_view && self.selected.is_none()
+            && let Some(id) = self.visible().first().map(|c| c.id.clone())
+        {
+            self.select(id);
+        }
+        tx.scroll_to_bottom_instant("conv/scroll");
+    }
+
+    pub fn set_expanded(&mut self, expanded: bool, tx: &mut Tx) {
+        if self.expanded_view != expanded {
+            self.toggle_expanded(tx);
+        }
+    }
+
+    /// Closes the top thread/AI drawer in thin mode while keeping the composer focused.
+    pub fn close_drawer(&mut self) {
+        self.drawer_open = false;
+        self.ai_answer = None;
+    }
+
+    /// Opens the newest unread conversation directly into the drawer (or expands if none).
+    pub fn open_next_unread(&mut self, tx: &mut Tx) {
+        let next = self
+            .convos
+            .iter()
+            .filter(|c| !c.archived && c.hot())
+            .max_by_key(|c| c.last_activity)
+            .map(|c| c.id.clone());
+        if let Some(id) = next {
+            self.open(id, tx);
+            tx.focus("composer", false);
+        } else {
+            self.set_expanded(true, tx);
+        }
+    }
+
+    /// Asks AI a question directly from the thin composer and displays the reply in the top drawer.
+    pub fn ask_ai(&mut self, question: String) {
+        let q = question.trim().to_owned();
+        if q.is_empty() {
+            return;
+        }
+        self.status_note = None;
+        self.drawer_open = true;
+        if self.live.is_some() {
+            self.ai_answer = Some(AiAnswer::Thinking(q.clone()));
+            self.cmd(live::Cmd::AskAi(q));
+        } else {
+            self.ai_answer = Some(AiAnswer::Ready {
+                question: q,
+                answer: "You have 4 unread conversations: Jordan confirmed dinner Thursday, #help wrapped up, Northwind sent invoice #2041, and Corner Pharmacy left a voicemail.".into(),
+            });
         }
     }
 
@@ -469,6 +679,9 @@ impl State {
         self.scope = scope;
         self.scope_open = false;
         self.close_search();
+        if !self.expanded_view {
+            self.expanded_view = true;
+        }
         if let Some(id) = self.visible().first().map(|c| c.id.clone())
             && !self.current().is_some_and(|c| self.scope.admits(c))
         {
@@ -496,6 +709,18 @@ impl State {
         });
         self.apply(id, action, None);
         self.undo.push(Undo { thread: id.clone(), action, before });
+        if !self.expanded_view {
+            let verb = match action {
+                Action::Archive => if before == 0 { "Archived" } else { "Unarchived" },
+                Action::Pin => if before == 0 { "Pinned" } else { "Unpinned" },
+                Action::Mute => if before == 0 { "Muted" } else { "Unmuted" },
+                Action::MarkUnread => "Marked unread:",
+            };
+            self.status_note = Some(format!("{verb} {}", c.title));
+            if matches!(action, Action::Archive | Action::MarkUnread) {
+                self.drawer_open = false;
+            }
+        }
         if let Some(next) = next {
             match next {
                 Some(n) => self.peek(n),
@@ -536,6 +761,7 @@ impl State {
 
     pub fn undo(&mut self, tx: &mut Tx) {
         if let Some(u) = self.undo.pop() {
+            self.status_note = None;
             self.apply(&u.thread, u.action, Some(u.before));
             if u.action == Action::Archive {
                 self.open(u.thread, tx);
@@ -552,11 +778,19 @@ impl State {
                 return;
             }
         }
-        let Some(id) = self.selected.clone() else { return };
         let body = self.draft.text.trim().to_owned();
         if body.is_empty() {
             return;
         }
+        // In thin mode without an open conversation drawer (or while viewing an AI answer),
+        // the composer defaults to asking AI directly.
+        if !self.expanded_view && (!self.drawer_open || self.ai_answer.is_some() || self.selected.is_none()) {
+            self.draft.clear();
+            self.draft_ai = false;
+            self.ask_ai(body);
+            return;
+        }
+        let Some(id) = self.selected.clone() else { return };
         self.now = self.now.max(now_unix());
         if self.live.is_some() {
             self.cmd(live::Cmd::Send(id.clone(), body.clone()));
@@ -802,11 +1036,20 @@ impl State {
     // ---- overlays --------------------------------------------------------------------------
 
     pub fn open_palette(&mut self, new: bool, tx: &mut Tx) {
-        self.overlay = Some(Overlay::Palette { new });
+        self.cmd_open = true;
+        self.cmd_new = new;
+        self.overlay = None;
         self.palette.clear();
         self.palette_sel = 0;
         self.scope_open = false;
-        tx.focus("palette/input", false);
+        tx.focus("composer", false);
+    }
+
+    pub fn close_commands(&mut self) {
+        self.cmd_open = false;
+        self.cmd_new = false;
+        self.palette.clear();
+        self.palette_sel = 0;
     }
 
     pub fn close_overlay(&mut self, tx: &mut Tx) {
@@ -823,8 +1066,10 @@ impl State {
     }
 
     pub fn open_settings(&mut self) {
+        self.close_commands();
         self.overlay = Some(Overlay::Settings);
         self.scope_open = false;
+        self.refresh_latest_version();
     }
 
     /// "Add account": the channel list.
@@ -963,16 +1208,14 @@ impl State {
     /// too while nothing is focused (or only an empty composer is) and nothing is open.
     pub fn nav_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(by) = ctrl_np(ev) {
-            if let Some(o) = &self.overlay {
-                if let Overlay::Palette { new } = o {
-                    let n = ui::screens::palette_len(self, *new);
-                    if n > 0 {
-                        self.palette_sel = wrap(self.palette_sel.min(n - 1), by, n);
-                    }
-                } else {
-                    let scope = format!("overlay/{}", ui::screens::overlay_tag(o));
-                    if by > 0 { tx.focus_next_in(scope, true) } else { tx.focus_previous_in(scope, true) }
+            if self.cmd_open {
+                let n = commands::query_commands(self, &self.palette.text, self.cmd_new).len();
+                if n > 0 {
+                    self.palette_sel = wrap(self.palette_sel.min(n - 1), by, n);
                 }
+            } else if let Some(o) = &self.overlay {
+                let scope = format!("overlay/{}", ui::screens::overlay_tag(o));
+                if by > 0 { tx.focus_next_in(scope, true) } else { tx.focus_previous_in(scope, true) }
             } else if self.scope_open {
                 if by > 0 { tx.focus_next_in("scope/menu", true) } else { tx.focus_previous_in("scope/menu", true) }
             } else if self.slash_query().is_some() {
@@ -1021,10 +1264,10 @@ impl State {
 
     /// Window-wide shortcuts. Letters (J, K, E, U, P, M, R) only work outside text fields.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let typing = tx.focused().is_some_and(|k| k == "composer" || k == "search" || k == "palette/input" || k == "key");
+        let typing = tx.focused().is_some_and(|k| k == "composer" || k == "search" || k == "key");
         if ev.is_command('k') {
-            if matches!(self.overlay, Some(Overlay::Palette { .. })) {
-                self.close_overlay(tx);
+            if self.cmd_open && !self.cmd_new {
+                self.close_commands();
             } else {
                 self.open_palette(false, tx);
             }
@@ -1032,6 +1275,10 @@ impl State {
         }
         if ev.is_command('n') {
             self.open_palette(true, tx);
+            return true;
+        }
+        if ev.is_command('e') {
+            self.toggle_expanded(tx);
             return true;
         }
         if ev.is_command(',') {
@@ -1043,6 +1290,9 @@ impl State {
             return true;
         }
         if ev.is_command('f') {
+            if !self.expanded_view {
+                self.expanded_view = true;
+            }
             self.open_search(tx);
             return true;
         }
@@ -1063,7 +1313,7 @@ impl State {
         if ev.key == Key::Escape {
             return self.escape(tx);
         }
-        if typing || self.overlay.is_some() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        if typing || self.overlay.is_some() || self.cmd_open || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
             return false;
         }
         let id = self.selected.clone();
@@ -1092,11 +1342,13 @@ impl State {
         true
     }
 
-    /// Escape steps back one level: overlay, then search, then the composer, then the
-    /// narrow conversation.
+    /// Escape steps back one level: overlay, command drawer, scope menu, search, AI draft,
+    /// thin-mode top drawer, composer blur, then narrow conversation.
     pub fn escape(&mut self, tx: &mut Tx) -> bool {
         if self.overlay.is_some() {
             self.close_overlay(tx);
+        } else if self.cmd_open {
+            self.close_commands();
         } else if self.scope_open {
             self.scope_open = false;
         } else if self.searching {
@@ -1105,6 +1357,10 @@ impl State {
             self.draft.clear();
             self.draft_ai = false;
             self.slash_sel = 0;
+        } else if !self.expanded_view && (self.ai_answer.is_some() || self.drawer_open) {
+            self.close_drawer();
+        } else if !self.expanded_view && self.status_note.is_some() {
+            self.status_note = None;
         } else if tx.focused() == Some("composer") {
             tx.blur();
         } else if self.narrow_conv {
@@ -1249,6 +1505,7 @@ impl State {
                 {
                     // nothing: the login step closes it
                 }
+                self.sync_tray();
             }
             U::Messages { thread, msgs } => {
                 // Photos show inline: ask for each one's bytes once.
@@ -1379,7 +1636,29 @@ impl State {
                 self.pick(Channel::Ai, tx);
             }
             U::CatchUp(r) => {
-                self.catch_up = Some(r.unwrap_or_else(|e| plain::plain(None, &e, plain::Context::App)))
+                self.catch_up = Some(r.unwrap_or_else(|e| plain::plain(None, &e, plain::Context::App)));
+            }
+            U::AiAnswer { question, result } => {
+                self.drawer_open = true;
+                self.ai_answer = Some(match result {
+                    Ok(answer) => AiAnswer::Ready { question, answer },
+                    Err(error) => AiAnswer::Failed { question, error },
+                });
+            }
+            U::LatestVersion(res) => match res {
+                Ok(tag) => self.latest_version = LatestVersion::Known(tag),
+                Err(_) => {
+                    if !matches!(self.latest_version, LatestVersion::Known(_)) {
+                        self.latest_version = LatestVersion::Unavailable;
+                    }
+                }
+            },
+            U::UpdateFinished(res) => {
+                self.updating = false;
+                match res {
+                    Ok(tag) => self.latest_version = LatestVersion::Known(tag),
+                    Err(e) => self.error = Some(e),
+                }
             }
             U::Error(e) => self.error = Some(e),
             U::Show => rune_notify::bring_to_front(),
@@ -1477,8 +1756,19 @@ pub fn app_spec() -> AppSpec<State> {
                 s.search.replace_text("zebra");
                 s.search_changed_now();
             }),
-            ("palette", |s| s.overlay = Some(Overlay::Palette { new: false })),
-            ("new", |s| s.overlay = Some(Overlay::Palette { new: true })),
+            ("palette", |s| {
+                s.cmd_open = true;
+                s.cmd_new = false;
+            }),
+            ("palette-gemini", |s| {
+                s.cmd_open = true;
+                s.cmd_new = false;
+                s.palette.replace_text("gemini");
+            }),
+            ("new", |s| {
+                s.cmd_open = true;
+                s.cmd_new = true;
+            }),
             ("settings", |s| {
                 s.overlay = Some(Overlay::Settings);
                 s.expanded = s.accounts.iter().find(|a| a.label == "work").map(|a| a.id.clone());
@@ -1542,6 +1832,23 @@ pub fn app_spec() -> AppSpec<State> {
                 s.loading = false;
             }),
             ("narrow-conv", |s| s.narrow_conv = true),
+            ("update", |s| s.latest_version = LatestVersion::Known("v0.2.0".into())),
+            ("thin", |s| {
+                s.expanded_view = false;
+                s.drawer_open = false;
+            }),
+            ("thin-drawer", |s| {
+                s.expanded_view = false;
+                s.drawer_open = true;
+            }),
+            ("thin-ai", |s| {
+                s.expanded_view = false;
+                s.ask_ai("What's unread right now?".into());
+            }),
+            ("thin-cmd", |s| {
+                s.expanded_view = false;
+                s.cmd_open = true;
+            }),
         ],
         poll: Some(|s, _, tx| s.poll(tx)),
         on_key: Some(|s, ev, tx| s.key(ev, tx)),
@@ -1550,6 +1857,7 @@ pub fn app_spec() -> AppSpec<State> {
             if let Some(b) = &s.live {
                 b.set_waker(waker);
             }
+            s.sync_tray();
         }),
         ..AppSpec::new("Shhh", (1280.0, 800.0), State::default, ui::screens::view)
     }

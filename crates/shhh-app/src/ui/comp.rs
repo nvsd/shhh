@@ -5,7 +5,7 @@
 //! Every screen is built from these, so perfecting one perfects every place it appears. Each one
 //! follows its Seven Years component's "Made with" spec; the tokens are in `theme.rs`.
 
-use rune::{Align, Color, Cursor, El, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text, text_input};
+use rune::{Align, Color, Cursor, El, Key, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text, text_input};
 use shhh_core::{Channel, MessageStatus, ThreadId};
 
 use super::icons::{Brand, Glyph};
@@ -149,6 +149,74 @@ pub fn card(t: &Theme) -> El {
 /// Menu surface: the scope menu. Radius 12, shadow-2, 4 px inside.
 pub fn menu_card(t: &Theme) -> El {
     col().fill(t.over).border(0.5, t.line2).radius(12.0).lift(2, t).clip_rounded(12.0)
+}
+
+/// Seven Years grouped settings card: a single column of rows separated by hairlines.
+pub fn settings_card(rows: Vec<El>, t: &Theme) -> El {
+    let mut c = col().w_full().radius(12.0).fill(t.hov).border(0.5, t.line).clip_rounded(12.0);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            c = c.child(el().w_full().h(0.5).fill(t.line));
+        }
+        c = c.child(r);
+    }
+    c
+}
+
+/// One row inside a settings card: label (and optional muted description) on the left, control
+/// on the right.
+pub fn setting_row(label: &str, desc: Option<&str>, control: El, t: &Theme) -> El {
+    let left = match desc {
+        Some(d) => col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(label.to_owned()).font(ty::UI).color(t.ink))
+            .child(text(d.to_owned()).font(ty::META).color(t.ink3).wrap()),
+        None => el().grow(1.0).shrink().min_w(0.0).child(text(label.to_owned()).font(ty::UI).color(t.ink)),
+    };
+    row().w_full().min_h(44.0).px(16.0).py(10.0).gap(16.0).center_y().child(left).child(control)
+}
+
+/// Floating bottom-left pill shown when a newer version of Shhh is available.
+pub fn update_pill(version: &str, updating: bool, lift_above_hold: bool, t: &Theme) -> El {
+    let bottom = if lift_above_hold { 56.0 } else { 12.0 };
+    let mut pill = row()
+        .key("update/pill")
+        .role("status")
+        .label(if updating { format!("Updating to {version}") } else { format!("Update to {version} available") })
+        .left_frac(0.0)
+        .bottom_frac(0.0)
+        .ml(12.0)
+        .mb(bottom)
+        .h(36.0)
+        .radius(18.0)
+        .fill(t.over)
+        .border(0.5, t.line2)
+        .lift(2, t)
+        .center_y();
+    if updating {
+        pill = pill
+            .px(14.0)
+            .gap(8.0)
+            .child(waiting_dots(t))
+            .child(text(format!("Updating to {version}…")).font(ty::SM_NUM).color(t.ink2));
+    } else {
+        pill = pill
+            .pl(12.0)
+            .pr(4.0)
+            .gap(10.0)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.sig))
+                    .child(text(version.to_owned()).font(ty::SM_NUM).color(t.ink2)),
+            )
+            .child(button("update/now", "Update now", Kind::Primary, t).on_press(|s: &mut State| s.install_update()));
+    }
+    pill
 }
 
 /// Three signal dots: something is in progress.
@@ -597,10 +665,16 @@ pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> 
         scope = scope.child(count_pill(count, t).a11y_hidden());
     }
     scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3).a11y_hidden());
-    r.child(scope).child(spacer()).child(
-        icon_button("search/open", "Search", Glyph::Search, t.ink2, t)
-            .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),
-    )
+    r.child(scope)
+        .child(spacer())
+        .child(
+            icon_button("view/compact", "Collapse to composer (⌘E)", Glyph::Down, t.ink2, t)
+                .on_press(|s: &mut State, tx: &mut Tx| s.toggle_expanded(tx)),
+        )
+        .child(
+            icon_button("search/open", "Search", Glyph::Search, t.ink2, t)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),
+        )
 }
 
 // ── Notice ──────────────────────────────────────────────────────────────────────────────────
@@ -698,6 +772,7 @@ pub struct Empty {
 }
 
 /// The whole list region: header, notices, rows (or an empty state), and the hold bar.
+#[allow(clippy::too_many_arguments)]
 pub fn inbox_list(
     s: &State,
     title: &str,
@@ -778,7 +853,7 @@ pub fn inbox_list(
             el().key("list/bar")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .fill(t.side_bar)
-                .backdrop_blur(glass_blur())
+                .backdrop_blur(glass_blur()) // backdrop-blur: transient
                 .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
                 .child(list_header(s, title, count, lead, t)),
         ),
@@ -1769,10 +1844,64 @@ pub struct ComposerItem {
     pub send_key_hint: &'static str,
 }
 
-/// How far the `/` drawer tucks behind the composer: half the 48 px pill, so its square end hides.
+/// How far a drawer tucks behind the composer: half the 48 px pill, so its square end hides.
 const DRAWER_TUCK: f32 = 24.0;
 const DRAWER_OPEN: rune::Curve = rune::Curve::tween(0.2, rune::Easing::cubic(0.2, 0.0, 0.0, 1.0));
 const DRAWER_CLOSE: rune::Curve = rune::Curve::tween(0.15, rune::Easing::cubic(0.4, 0.0, 1.0, 1.0));
+
+/// Slide-up command drawer tucked 24 px behind the 48 px composer pill (matching Mini mode's
+/// Seven Years drawer geometry).
+fn command_drawer(s: &State, t: &Theme) -> El {
+    let items = crate::commands::query_commands(s, &s.palette.text, s.cmd_new);
+    let sel = s.palette_sel.min(items.len().saturating_sub(1));
+    let mut list = col()
+        .key("palette/list")
+        .role("listbox")
+        .w_full()
+        .px(8.0)
+        .pt(8.0)
+        .pb(4.0)
+        .max_h(340.0)
+        .scroll(rune::ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(12.0);
+    if items.is_empty() {
+        list = list.child(
+            el().w_full()
+                .px(12.0)
+                .py(14.0)
+                .child(text("No matching commands.").font(ty::SM).color(t.ink3)),
+        );
+    } else {
+        let mut last = String::new();
+        for (i, mut entry) in items.into_iter().enumerate() {
+            if entry.group != last {
+                list = list.child(group_label(&entry.group, t));
+                last = entry.group;
+            }
+            entry.item.selected = i == sel;
+            let exec = entry.exec;
+            list = list.child(
+                option(format!("palette/{i}"), &entry.item, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| crate::commands::execute(s, exec.clone(), tx)),
+            );
+        }
+    }
+    col()
+        .key("palette")
+        .role("dialog")
+        .label("Command palette")
+        .left_frac(0.0)
+        .right_frac(0.0)
+        .bottom_frac(0.0)
+        .mb(DRAWER_TUCK)
+        .pb(28.0)
+        .corners([24.0, 24.0, 0.0, 0.0])
+        .clip_corners([24.0, 24.0, 0.0, 0.0])
+        .fill(t.over)
+        .border(0.5, t.line2)
+        .lift(2, t)
+        .child(list)
+}
 
 /// The `/` list, as mini mode's drawer: it slides up from behind the composer, its square
 /// bottom tucked under the pill and its top corners rounded 24. Rows are 40 px, best match
@@ -1821,7 +1950,10 @@ fn slash_drawer(s: &State, t: &Theme) -> El {
         .key("slash/menu")
         .role("group")
         .label("Commands")
-        .w_full()
+        .left_frac(0.0)
+        .right_frac(0.0)
+        .bottom_frac(0.0)
+        .mb(DRAWER_TUCK)
         .corners([24.0, 24.0, 0.0, 0.0])
         .clip_corners([24.0, 24.0, 0.0, 0.0])
         .fill(t.over)
@@ -1835,8 +1967,14 @@ fn slash_drawer(s: &State, t: &Theme) -> El {
 }
 
 pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
+    composer_with_drawer(s, it, None, t)
+}
+
+/// The 48 px Seven Years composer pill, with an optional slide-up drawer tucked 24 px behind it.
+/// When `s.cmd_open` is true, the command drawer takes precedence behind the pill.
+pub fn composer_with_drawer(s: &State, it: &ComposerItem, top_drawer: Option<El>, t: &Theme) -> El {
     let mut c = col().key("composer/box").w_full().gap(8.0);
-    if !it.summary.is_empty() && it.fields.is_empty() {
+    if !s.cmd_open && !it.summary.is_empty() && it.fields.is_empty() {
         c = c.child(
             row()
                 .key("composer/summary")
@@ -1854,7 +1992,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
                 .child(icon(Glyph::Chevron, 12.0, t.ink3)),
         );
     }
-    if !it.fields.is_empty() {
+    if !s.cmd_open && !it.fields.is_empty() {
         let mut f = col().key("composer/fields").w_full().py(4.0).fill(t.over).border(0.5, t.line2).radius(16.0).clip_rounded(16.0);
         for (label, value) in &it.fields {
             f = f.child(
@@ -1871,7 +2009,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         }
         c = c.child(f);
     }
-    if let Some((why, action)) = &it.locked {
+    if !s.cmd_open && let Some((why, action)) = &it.locked {
         let mut l = row()
             .key("composer/locked")
             .role("status")
@@ -1889,8 +2027,82 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             l = l.child(link("composer/fix", a, ty::SM_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.fix_account(tx)));
         }
         c = c.child(l);
+    } else if s.cmd_open {
+        let placeholder = if s.cmd_new {
+            "Who to message"
+        } else {
+            "Type a command, setting, sign in, or conversation…"
+        };
+        let field = text_input(&s.palette, ty::MSG)
+            .key("composer")
+            .label(placeholder)
+            .placeholder(placeholder, t.ink3)
+            .color(t.ink)
+            .caret_color(t.ink)
+            .single_line()
+            .align_y(Align::Center)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .py(4.0)
+            .on_edit(|s: &mut State| &mut s.palette)
+            .on_input_change(|s: &mut State, _: &mut Tx| s.palette_sel = 0)
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let items = crate::commands::query_commands(s, &s.palette.text, s.cmd_new);
+                match ev.key {
+                    Key::Down => s.palette_sel = (s.palette_sel + 1).min(items.len().saturating_sub(1)),
+                    Key::Up => s.palette_sel = s.palette_sel.saturating_sub(1),
+                    Key::Enter => {
+                        let sel = s.palette_sel.min(items.len().saturating_sub(1));
+                        if let Some(entry) = items.into_iter().nth(sel) {
+                            crate::commands::execute(s, entry.exec, tx);
+                        }
+                    }
+                    _ => return false,
+                }
+                true
+            });
+        let lead = el()
+            .key("cmd/close-lead")
+            .role("button")
+            .label("Commands")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(32.0, 32.0)
+            .radius(16.0)
+            .fill(t.rise)
+            .center()
+            .on_press(|s: &mut State| s.close_commands())
+            .child(icon(Glyph::Search, 16.0, t.ink));
+        let esc_btn = el()
+            .key("cmd/esc")
+            .role("button")
+            .label("Close commands")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .h(32.0)
+            .px(6.0)
+            .center()
+            .on_press(|s: &mut State| s.close_commands())
+            .child(key_chip("esc", t));
+        let boxr = row()
+            .w_full()
+            .min_h(48.0)
+            .padding(8.0)
+            .gap(8.0)
+            .center_y()
+            .radius(24.0)
+            .fill(t.over)
+            .border(0.5, t.line2)
+            .lift(2, t)
+            .focus_within_ring(0.5, 0.0, t.ink3)
+            .child(lead)
+            .child(field)
+            .child(esc_btn);
+        let stack = el().w_full().child(command_drawer(s, t)).child(boxr);
+        c = c.child(stack);
     } else {
-        let can_send = !s.draft.text.trim().is_empty();
+        let can_send = !s.draft.text.trim().is_empty() && (s.current().is_some() || !s.expanded_view);
         let field = text_input(&s.draft, ty::MSG)
             .key("composer")
             .label(it.placeholder.clone())
@@ -1902,7 +2114,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .min_w(0.0)
             .py(4.0)
             .max_h(200.0)
-            .return_inserts_newline(s.current().is_some_and(|c| c.is_email()))
+            .return_inserts_newline(s.expanded_view && s.current().is_some_and(|c| c.is_email()))
             .on_edit(|s: &mut State| &mut s.draft)
             .on_input_change(|s: &mut State, _: &mut Tx| {
                 s.draft_ai = false;
@@ -1931,8 +2143,8 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
         let add = el()
             .key("attach")
             .role("button")
-            .label("Attach a file")
-            .help("Add files")
+            .label("Commands (⌘K)")
+            .help("Commands  ⌘K")
             .focusable(true)
             .cursor(Cursor::Pointer)
             .size(32.0, 32.0)
@@ -1942,6 +2154,7 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .hover_fill(t.hov)
             .press_fill(t.rise)
             .focus_ring(1.5, 1.0, t.focus)
+            .on_press(|s: &mut State, tx: &mut Tx| s.open_palette(false, tx))
             .child(icon(Glyph::Plus, 16.0, t.ink2));
         let boxr = row()
             .w_full()
@@ -1951,19 +2164,22 @@ pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
             .items_end()
             .radius(24.0)
             .fill(t.over)
-            .backdrop_blur(glass_blur())
             .border(0.5, t.line2)
             .lift(2, t)
             .focus_within_ring(0.5, 0.0, t.ink3)
             .child(add)
             .child(field)
             .child(send);
-        // The drawer sits right above the pill and the pill overlaps its bottom by TUCK, so a
-        // closed drawer hides entirely behind it and an open one grows upward only.
-        c = c.child(slash_drawer(s, t));
-        c = c.child(boxr.mt(-(DRAWER_TUCK + 8.0)));
+        let mut stack = el().w_full();
+        if s.slash_query().is_some() {
+            stack = stack.child(slash_drawer(s, t));
+        } else if let Some(drawer) = top_drawer {
+            stack = stack.child(drawer);
+        }
+        stack = stack.child(boxr);
+        c = c.child(stack);
     }
-    if it.note.is_some() || it.note_tag.is_some() {
+    if !s.cmd_open && (it.note.is_some() || it.note_tag.is_some()) {
         let mut n = row().key("composer/note").w_full().min_h(18.0).px(16.0).gap(12.0).center_y();
         if let Some(label) = &it.note_tag {
             n = n.child(text(label.clone()).font(ty::META_500).color(t.ai));

@@ -3,19 +3,19 @@
 //! components in `comp`, so the screens only arrange them.
 
 use rune::{Align, Color, Cursor, Cx, El, Key, Tx, col, el, row, spacer, text, text_input};
-use shhh_core::{AccountState, Channel, ThreadKind};
+use shhh_core::{AccountState, Channel};
 
 use super::comp::{
-    self, ComposerItem, Empty, HeadItem, Kind, ListEntry, MsgView, NoticeItem, OptionItem, RowItem, ThreadItem, Tone,
-    button, card, channel, conv_header, menu_card, tag, group_label, icon, icon_button, inbox_list, key_chip, link, option,
-    switch, waiting_dots,
+    self, ComposerItem, Empty, HeadItem, Kind, Lift, ListEntry, MsgView, NoticeItem, OptionItem, RowItem, ThreadItem,
+    Tone, button, card, channel, composer_with_drawer, conv_header, count_pill, icon, icon_button, inbox_list,
+    key_chip, link, menu_card, option, setting_row, settings_card, switch, update_pill, waiting_dots,
 };
 use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
-use crate::model::{self, Scope};
+use crate::model::{self, Action, Scope};
 use crate::plain::{self, Context};
-use crate::{Connect, LIST_W, NARROW, Overlay, State, Summary, ThemePref};
+use crate::{AiAnswer, Connect, LIST_W, LatestVersion, NARROW, Overlay, State, Summary, ThemePref};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = match s.theme {
@@ -32,9 +32,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let base = if s.first_run() {
         first_run(s, &t)
     } else if s.loading {
-        el().w_full().h_full()
+        col().w_full().h_full().px(24.0).pb(24.0).child(spacer()).child(idle_composer(s, &t))
+    } else if !s.expanded_view {
+        thin_view(s, lead, &t)
     } else if narrow {
-        if s.narrow_conv && s.current().is_some() { conversation(s, true, lead, &t) } else { list(s, lead, &t) }
+        if s.narrow_conv && s.current().is_some() {
+            conversation(s, true, lead, &t)
+        } else {
+            col()
+                .w_full()
+                .h_full()
+                .fill(t.side)
+                .child(el().w_full().grow(1.0).min_h(0.0).child(list(s, lead, &t)))
+                .child(el().w_full().px(12.0).pb(12.0).pt(4.0).child(idle_composer(s, &t)))
+        }
     } else {
         row()
             .w_full()
@@ -58,6 +69,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if ev.mods.cmd || ev.mods.ctrl || ev.key == Key::Escape { s.key(ev, tx) } else { false }
         })
         .child(base);
+    if !s.loading
+        && let Some(version) = s.update_available()
+    {
+        root = root.child(update_pill(version, s.updating, s.hold.is_some(), &t));
+    }
     if let Some(o) = &s.overlay {
         root = root.child(overlay(s, o, &t));
     }
@@ -248,18 +264,380 @@ fn scope_menu(s: &State, t: &Theme) -> El {
         .child(opts)
 }
 
+// ── Thin Composer + Drawers (primary mode) ──────────────────────────────────────────────────
+
+fn build_thread_items<'a>(s: &'a State, c: &'a model::Convo) -> Vec<ThreadItem<'a>> {
+    let email = c.is_email();
+    let msgs = s.messages.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+    let mut items = Vec::new();
+    let mut day = None;
+    let mut run: Vec<&model::Msg> = Vec::new();
+    for (i, m) in msgs.iter().enumerate() {
+        let d = time::day_key(m.sent_at);
+        if day != Some(d) {
+            day = Some(d);
+            items.push(ThreadItem::Day(time::day_label(m.sent_at, s.now)));
+        }
+        if s.fresh_from.as_deref() == Some(m.id.as_str()) {
+            items.push(ThreadItem::Fresh);
+        }
+        let next = msgs.get(i + 1);
+        let plain = |x: &model::Msg| x.kind == model::MsgKind::Text && x.files.is_empty() && x.reactions.is_empty() && !x.failed();
+        let same = |a: &model::Msg, b: &model::Msg| a.from_me == b.from_me && a.sender == b.sender && b.sent_at.abs_diff(a.sent_at) < 600;
+        let last = next.is_none_or(|n| {
+            !same(m, n) || time::day_key(n.sent_at) != d || email || s.fresh_from.as_deref() == Some(n.id.as_str()) || n.quote.is_some()
+        });
+        if !last && plain(m) && !email {
+            run.push(m);
+            continue;
+        }
+        let extra = std::mem::take(&mut run);
+        let first_of_run = extra.first().copied().unwrap_or(m);
+        let prev = msgs.iter().position(|x| x.id == first_of_run.id).and_then(|p| p.checked_sub(1)).and_then(|p| msgs.get(p));
+        let first = prev.is_none_or(|p| !same(p, first_of_run) || time::day_key(p.sent_at) != d);
+        let name = email || (first && !m.from_me);
+        let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
+        let quotes_open = s.quotes_open.contains(&m.id);
+        let revealed = s.spoilers.contains(&m.id);
+        items.push(ThreadItem::Msg(MsgView { msg: m, name, meta, channel: c.channel, extra, quotes_open, revealed }));
+    }
+    items
+}
+
+fn thin_top_drawer(s: &State, t: &Theme) -> Option<El> {
+    if let Some(ans) = &s.ai_answer {
+        let (question, body) = match ans {
+            AiAnswer::Thinking(q) => (
+                q.clone(),
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .py(14.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(waiting_dots(t))
+                    .child(text("Thinking…").font(ty::SM).color(t.ink3)),
+            ),
+            AiAnswer::Ready { question, answer } => (
+                question.clone(),
+                col()
+                    .w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .max_h(360.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: false })
+                    .scroll_edge_fade(12.0)
+                    .child(text(answer.clone()).font(ty::READ).color(t.ink).wrap().selectable(true)),
+            ),
+            AiAnswer::Failed { question, error } => (
+                question.clone(),
+                el().w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .child(text(error.clone()).font(ty::SM).color(t.bad).wrap()),
+            ),
+        };
+        let head = row()
+            .w_full()
+            .min_h(44.0)
+            .pl(16.0)
+            .pr(8.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+            .child(channel(Brand::Ai, Tone::Color, 16.0, t))
+            .child(text(question).font(ty::UI_500).color(t.ink).grow(1.0).shrink().truncate())
+            .child(
+                icon_button("drawer/expand", "Expand full view (⌘E)", Glyph::Open, t.ink2, t)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.set_expanded(true, tx)),
+            )
+            .child(icon_button("drawer/close", "Close drawer", Glyph::X, t.ink2, t).on_press(|s: &mut State| s.close_drawer()));
+        return Some(
+            col()
+                .key("thin/drawer")
+                .role("region")
+                .label("AI answer")
+                .left_frac(0.0)
+                .right_frac(0.0)
+                .bottom_frac(0.0)
+                .mb(24.0)
+                .pb(28.0)
+                .corners([24.0, 24.0, 0.0, 0.0])
+                .clip_corners([24.0, 24.0, 0.0, 0.0])
+                .fill(t.over)
+                .border(0.5, t.line2)
+                .lift(2, t)
+                .child(head)
+                .child(body),
+        );
+    }
+
+    if s.drawer_open
+        && let Some(c) = s.current()
+    {
+        let label = s.account_label(&c.account);
+        let source = if c.channel == Channel::Ai { c.brand().name().to_owned() } else { model::short(c.channel).to_owned() };
+        let meta = if label.is_empty() { source } else { format!("{source} · {label}") };
+        let id_pin = c.id.clone();
+        let id_mute = c.id.clone();
+        let id_unread = c.id.clone();
+        let id_arch = c.id.clone();
+        let head = row()
+            .w_full()
+            .min_h(44.0)
+            .pl(16.0)
+            .pr(8.0)
+            .gap(8.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
+            .child(channel(c.brand(), Tone::Color, 16.0, t))
+            .child(text(c.title.clone()).font(ty::UI_600).color(t.ink).shrink().truncate())
+            .child(text(meta).font(ty::META).color(t.ink3).shrink().truncate())
+            .child(spacer())
+            .child(
+                icon_button("drawer/pin", if c.pinned { "Unpin" } else { "Pin" }, Glyph::Pin, t.ink2, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id_pin, Action::Pin, tx)),
+            )
+            .child(
+                icon_button("drawer/mute", if c.muted { "Unmute" } else { "Mute" }, Glyph::Mute, t.ink2, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id_mute, Action::Mute, tx)),
+            )
+            .child(
+                icon_button("drawer/unread", "Mark unread", Glyph::Unread, t.ink2, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id_unread, Action::MarkUnread, tx)),
+            )
+            .child(
+                icon_button("drawer/archive", "Archive", Glyph::Archive, t.ink2, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id_arch, Action::Archive, tx)),
+            )
+            .child(
+                icon_button("drawer/expand", "Open in full window (⌘E)", Glyph::Open, t.ink2, t)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.set_expanded(true, tx)),
+            )
+            .child(icon_button("drawer/close", "Close drawer", Glyph::X, t.ink2, t).on_press(|s: &mut State| s.close_drawer()));
+        let items = build_thread_items(s, c);
+        let thread_scroll = col()
+            .key("conv/scroll")
+            .w_full()
+            .max_h(380.0)
+            .px(16.0)
+            .py(10.0)
+            .scroll(rune::ScrollSpec { stick_bottom: true })
+            .scroll_edge_fade(12.0)
+            .child(comp::thread(items, t));
+        return Some(
+            col()
+                .key("thin/drawer")
+                .role("region")
+                .label(format!("Conversation with {}", c.title))
+                .left_frac(0.0)
+                .right_frac(0.0)
+                .bottom_frac(0.0)
+                .mb(24.0)
+                .pb(28.0)
+                .corners([24.0, 24.0, 0.0, 0.0])
+                .clip_corners([24.0, 24.0, 0.0, 0.0])
+                .fill(t.over)
+                .border(0.5, t.line2)
+                .lift(2, t)
+                .child(head)
+                .child(thread_scroll),
+        );
+    }
+
+    if let Some(note) = &s.status_note {
+        let mut bar = row()
+            .key("thin/status")
+            .role("status")
+            .left_frac(0.0)
+            .right_frac(0.0)
+            .bottom_frac(0.0)
+            .mb(24.0)
+            .pt(10.0)
+            .pb(32.0)
+            .px(16.0)
+            .gap(10.0)
+            .center_y()
+            .corners([20.0, 20.0, 0.0, 0.0])
+            .clip_corners([20.0, 20.0, 0.0, 0.0])
+            .fill(t.over)
+            .border(0.5, t.line2)
+            .lift(2, t)
+            .child(text(note.clone()).font(ty::SM).color(t.ink2).grow(1.0).shrink().truncate());
+        if !s.undo.is_empty() {
+            bar = bar.child(link("thin/undo", "Undo", ty::SM_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.undo(tx)));
+        }
+        bar = bar.child(icon_button("thin/status-x", "Dismiss", Glyph::X, t.ink3, t).on_press(|s: &mut State| s.status_note = None));
+        return Some(bar);
+    }
+
+    None
+}
+
+fn thin_view(s: &State, lead: f32, t: &Theme) -> El {
+    let unread = s.unread_total();
+    let troubled = s
+        .accounts
+        .iter()
+        .filter(|a| matches!(a.state, AccountState::NeedsSignIn(_) | AccountState::Degraded(_)))
+        .count();
+
+    let mut top = row()
+        .key("thin/bar")
+        .w_full()
+        .h(52.0)
+        .pl(if lead > 0.0 { lead + 8.0 } else { 20.0 })
+        .pr(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(text("Shhh").font(ty::TITLE).color(t.ink));
+
+    if unread > 0 {
+        top = top.child(
+            row()
+                .key("thin/unread")
+                .role("button")
+                .label(format!("{unread} unread. Open next unread"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(14.0)
+                .fill(t.hov)
+                .border(0.5, t.line)
+                .hover_fill(t.rise)
+                .focus_ring(1.5, 1.0, t.focus)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_next_unread(tx))
+                .child(count_pill(unread, t))
+                .child(text("unread").font(ty::SM).color(t.ink2)),
+        );
+    }
+    if troubled > 0 {
+        top = top.child(
+            row()
+                .key("thin/alert")
+                .role("button")
+                .label("Account needs attention")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(14.0)
+                .fill(t.bad.alpha(t.tint))
+                .on_press(|s: &mut State| s.open_settings())
+                .child(icon(Glyph::Alert, 12.0, t.bad))
+                .child(text(if troubled == 1 { "1 account needs attention".into() } else { format!("{troubled} accounts need attention") }).font(ty::META_500).color(t.bad)),
+        );
+    }
+    if s.hold.is_some() {
+        top = top.child(
+            row()
+                .key("thin/hold")
+                .role("button")
+                .label("Stop holding notifications")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(14.0)
+                .fill(t.hov)
+                .on_press(|s: &mut State| s.toggle_hold())
+                .child(icon(Glyph::Hold, 12.0, t.ink2))
+                .child(text("Holding").font(ty::META).color(t.ink2)),
+        );
+    }
+
+    top = top.child(spacer()).child(
+        row()
+            .key("thin/expand")
+            .role("button")
+            .label("Expand full inbox")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .h(28.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(14.0)
+            .border(0.5, t.line2)
+            .hover_fill(t.hov)
+            .press_fill(t.rise)
+            .focus_ring(1.5, 1.0, t.focus)
+            .on_press(|s: &mut State, tx: &mut Tx| s.set_expanded(true, tx))
+            .child(text("Inbox").font(ty::SM_500).color(t.ink))
+            .child(key_chip("⌘E", t)),
+    );
+
+    let placeholder = if s.drawer_open && s.ai_answer.is_none()
+        && let Some(c) = s.current()
+    {
+        format!("Reply to {} · or / for commands", c.title)
+    } else {
+        "Ask AI, or type / for commands (⌘K)".into()
+    };
+    let mut it = ComposerItem {
+        placeholder,
+        ai: s.draft_ai,
+        send_key_hint: "↵",
+        ..ComposerItem::default()
+    };
+    if let Some(e) = &s.error {
+        it.note = Some((e.clone(), t.bad));
+    }
+
+    let drawer = thin_top_drawer(s, t);
+    let stage = col()
+        .w_full()
+        .max_w(680.0)
+        .self_center()
+        .px(24.0)
+        .pb(32.0)
+        .child(composer_with_drawer(s, &it, drawer, t));
+
+    col()
+        .key("thin")
+        .role("main")
+        .label("Shhh composer")
+        .w_full()
+        .h_full()
+        .fill(t.content)
+        .child(top)
+        .child(spacer())
+        .child(stage)
+}
+
 // ── Conversation ────────────────────────────────────────────────────────────────────────────
+
+fn idle_composer(s: &State, t: &Theme) -> El {
+    let it = ComposerItem {
+        placeholder: "Type / for commands, or ⌘K".into(),
+        send_key_hint: "↵",
+        ..ComposerItem::default()
+    };
+    el().w_full().max_w(712.0).self_center().child(comp::composer(s, &it, t))
+}
 
 fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     let frame = col().key("conv").role("main").w_full().grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0).px(24.0).pb(24.0);
     let Some(c) = s.current() else {
-        return frame.center().child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(button("conv/new", "New message", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)))
-                .child(key_chip("⌘N", t)),
-        );
+        return frame
+            .child(
+                el().w_full().grow(1.0).min_h(0.0).center().child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(button("conv/new", "New message", Kind::Secondary, t).on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)))
+                        .child(key_chip("⌘N", t)),
+                ),
+            )
+            .child(idle_composer(s, t));
     };
     let account = s.account(&c.account);
     let label = s.account_label(&c.account);
@@ -433,7 +811,7 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .px(24.0)
                 .fill(t.content_bar)
-                .backdrop_blur(comp::glass_blur())
+                .backdrop_blur(comp::glass_blur()) // backdrop-blur: transient
                 .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
                 .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(conv_header(&head, t)))),
         )
@@ -542,7 +920,6 @@ fn summary_block(sum: &Summary, t: &Theme) -> El {
 
 fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
     let (inner, top) = match o {
-        Overlay::Palette { new } => (palette(s, *new, t), true),
         Overlay::Settings => (settings(s, t), true),
         Overlay::Connect(step) => (connect(s, step, t), false),
         Overlay::Remove(id) => (remove(s, id, t), false),
@@ -558,8 +935,6 @@ fn overlay(s: &State, o: &Overlay, t: &Theme) -> El {
 /// of one step must not run the row that sat there on the step before.
 pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
     match o {
-        Overlay::Palette { new: true } => "new",
-        Overlay::Palette { new: false } => "palette",
         Overlay::Settings => "settings",
         Overlay::Remove(_) => "remove",
         Overlay::Connect(c) => match c {
@@ -578,279 +953,6 @@ pub(crate) fn overlay_tag(o: &Overlay) -> &'static str {
     }
 }
 
-/// A row in the palette: what it opens or does.
-#[derive(Clone)]
-enum Pal {
-    Open(shhh_core::ThreadId),
-    /// A new email or text: from this account, to this address or number.
-    Start(shhh_core::AccountId, String),
-    /// A new AI chat, asking this when it isn't empty.
-    Chat(shhh_core::AccountId, String),
-    New,
-    CatchUp,
-    Hold,
-    Draft,
-    Settings,
-    /// No account can reach what was typed: add one.
-    Connect,
-}
-
-/// How many rows the palette shows now.
-pub(crate) fn palette_len(s: &State, new: bool) -> usize {
-    palette_items(s, new).len()
-}
-
-fn palette_items(s: &State, new: bool) -> Vec<(String, OptionItem, Pal)> {
-    let q = s.palette.text.trim().to_lowercase();
-    let mut out = Vec::new();
-    // One score per row of `out`, in step with it.
-    let mut scores: Vec<f32> = Vec::new();
-    let convo = |c: &model::Convo| OptionItem {
-        label: c.title.clone(),
-        channel: Some(c.brand()),
-        // What it's about, so four "Amazon.com" hits read apart: the subject, else the last line.
-        sub: {
-            let about = if c.subject.is_empty() { &c.preview } else { &c.subject };
-            let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
-            let l = s.account_label(&c.account);
-            match (about.is_empty(), l.is_empty()) {
-                (true, true) => c.subtitle.clone(),
-                (true, false) => l,
-                (false, true) => about,
-                (false, false) => format!("{about} · {l}"),
-            }
-        },
-        time: time::age(c.last_activity, s.now),
-        tall: true,
-        ..OptionItem::default()
-    };
-    // A typed address or number starts a conversation, from each account that can reach it.
-    let raw = s.palette.text.trim();
-    let to = model::as_email(raw).map(|a| (a, true)).or_else(|| model::as_phone(raw).map(|n| (n, false)));
-    if let Some((addr, email)) = &to {
-        let from: Vec<&model::AccountView> = s
-            .accounts
-            .iter()
-            .filter(|a| if *email { a.channel == Channel::Email } else { matches!(a.channel, Channel::GoogleMessages | Channel::GoogleFi) })
-            .collect();
-        let shown = if *email { addr.clone() } else { raw.to_owned() };
-        for a in &from {
-            scores.push(100.0);
-            out.push((
-                "New".to_owned(),
-                OptionItem {
-                    label: format!("{} {shown}", if *email { "Email" } else { "Text" }),
-                    channel: Some(Brand::of(a.channel, a.id.as_str())),
-                    sub: if from.len() > 1 { format!("from {}", if a.handle.is_empty() { &a.label } else { &a.handle }) } else { String::new() },
-                    tall: true,
-                    ..OptionItem::default()
-                },
-                Pal::Start(a.id.clone(), addr.clone()),
-            ));
-        }
-        if from.is_empty() {
-            let what = if *email { "Connect Gmail to email" } else { "Connect Google Messages to text" };
-            scores.push(100.0);
-            out.push((
-                "New".to_owned(),
-                OptionItem { label: format!("{what} {shown}"), glyph: Some(Glyph::Plus), tall: true, ..OptionItem::default() },
-                Pal::Connect,
-            ));
-        }
-    }
-    // Conversations: how well the name (then who, then what about) matches, how often and
-    // lately you've opened it from here, and how lately it moved.
-    let mut convos: Vec<(f32, &model::Convo)> = s
-        .convos
-        .iter()
-        .filter(|c| !new || c.kind != ThreadKind::Channel)
-        .filter_map(|c| {
-            // A typed number finds its conversation however the number is written there.
-            let number = matches!(&to, Some((n, false)) if {
-                let d: String = c.subtitle.chars().filter(char::is_ascii_digit).collect();
-                let n = n.trim_start_matches('+');
-                d.len() >= 7 && (d.ends_with(n) || n.ends_with(&d))
-            });
-            let age = s.now.saturating_sub(c.last_activity) as f32 / 3_600.0;
-            let lately = 1.5 / (1.0 + age / 24.0);
-            let id = format!("open:{}", c.id.as_str());
-            let score = s
-                .usage
-                .score(&id, &q, &[&c.title, &c.subtitle, &c.subject], lately, s.now)
-                .or_else(|| number.then(|| 9.0 + lately))?;
-            Some((score, c))
-        })
-        .collect();
-    convos.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.last_activity.cmp(&a.1.last_activity)));
-    let group = if new { "Conversations" } else if q.is_empty() { "Recent" } else { "Conversations" };
-    for (score, c) in convos.into_iter().take(if q.is_empty() { 4 } else { 8 }) {
-        scores.push(score);
-        out.push((group.to_owned(), convo(c), Pal::Open(c.id.clone())));
-    }
-    // New AI chats: plain, or asking what was typed.
-    if new && to.is_none() {
-        for a in s.accounts.iter().filter(|a| a.channel == Channel::Ai) {
-            let Some(name) = model::chat_name(&a.id) else { continue };
-            let names_it = !q.is_empty() && name.to_lowercase().starts_with(&q);
-            let (label, sub, ask) = if q.is_empty() || names_it {
-                (format!("New chat with {name}"), String::new(), String::new())
-            } else {
-                (format!("Ask {name}"), raw.to_owned(), raw.to_owned())
-            };
-            let id = format!("chat:{}", a.id.as_str());
-            scores.push(s.usage.score(&id, &q, &[&label, name], 0.0, s.now).unwrap_or(5.0));
-            out.push((
-                "AI".to_owned(),
-                OptionItem { label, channel: Some(Brand::of(Channel::Ai, a.id.as_str())), sub, tall: true, ..OptionItem::default() },
-                Pal::Chat(a.id.clone(), ask),
-            ));
-        }
-    }
-    if !new {
-        // Catch up always shows: without an AI it opens "Connect AI" instead.
-        let ai = s.has_model();
-        let acts: [(&str, Glyph, &str, Pal, bool); 5] = [
-            ("New message", Glyph::Plus, "⌘N", Pal::New, true),
-            ("Catch up", Glyph::Ai, "", Pal::CatchUp, true),
-            (if s.hold.is_some() { "Stop holding notifications" } else { "Hold notifications" }, Glyph::Hold, "⌘⇧H", Pal::Hold, true),
-            ("Draft a reply with AI", Glyph::Ai, "⌘J", Pal::Draft, ai && s.selected.is_some()),
-            ("Settings", Glyph::More, "⌘,", Pal::Settings, true),
-        ];
-        for (label, g, key, act, show) in acts {
-            let Some(id) = pal_id(&act) else { continue };
-            if let Some(score) = show.then(|| s.usage.score(&id, &q, &[label, &id], 0.0, s.now)).flatten() {
-                scores.push(score);
-                out.push(("Actions".into(), OptionItem { label: label.into(), glyph: Some(g), key: key.into(), tall: true, ..OptionItem::default() }, act));
-            }
-        }
-    }
-    // Best first inside each group. With a query, the group holding the best match leads
-    // ("hold" puts Actions on top); a typed address's "New" rows always lead.
-    let mut rows: Vec<(f32, (String, OptionItem, Pal))> = scores.into_iter().zip(out).collect();
-    let mut best: Vec<(String, f32, usize)> = Vec::new();
-    for (i, (sc, (g, ..))) in rows.iter().enumerate() {
-        match best.iter_mut().find(|b| &b.0 == g) {
-            Some(b) => b.1 = b.1.max(*sc),
-            None => best.push((g.clone(), *sc, i)),
-        }
-    }
-    let rank_of = |g: &str| {
-        let b = best.iter().find(|b| b.0 == g).unwrap();
-        if g == "New" {
-            (0, 0.0, 0)
-        } else if q.is_empty() {
-            (1, 0.0, b.2)
-        } else {
-            (1, -b.1, b.2)
-        }
-    };
-    rows.sort_by(|a, b| {
-        let (ra, rb) = (rank_of(&a.1.0), rank_of(&b.1.0));
-        ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1)).then(ra.2.cmp(&rb.2)).then(b.0.total_cmp(&a.0))
-    });
-    rows.into_iter().map(|(_, r)| r).collect()
-}
-
-/// The id a palette row's uses are counted under; commands share theirs with `/`.
-fn pal_id(p: &Pal) -> Option<String> {
-    Some(match p {
-        Pal::Open(id) => format!("open:{}", id.as_str()),
-        Pal::Chat(a, _) => format!("chat:{}", a.as_str()),
-        Pal::New => "new".into(),
-        Pal::CatchUp => "catchup".into(),
-        Pal::Hold => "hold".into(),
-        Pal::Draft => "draft".into(),
-        Pal::Settings => "settings".into(),
-        Pal::Start(..) | Pal::Connect => return None,
-    })
-}
-
-fn run_pal(s: &mut State, p: Pal, tx: &mut Tx) {
-    if let Some(id) = pal_id(&p) {
-        let q = s.palette.text.trim().to_owned();
-        s.usage.record(&id, &q, shhh_core::now_unix());
-    }
-    s.overlay = None;
-    match p {
-        Pal::Open(id) => {
-            s.open(id, tx);
-            tx.focus("composer", false);
-        }
-        Pal::New => s.open_palette(true, tx),
-        Pal::Start(account, to) => s.start_conversation(account, to, tx),
-        Pal::Chat(account, text) => s.new_chat(account, text, tx),
-        Pal::Connect => s.connect(tx),
-        Pal::CatchUp => s.catch_up(tx),
-        Pal::Hold => s.toggle_hold(),
-        Pal::Draft => s.ai_draft(tx),
-        Pal::Settings => s.open_settings(),
-    }
-}
-
-fn palette(s: &State, new: bool, t: &Theme) -> El {
-    let items = palette_items(s, new);
-    let sel = s.palette_sel.min(items.len().saturating_sub(1));
-    let field = text_input(&s.palette, ty::HEAD_400)
-        .key("palette/input")
-        .label(if new { "Who to message" } else { "Jump to a conversation, or run a command" })
-        .placeholder(if new { "A name, email or phone number" } else { "Jump to a conversation, or run a command" }, t.ink3)
-        .color(t.ink)
-        .caret_color(t.ink)
-        .single_line()
-        .align_y(Align::Center)
-        .grow(1.0)
-        .shrink()
-        .on_edit(|s: &mut State| &mut s.palette)
-        .on_input_change(|s: &mut State, _: &mut Tx| s.palette_sel = 0)
-        .on_input_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let new = matches!(s.overlay, Some(Overlay::Palette { new: true }));
-            let items = palette_items(s, new);
-            match ev.key {
-                Key::Down => s.palette_sel = (s.palette_sel + 1).min(items.len().saturating_sub(1)),
-                Key::Up => s.palette_sel = s.palette_sel.saturating_sub(1),
-                Key::Enter => {
-                    if let Some((_, _, p)) = items.into_iter().nth(s.palette_sel) {
-                        run_pal(s, p, tx);
-                    }
-                }
-                _ => return false,
-            }
-            true
-        });
-    let mut input = row().w_full().h(52.0).px(16.0).gap(8.0).center_y().border_sides([0.0, 0.0, 0.5, 0.0], t.line);
-    if new {
-        input = input.child(tag("New message", t));
-    } else {
-        input = input.child(icon(Glyph::Search, 16.0, t.ink3));
-    }
-    input = input.child(field);
-    let mut list = col().key("palette/list").role("listbox").w_full().padding(4.0).max_h(420.0).scroll(rune::ScrollSpec { stick_bottom: false });
-    let mut last = String::new();
-    for (i, (g, mut it, p)) in items.into_iter().enumerate() {
-        if g != last {
-            list = list.child(group_label(&g, t));
-            last = g;
-        }
-        it.selected = i == sel;
-        list = list.child(option(format!("palette/{i}"), &it, t).on_press(move |s: &mut State, tx: &mut Tx| run_pal(s, p.clone(), tx)));
-    }
-    let mut c = card(t).key("palette").role("dialog").label("Command palette").w(560.0).max_w_frac_safe().child(input).child(list);
-    if new {
-        c = c.child(
-            row()
-                .w_full()
-                .h(36.0)
-                .px(16.0)
-                .gap(16.0)
-                .center_y()
-                .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
-                .child(row().gap(6.0).center_y().child(key_chip("↵", t)).child(text("Open").font(ty::META).color(t.ink3)))
-                .child(row().gap(6.0).center_y().child(key_chip("esc", t)).child(text("Close").font(ty::META).color(t.ink3))),
-        );
-    }
-    c
-}
-
 trait MaxW {
     fn max_w_frac_safe(self) -> Self;
 }
@@ -862,11 +964,7 @@ impl MaxW for El {
 }
 
 fn section(title: &str, t: &Theme) -> El {
-    el().w_full().pt(24.0).pb(4.0).child(text(title.to_owned()).role("heading").level(3).font(ty::META_500).color(t.ink3))
-}
-
-fn setting_row(label: &str, t: &Theme) -> El {
-    row().w_full().min_h(40.0).gap(12.0).center_y().child(text(label.to_owned()).font(ty::UI).color(t.ink).grow(1.0).shrink())
+    el().w_full().pt(20.0).pb(6.0).px(4.0).child(text(title.to_owned()).role("heading").level(3).font(ty::META_500).color(t.ink3))
 }
 
 /// Underlined text tabs: "People only / Mentions and people / Nothing".
@@ -907,6 +1005,7 @@ fn settings(s: &State, t: &Theme) -> El {
     };
     let mut c = col().key(format!("settings/rows/{layout:x}")).w_full().px(24.0).pb(24.0);
     c = c.child(section("Accounts", t));
+    let mut acct_rows: Vec<El> = Vec::new();
     for a in &s.accounts {
         let open = s.expanded.as_ref() == Some(&a.id);
         let (state, color, action) = match &a.state {
@@ -926,9 +1025,12 @@ fn settings(s: &State, t: &Theme) -> El {
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
-            .h(40.0)
+            .min_h(44.0)
+            .px(16.0)
+            .py(10.0)
             .gap(10.0)
             .center_y()
+            .hover_fill(t.hov)
             .on_press(move |s: &mut State| {
                 s.expanded = if s.expanded.as_ref() == Some(&id) { None } else { Some(id.clone()) };
             })
@@ -950,79 +1052,213 @@ fn settings(s: &State, t: &Theme) -> El {
             }));
         }
         r = r.child(icon(Glyph::Chevron, 12.0, t.ink3));
-        c = c.child(r);
+        let mut item = col().w_full().child(r);
         // The whole reason, wrapped under the row: a status cut off mid-word explains nothing.
         if let AccountState::Degraded(w) = &a.state {
-            c = c.child(
+            item = item.child(
                 text(plain::plain(Some(plain::network(a)), w, Context::Account))
                     .key(format!("acct/{}/why", a.id.as_str()))
                     .font(ty::SM)
                     .color(t.ink2)
                     .wrap()
                     .w_full()
-                    .pl(26.0)
-                    .pb(8.0),
+                    .pl(42.0)
+                    .pr(16.0)
+                    .pb(10.0),
             );
         }
         if open {
             let private = s.prefs.private.contains(&a.id);
             let (i1, i2) = (a.id.clone(), a.id.clone());
-            c = c.child(
-                row()
-                    .w_full()
-                    .h(40.0)
-                    .pl(26.0)
-                    .gap(20.0)
-                    .center_y()
-                    .child(link("acct/rename", "Rename label", ty::SM_500, t.sig, t))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(switch("acct/private", "Never share with AI", private, t).on_press(move |s: &mut State| {
-                                if !s.prefs.private.remove(&i1) {
-                                    s.prefs.private.insert(i1.clone());
-                                }
-                            }))
-                            .child(text("Never share with AI").font(ty::SM).color(t.ink2)),
-                    )
-                    .child(spacer())
-                    .child(link("acct/remove", "Remove", ty::SM_500, t.bad, t).on_press(move |s: &mut State| s.overlay = Some(Overlay::Remove(i2.clone())))),
-            );
+            let details = row()
+                .w_full()
+                .min_h(40.0)
+                .pl(42.0)
+                .pr(16.0)
+                .py(8.0)
+                .gap(20.0)
+                .center_y()
+                .border_sides([0.5, 0.0, 0.0, 0.0], t.line)
+                .child(link("acct/rename", "Rename label", ty::SM_500, t.sig, t))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(switch("acct/private", "Never share with AI", private, t).on_press(move |s: &mut State| {
+                            if !s.prefs.private.remove(&i1) {
+                                s.prefs.private.insert(i1.clone());
+                            }
+                            s.save_prefs();
+                        }))
+                        .child(text("Never share with AI").font(ty::SM).color(t.ink2)),
+                )
+                .child(spacer())
+                .child(link("acct/remove", "Remove", ty::SM_500, t.bad, t).on_press(move |s: &mut State| s.overlay = Some(Overlay::Remove(i2.clone()))));
+            item = item.child(details);
         }
+        acct_rows.push(item);
     }
-    c = c.child(
-        row().h(40.0).gap(10.0).center_y().child(icon(Glyph::Plus, 16.0, t.sig)).child(
-            link("acct/add", "Add account", ty::UI_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx)),
-        ),
+    acct_rows.push(
+        row()
+            .w_full()
+            .min_h(44.0)
+            .px(16.0)
+            .gap(10.0)
+            .center_y()
+            .child(icon(Glyph::Plus, 16.0, t.sig))
+            .child(link("acct/add", "Add account", ty::UI_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.connect(tx))),
     );
+    c = c.child(settings_card(acct_rows, t));
 
+    // Notifications
     c = c.child(section("Notifications", t));
-    c = c.child(setting_row("Notify for", t).child(tabs("notify", &["People only", "Mentions and people", "Nothing"], s.prefs.notify as usize, |s, i| s.prefs.notify = i as u8, t)));
-    c = c.child(setting_row("Per channel", t).child(text("Same everywhere").font(ty::SM).color(t.ink2)));
-    c = c.child(setting_row("Show message text", t).child(switch("show-text", "Show message text", s.prefs.show_text, t).on_press(|s: &mut State| s.prefs.show_text = !s.prefs.show_text)));
+    c = c.child(settings_card(
+        vec![
+            setting_row(
+                "Notify for",
+                None,
+                tabs(
+                    "notify",
+                    &["People only", "Mentions and people", "Nothing"],
+                    s.prefs.notify as usize,
+                    |s, i| {
+                        s.prefs.notify = i as u8;
+                        s.save_prefs();
+                    },
+                    t,
+                ),
+                t,
+            ),
+            setting_row("Per channel", None, text("Same everywhere").font(ty::SM).color(t.ink2), t),
+            setting_row(
+                "Show message text",
+                None,
+                switch("show-text", "Show message text", s.prefs.show_text, t).on_press(|s: &mut State| {
+                    s.prefs.show_text = !s.prefs.show_text;
+                    s.save_prefs();
+                }),
+                t,
+            ),
+        ],
+        t,
+    ));
 
+    // AI
     c = c.child(section("AI", t));
-    c = c.child(setting_row("Default model", t).child(text("Recommended").font(ty::SM).color(t.ink2)));
-    c = c.child(setting_row("Catch up on launch", t).child(switch("catch-up", "Catch up on launch", s.prefs.catch_up, t).on_press(|s: &mut State| s.prefs.catch_up = !s.prefs.catch_up)));
+    c = c.child(settings_card(
+        vec![
+            setting_row("Default model", None, text("Recommended").font(ty::SM).color(t.ink2), t),
+            setting_row(
+                "Catch up on launch",
+                None,
+                switch("catch-up", "Catch up on launch", s.prefs.catch_up, t).on_press(|s: &mut State| {
+                    s.prefs.catch_up = !s.prefs.catch_up;
+                    s.save_prefs();
+                }),
+                t,
+            ),
+        ],
+        t,
+    ));
 
+    // Appearance
     c = c.child(section("Appearance", t));
     let theme_at = match s.theme {
         ThemePref::System => 0,
         ThemePref::Light => 1,
         ThemePref::Dark => 2,
     };
-    c = c.child(setting_row("Theme", t).child(tabs(
-        "theme",
-        &["System", "Light", "Dark"],
-        theme_at,
-        |s, i| s.theme = [ThemePref::System, ThemePref::Light, ThemePref::Dark][i],
+    c = c.child(settings_card(
+        vec![
+            setting_row(
+                "Theme",
+                None,
+                tabs(
+                    "theme",
+                    &["System", "Light", "Dark"],
+                    theme_at,
+                    |s, i| s.theme = [ThemePref::System, ThemePref::Light, ThemePref::Dark][i],
+                    t,
+                ),
+                t,
+            ),
+            setting_row("Text size", None, text("System").font(ty::SM).color(t.ink2), t),
+        ],
         t,
-    )));
-    c = c.child(setting_row("Text size", t).child(text("System").font(ty::SM).color(t.ink2)));
+    ));
 
+    // General
     c = c.child(section("General", t));
-    c = c.child(setting_row("Open at login", t).child(switch("login", "Open at login", s.prefs.open_at_login, t).on_press(|s: &mut State| s.prefs.open_at_login = !s.prefs.open_at_login)));
+    c = c.child(settings_card(
+        vec![
+            setting_row(
+                "Open at login",
+                None,
+                switch("login", "Open at login", s.prefs.open_at_login, t).on_press(|s: &mut State| {
+                    s.prefs.open_at_login = !s.prefs.open_at_login;
+                    s.save_prefs();
+                }),
+                t,
+            ),
+            setting_row(
+                "Run in background",
+                Some("Keep Shhh in the top bar when you close the window"),
+                switch("background", "Run in background", s.prefs.run_in_background, t)
+                    .on_press(|s: &mut State| s.toggle_run_in_background()),
+                t,
+            ),
+        ],
+        t,
+    ));
+
+    // About / Versions
+    let current = crate::updater::current_version();
+    let current_display = crate::updater::display_version(current).to_owned();
+    let latest_control = match &s.latest_version {
+        LatestVersion::Checking => text("Checking…").key("settings/latest-version").font(ty::SM).color(t.ink3),
+        LatestVersion::Known(latest) => {
+            let ver = crate::updater::display_version(latest).to_owned();
+            if crate::updater::is_version_newer(current, latest) {
+                if s.updating {
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(waiting_dots(t))
+                        .child(text(format!("Updating to {ver}…")).key("settings/latest-version").font(ty::SM_NUM).color(t.ink2))
+                } else {
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(text(ver).key("settings/latest-version").font(ty::SM_NUM_600).color(t.sig))
+                        .child(button("settings/update-now", "Update now", Kind::Primary, t).on_press(|s: &mut State| s.install_update()))
+                }
+            } else {
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text("Up to date").font(ty::META).color(t.ink3))
+                    .child(text(ver).key("settings/latest-version").font(ty::SM_NUM).color(t.ink2))
+            }
+        }
+        LatestVersion::Unavailable => row()
+            .gap(10.0)
+            .center_y()
+            .child(text("Unavailable").key("settings/latest-version").font(ty::SM).color(t.ink3))
+            .child(link("version/retry", "Retry", ty::SM_500, t.sig, t).on_press(|s: &mut State| s.refresh_latest_version())),
+    };
+    c = c.child(section("About", t));
+    c = c.child(settings_card(
+        vec![
+            setting_row(
+                "Current version",
+                None,
+                text(current_display).key("settings/current-version").font(ty::SM_NUM).color(t.ink2),
+                t,
+            ),
+            setting_row("Latest version", None, latest_control, t),
+        ],
+        t,
+    ));
 
     card(t)
         .key("settings")
@@ -1042,7 +1278,15 @@ fn settings(s: &State, t: &Theme) -> El {
                 .child(spacer())
                 .child(key_chip("esc", t)),
         )
-        .child(col().key("settings/scroll").w_full().max_h(600.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(c))
+        .child(
+            col()
+                .key("settings/scroll")
+                .w_full()
+                .max_h(600.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .scroll_edge_fade(12.0)
+                .child(c),
+        )
 }
 
 /// The small card every connect step uses: heading, words, and what to do.
@@ -1306,13 +1550,16 @@ fn remove(s: &State, id: &shhh_core::AccountId, t: &Theme) -> El {
 
 // ── First run ───────────────────────────────────────────────────────────────────────────────
 
-fn first_run(_s: &State, t: &Theme) -> El {
-    el().key("first")
+fn first_run(s: &State, t: &Theme) -> El {
+    col()
+        .key("first")
         .w_full()
         .h_full()
+        .px(24.0)
+        .pb(24.0)
         .child(el().absolute(17.0, 20.0).child(text("Shhh").font(ty::TITLE).color(t.ink)))
         .child(
-            row().w_full().h_full().center_y().child(
+            row().w_full().grow(1.0).min_h(0.0).center_y().child(
                 col()
                     .w(520.0)
                     .ml_frac_safe()
@@ -1322,6 +1569,7 @@ fn first_run(_s: &State, t: &Theme) -> El {
                     .child(channel_list(t, "first").mt(28.0)),
             ),
         )
+        .child(idle_composer(s, t))
 }
 
 trait Margin {

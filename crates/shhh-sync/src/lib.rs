@@ -696,6 +696,27 @@ impl EngineHandle {
         Ok(page.more)
     }
 
+    /// An attachment's bytes: from `blobs/` when already downloaded, else from the network
+    /// (then kept).
+    pub async fn attachment(&self, thread: &ThreadId, remote: &str) -> Result<Vec<u8>> {
+        let r = remote.to_owned();
+        if let Some(p) = self.query(move |s| s.remote_blob(&r)).await
+            && let Ok(b) = std::fs::read(p)
+        {
+            return Ok(b);
+        }
+        let (account, _) = thread
+            .split()
+            .ok_or_else(|| EngineError::Store(StoreError::NotFound(thread.0.clone())))?;
+        let connector = self.connector(&account).ok_or(EngineError::Connector(
+            ConnectorError::Transient("not connected".into()),
+        ))?;
+        let bytes = connector.fetch(remote).await?;
+        let (r, b) = (remote.to_owned(), bytes.clone());
+        let _ = self.query(move |s| s.put_remote_blob(&r, &b)).await;
+        Ok(bytes)
+    }
+
     pub async fn set_draft(&self, thread: &ThreadId, body: &str, ai: bool) -> Result<()> {
         let (t, b) = (thread.clone(), body.to_owned());
         self.write(move |s| (s.set_draft(&t, &b, ai), Changes::default()))

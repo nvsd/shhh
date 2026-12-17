@@ -981,7 +981,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
             }
         }
     }
-    for (name, size, image) in &m.files {
+    for crate::model::File { name, size, image, .. } in &m.files {
         c = c.child(if *image {
             el().w(240.0)
                 .h(160.0)
@@ -1068,30 +1068,256 @@ pub fn delivery(m: &Msg) -> String {
     }
 }
 
+// ── Bubble (texts) ──────────────────────────────────────────────────────────────────────────
+
+/// How a text message (Google Messages, Fi) is drawn: a messenger bubble in a run.
+pub struct BubbleView<'a> {
+    pub msg: &'a Msg,
+    /// First and last of a run from the same sender: the run's outer corners stay round and
+    /// the joined ones tuck in, as a messenger stacks them.
+    pub first: bool,
+    pub last: bool,
+    /// The sender's name above the run (group chats only).
+    pub name: bool,
+    /// Under the run: delivery state on my latest message, or why one didn't send.
+    pub meta: Option<String>,
+    pub images: &'a std::collections::BTreeMap<String, Option<rune::image::Image>>,
+}
+
+const R: f32 = 18.0;
+const TUCK: f32 = 5.0;
+
+/// Corners for a bubble at its place in a run: [top-left, top-right, bottom-right, bottom-left].
+fn bubble_corners(mine: bool, first: bool, last: bool) -> [f32; 4] {
+    let top = if first { R } else { TUCK };
+    let bottom = if last { R } else { TUCK };
+    if mine { [R, top, bottom, R] } else { [top, R, R, bottom] }
+}
+
+/// One to three emoji and nothing else: drawn large, with no bubble, as messengers do.
+pub fn emoji_only(t: &str) -> bool {
+    let t = t.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut n = 0;
+    for c in t.chars() {
+        match c {
+            '\u{200d}' | '\u{fe0f}' | '\u{fe0e}' | ' ' => {}
+            '\u{1f3fb}'..='\u{1f3ff}' => {}
+            c if (c as u32) >= 0x2190 && !c.is_alphanumeric() => n += 1,
+            _ => return false,
+        }
+    }
+    n <= 3
+}
+
+/// Web addresses in `t`, as byte ranges and the URL to open.
+pub fn find_links(t: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    for word in t.split_inclusive(char::is_whitespace) {
+        let w = word.trim_end();
+        let lower = w.to_ascii_lowercase();
+        let lead = lower.find("https://").or_else(|| lower.find("http://")).or_else(|| lower.find("www."));
+        if let Some(lead) = lead {
+            let body = w[lead..].trim_end_matches(['.', ',', ')', '!', '?', ';', ':', '"', '\'']);
+            if body.len() > 4 && body.contains('.') {
+                let url = if body.to_ascii_lowercase().starts_with("www.") { format!("https://{body}") } else { body.to_owned() };
+                out.push((i + lead..i + lead + body.len(), url));
+            }
+        }
+        i += word.len();
+    }
+    out
+}
+
+/// A message's text with its links coloured and pressable.
+fn linked_text(body: &str, font: rune::tok::TextStyle, color: Color, link: Color) -> El {
+    let links = find_links(body);
+    let mut tx = text(body.to_owned()).font(font).color(color).wrap().shrink().min_w(0.0).selectable(true);
+    if !links.is_empty() {
+        tx = tx.spans(links.iter().map(|(r, _)| Span::new(r.start, r.end).color(link).underline(link.alpha(0.5))).collect::<Vec<_>>());
+        for (r, url) in &links {
+            tx = tx.link(rune::Link::new(r.clone(), url.clone()).href(url.clone()));
+        }
+        tx = tx.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+            let _ = tx.open_url(url);
+        });
+    }
+    tx
+}
+
+/// Seven Years' Message, made for texting: both sides in bubbles, runs stacked tight with
+/// tucked corners, mine in the accent on the right, theirs on overlay-2 on the left.
+pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
+    let m = v.msg;
+    let mine = m.from_me;
+    let mut c = col().key(key).w_full().gap(2.0);
+    c = if mine { c.items_end() } else { c.items_start() };
+    let (fill, ink, link_ink) = if mine { (t.sig, t.on_sig, t.on_sig) } else { (t.rise, t.ink, t.sig) };
+    let dim = mine && (m.failed() || m.status == MessageStatus::Pending);
+    let fill = if dim { fill.alpha(0.55) } else { fill };
+
+    if v.name && !mine {
+        c = c.child(el().pl(12.0).pb(2.0).child(text(m.sender.clone()).font(ty::META_500).color(t.ink3)));
+    }
+    if let Some(q) = &m.quote {
+        c = c.child(
+            el().max_w(360.0)
+                .px(12.0)
+                .py(6.0)
+                .radius(12.0)
+                .border(1.0, t.line2)
+                .child(text(q.clone()).font(ty::SM).color(t.ink3).truncate()),
+        );
+    }
+    let files = m.files.len();
+    for (i, f) in m.files.iter().enumerate() {
+        let alone = m.text.is_empty();
+        let first = v.first && i == 0;
+        let last = v.last && alone && i + 1 == files;
+        let corners = bubble_corners(mine, first, last);
+        let img = (f.image).then(|| v.images.get(&f.remote).cloned().flatten()).flatten();
+        c = c.child(match img {
+            Some(img) => {
+                let [w, h] = img.intrinsic_size().unwrap_or([240.0, 180.0]);
+                let k = (280.0 / w).min(360.0 / h).min(1.0);
+                el().key(format!("img{i}"))
+                    .w((w * k).max(48.0))
+                    .h((h * k).max(48.0))
+                    .corners(corners)
+                    .fill(t.rise)
+                    .role("img")
+                    .label(f.name.clone())
+                    .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
+            }
+            None if f.image => el()
+                .key(format!("img{i}"))
+                .w(240.0)
+                .h(180.0)
+                .corners(corners)
+                .fill(t.rise)
+                .center()
+                .role("img")
+                .label("Photo")
+                .child(icon(Glyph::Image, 16.0, t.ink3)),
+            None => row()
+                .key(format!("file{i}"))
+                .max_w(320.0)
+                .pl(12.0)
+                .pr(16.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .corners(corners)
+                .fill(fill)
+                .child(icon(Glyph::File, 16.0, ink))
+                .child(
+                    col()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(text(f.name.clone()).font(ty::UI_500).color(ink).truncate())
+                        .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
+                ),
+        });
+    }
+    if !m.text.is_empty() {
+        let first = v.first && files == 0;
+        if emoji_only(&m.text) {
+            c = c.child(
+                el().px(4.0).child(text(m.text.trim().to_owned()).font(rune::tok::TextStyle::new(40.0, 400.0).lh(48.0)).selectable(true)),
+            );
+        } else {
+            c = c.child(
+                el().max_w_frac(0.75)
+                    .max_w(520.0)
+                    .px(14.0)
+                    .py(8.0)
+                    .corners(bubble_corners(mine, first, v.last))
+                    .fill(fill)
+                    .child(linked_text(&m.text, ty::MSG, ink, link_ink)),
+            );
+        }
+    }
+    if !m.reactions.is_empty() {
+        let mut rr = row().gap(2.0).mt(-6.0).px(8.0).h(24.0).center_y().radius(12.0).fill(t.over).border(1.0, t.content).lift(1, t);
+        for (e, n, _) in &m.reactions {
+            rr = rr.child(text(if *n > 1 { format!("{e} {n}") } else { e.clone() }).font(ty::SM_NUM).color(t.ink2));
+        }
+        c = c.child(if mine { rr.mr(8.0) } else { rr.ml(8.0) });
+    }
+    if let Some(meta) = &v.meta {
+        let mut line = row()
+            .h(16.0)
+            .px(4.0)
+            .gap(12.0)
+            .center_y()
+            .child(text(meta.clone()).font(ty::META_NUM).color(if m.failed() { t.bad } else { t.ink3 }));
+        if m.failed()
+            && let Some(local) = &m.local_id
+        {
+            let (a, b) = (local.clone(), local.clone());
+            line = line
+                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
+                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t).on_press(move |s: &mut State, tx: &mut Tx| s.discard(&b, tx)));
+        }
+        c = c.child(line);
+    }
+    c
+}
+
+/// The short "Read 3:41 PM" under my latest text.
+pub fn delivery_short(m: &Msg) -> String {
+    let at = time::clock(m.sent_at);
+    match &m.status {
+        MessageStatus::Pending => "Sending…".into(),
+        MessageStatus::Sent => format!("Sent {at}"),
+        MessageStatus::Delivered => format!("Delivered {at}"),
+        MessageStatus::Read => format!("Read {at}"),
+        MessageStatus::Failed(_) => delivery(m),
+    }
+}
+
 // ── Thread ──────────────────────────────────────────────────────────────────────────────────
 
 /// One item in a conversation: a day divider, the unread marker, the jump control or a message.
 pub enum ThreadItem<'a> {
     Day(String),
+    /// A time between runs after a pause (texts).
+    Time(String),
+    /// A text bubble, with the space above it.
+    Bubble(BubbleView<'a>, f32),
     Fresh,
     Jump(String),
     Msg(MsgView<'a>),
 }
 
 pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
-    let mut c = col().key("thread").w_full().gap(32.0);
+    // Texts space their own runs; everything else keeps Seven Years' 32 between messages.
+    let texts = items.iter().any(|i| matches!(i, ThreadItem::Bubble(..)));
+    let mut c = col().key("thread").w_full().gap(if texts { 0.0 } else { 32.0 });
     for (i, it) in items.into_iter().enumerate() {
         c = c.child(match it {
             ThreadItem::Day(d) => el()
                 .key(format!("day/{d}"))
                 .w_full()
-                .py(4.0)
+                .py(if texts { 16.0 } else { 4.0 })
                 .justify_center()
                 .child(text(d).font(ty::META_NUM_500).color(t.ink3)),
+            ThreadItem::Time(at) => el()
+                .key(format!("time/{i}"))
+                .w_full()
+                .pt(16.0)
+                .pb(4.0)
+                .justify_center()
+                .child(text(at).font(ty::META_NUM).color(t.ink3)),
+            ThreadItem::Bubble(v, above) => el().w_full().pt(above).child(bubble(&v, format!("msg/{}", v.msg.id), t)),
             ThreadItem::Fresh => row()
                 .key("fresh")
                 .w_full()
                 .h(16.0)
+                .my(if texts { 12.0 } else { 0.0 })
                 .gap(12.0)
                 .center_y()
                 .child(text("New").font(ty::META_500).color(t.unread))

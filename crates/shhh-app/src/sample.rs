@@ -3,7 +3,7 @@
 
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, ThreadId, ThreadKind};
 
-use crate::model::{AccountView, Convo, Msg, MsgKind};
+use crate::model::{AccountView, Convo, File, Msg, MsgKind};
 
 const MIN: u64 = 60;
 const HOUR: u64 = 3_600;
@@ -154,7 +154,7 @@ pub fn messages(remote: &str, now: u64) -> Vec<Msg> {
         "family" => {
             let mut riley = m("f1", "Riley", false, ago(5 * HOUR + 15 * MIN), "not me, I did it last time");
             riley.quote = Some("Mom: who is bringing dessert on Sunday?".into());
-            riley.files = vec![("IMG_2041.jpg".into(), 1_800_000, true)];
+            riley.files = vec![File::new("IMG_2041.jpg", 1_800_000, true)];
             let mut bars = m("f2", "You", true, ago(5 * HOUR + 8 * MIN), "I can do lemon bars");
             bars.status = MessageStatus::Delivered;
             bars.reactions = vec![("👍".into(), 2, true)];
@@ -182,7 +182,7 @@ pub fn messages(remote: &str, now: u64) -> Vec<Msg> {
                     ago(DAY + 2 * HOUR),
                     "I can do the 14th or the 21st. The cabin is free both weekends, but the 21st is forty dollars cheaper a night and the road should be clear by then.\n\nIf we take the 21st I will book tonight. I have attached the two listings so you can compare.",
                 );
-                p.files = vec![("cabin-14th.pdf".into(), 212_000, false), ("cabin-21st.pdf".into(), 198_000, false)];
+                p.files = vec![File::new("cabin-14th.pdf", 212_000, false), File::new("cabin-21st.pdf", 198_000, false)];
                 p
             },
         ],
@@ -194,7 +194,7 @@ pub fn messages(remote: &str, now: u64) -> Vec<Msg> {
                 ago(HOUR),
                 "Hi there,\n\nAttached is the invoice for November. Payment is due within 30 days.\n\nThanks,\nNorthwind Studio",
             );
-            n.files = vec![("invoice-2041.pdf".into(), 88_000, false)];
+            n.files = vec![File::new("invoice-2041.pdf", 88_000, false)];
             n
         }],
         "meal" => vec![

@@ -151,6 +151,11 @@ pub trait Connector: Send + Sync {
         Ok(Backfill::default())
     }
 
+    /// The bytes of an attachment, by its `Part::Attachment::remote`.
+    async fn fetch(&self, _remote: &str) -> Result<Vec<u8>, ConnectorError> {
+        Err(ConnectorError::Unsupported)
+    }
+
     /// Whether [`Outgoing::history`] should be filled (AI chats need the conversation so far).
     fn wants_history(&self) -> bool {
         false

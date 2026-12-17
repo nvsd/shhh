@@ -14,9 +14,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -150,6 +153,8 @@ func (h *helper) handle(req request) {
 		}
 	case "backfill":
 		result, err = h.backfill(ctx, req.Params)
+	case "media":
+		result, err = h.media(ctx, req.Params)
 	case "logout":
 		if h.client != nil {
 			err = h.client.UnpairGaia(ctx)
@@ -543,6 +548,8 @@ type media struct {
 	Name string `json:"name"`
 	Mime string `json:"mime"`
 	Size int64  `json:"size"`
+	// Hex decryption key: the "media" method needs it to fetch the bytes.
+	Key string `json:"key,omitempty"`
 }
 
 func (h *helper) message(m *gmproto.Message, old bool) {
@@ -556,7 +563,7 @@ func (h *helper) message(m *gmproto.Message, old bool) {
 			text = append(text, mc.GetContent())
 		}
 		if md := info.GetMediaContent(); md != nil {
-			files = append(files, media{ID: md.GetMediaID(), Name: md.GetMediaName(), Mime: md.GetMimeType(), Size: md.GetSize()})
+			files = append(files, media{ID: md.GetMediaID(), Name: md.GetMediaName(), Mime: md.GetMimeType(), Size: md.GetSize(), Key: hex.EncodeToString(md.GetDecryptionKey())})
 		}
 	}
 	status := m.GetMessageStatus().GetStatus().String()
@@ -669,6 +676,31 @@ func (h *helper) startConversation(ctx context.Context, numbers []string) (*gmpr
 	}
 	h.conversation(conv)
 	return conv, nil
+}
+
+// media downloads and decrypts one attachment, returned as base64.
+func (h *helper) media(ctx context.Context, params json.RawMessage) (any, error) {
+	var p struct {
+		ID  string `json:"id"`
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, err
+	}
+	key, err := hex.DecodeString(p.Key)
+	if err != nil {
+		return nil, err
+	}
+	r, err := h.need().DownloadMedia(ctx, p.ID, key)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"data": base64.StdEncoding.EncodeToString(data)}, nil
 }
 
 func (h *helper) backfill(ctx context.Context, params json.RawMessage) (any, error) {

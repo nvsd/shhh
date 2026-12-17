@@ -49,6 +49,8 @@ pub enum Cmd {
     CancelLogin,
     Remove(AccountId),
     Restart(AccountId),
+    /// An attachment's bytes (a photo to show inline), by its remote id.
+    Fetch(ThreadId, String),
 }
 
 /// What the backend sends back.
@@ -69,6 +71,8 @@ pub enum Update {
     Moved { from: ThreadId, to: ThreadId },
     /// The conversation on screen stayed long enough to count as read, and was marked read.
     Read(ThreadId),
+    /// An attachment's bytes arrived (`None`: it couldn't be fetched).
+    Blob { remote: String, bytes: Option<Vec<u8>> },
     Error(String),
 }
 
@@ -336,6 +340,19 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 .map(|h| Hit::from_snippet(h.thread, h.message.0, h.sender_name, h.from_me, h.sent_at, &h.snippet))
                                 .collect();
                             o.send(Update::Hits { query, hits });
+                        });
+                        Ok(())
+                    }
+                    Cmd::Fetch(t, remote) => {
+                        tokio::spawn(async move {
+                            let bytes = match e.attachment(&t, &remote).await {
+                                Ok(b) => Some(b),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "attachment fetch failed");
+                                    None
+                                }
+                            };
+                            o.send(Update::Blob { remote, bytes });
                         });
                         Ok(())
                     }

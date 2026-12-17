@@ -189,6 +189,22 @@ pub enum MsgKind {
     Unsupported(String),
 }
 
+/// An attachment on a message.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct File {
+    pub name: String,
+    pub size: u64,
+    pub image: bool,
+    /// The network's id, to fetch the bytes ("" in the sample inbox).
+    pub remote: String,
+}
+
+impl File {
+    pub fn new(name: &str, size: u64, image: bool) -> File {
+        File { name: name.into(), size, image, remote: String::new() }
+    }
+}
+
 /// One message in the open conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
@@ -205,8 +221,7 @@ pub struct Msg {
     pub quote: Option<String>,
     /// (emoji, count, mine)
     pub reactions: Vec<(String, usize, bool)>,
-    /// (name, size in bytes, is an image)
-    pub files: Vec<(String, u64, bool)>,
+    pub files: Vec<File>,
     pub ai: bool,
     pub kind: MsgKind,
 }
@@ -245,7 +260,12 @@ impl Msg {
             .parts
             .iter()
             .filter_map(|p| match p {
-                Part::Attachment { name, size, mime, .. } => Some((name.clone(), *size, mime.starts_with("image/"))),
+                Part::Attachment { name, size, mime, remote, .. } => Some(File {
+                    name: name.clone(),
+                    size: *size,
+                    image: mime.starts_with("image/"),
+                    remote: remote.clone(),
+                }),
                 _ => None,
             })
             .collect::<Vec<_>>();

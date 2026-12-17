@@ -219,6 +219,9 @@ pub struct State {
     pub live: Option<live::Bridge>,
     /// Still waiting for the first data from the backend.
     pub loading: bool,
+    /// Photos shown inline, by attachment remote id (`None`: asked for, or couldn't load).
+    pub images: BTreeMap<String, Option<rune::image::Image>>,
+    pub image_cache: Option<rune::ImageCache>,
 }
 
 impl State {
@@ -260,6 +263,8 @@ impl State {
             expanded: None,
             live: None,
             loading: false,
+            images: BTreeMap::new(),
+            image_cache: None,
         }
     }
 
@@ -1146,6 +1151,13 @@ impl State {
                 }
             }
             U::Messages { thread, msgs } => {
+                // Photos show inline: ask for each one's bytes once.
+                for f in msgs.iter().flat_map(|m| &m.files) {
+                    if f.image && !f.remote.is_empty() && !self.images.contains_key(&f.remote) {
+                        self.images.insert(f.remote.clone(), None);
+                        self.cmd(live::Cmd::Fetch(thread.clone(), f.remote.clone()));
+                    }
+                }
                 let first = !self.messages.contains_key(&thread);
                 let at_end = self.messages.get(&thread).map(Vec::len) != Some(msgs.len());
                 self.messages.insert(thread.clone(), msgs);
@@ -1158,6 +1170,15 @@ impl State {
                         tx.scroll_to_y("conv/scroll", 0.0);
                     }
                 }
+            }
+            U::Blob { remote, bytes } => {
+                let img = match (bytes, &self.image_cache) {
+                    (Some(b), Some(cache)) => {
+                        Some(cache.load_resized(b, [280.0, 360.0], 2.0, rune::SurfaceFit::Fit))
+                    }
+                    _ => None,
+                };
+                self.images.insert(remote, img);
             }
             U::Read(thread) => {
                 if self.selected.as_ref() == Some(&thread) {
@@ -1395,6 +1416,7 @@ pub fn app_spec() -> AppSpec<State> {
         poll: Some(|s, _, tx| s.poll(tx)),
         on_key: Some(|s, ev, tx| s.key(ev, tx)),
         setup: Some(|s, waker| {
+            s.image_cache = Some(rune::ImageCache::new(waker.clone()));
             if let Some(b) = &s.live {
                 b.set_waker(waker);
             }

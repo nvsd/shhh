@@ -289,7 +289,12 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
     };
     let msgs = s.messages.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
     let mut items = Vec::new();
+    let texts = matches!(c.channel, Channel::GoogleMessages | Channel::GoogleFi);
+    if texts {
+        text_items(s, c, msgs, &mut items);
+    }
     let mut day = None;
+    let msgs = if texts { &[][..] } else { msgs };
     let group = c.is_group() || email;
     let mut run: Vec<&model::Msg> = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
@@ -428,6 +433,65 @@ fn conversation(s: &State, narrow: bool, lead: f32, t: &Theme) -> El {
                 .linear_gradient(std::f32::consts::PI, [(0.0, t.content.alpha(0.0)), (0.3, t.content.alpha(0.96)), (1.0, t.content)])
                 .child(col().w_full().items_center().child(el().w_full().max_w(712.0).child(comp::composer(s, &it, t)))),
         )
+}
+
+/// A text conversation as a messenger shows it: runs of bubbles from one sender stacked
+/// tight, a time after a pause, names only in groups, and the delivery state under my latest.
+fn text_items<'a>(s: &'a State, c: &model::Convo, msgs: &'a [model::Msg], items: &mut Vec<ThreadItem<'a>>) {
+    let group = c.is_group();
+    let last_mine = msgs.iter().rposition(|m| m.from_me && !m.failed());
+    let mut day = None;
+    for (i, m) in msgs.iter().enumerate() {
+        let d = time::day_key(m.sent_at);
+        let prev = i.checked_sub(1).and_then(|p| msgs.get(p));
+        let next = msgs.get(i + 1);
+        let mut gap = false;
+        if day != Some(d) {
+            day = Some(d);
+            items.push(ThreadItem::Day(time::day_label(m.sent_at, s.now)));
+            gap = true;
+        } else if prev.is_some_and(|p| m.sent_at.saturating_sub(p.sent_at) > 3600) {
+            items.push(ThreadItem::Time(time::clock(m.sent_at)));
+            gap = true;
+        }
+        let fresh = s.fresh_from.as_deref() == Some(m.id.as_str());
+        if fresh {
+            items.push(ThreadItem::Fresh);
+        }
+        if m.kind != model::MsgKind::Text {
+            let meta = if m.from_me || m.failed() { Some(comp::delivery(m)) } else { None };
+            items.push(ThreadItem::Msg(MsgView { msg: m, name: false, meta, channel: c.channel, extra: Vec::new() }));
+            continue;
+        }
+        let joins = |a: &model::Msg, b: &model::Msg| {
+            a.kind == model::MsgKind::Text
+                && b.kind == model::MsgKind::Text
+                && a.from_me == b.from_me
+                && a.sender == b.sender
+                && b.sent_at.saturating_sub(a.sent_at) < 600
+                && time::day_key(a.sent_at) == time::day_key(b.sent_at)
+        };
+        let first = gap || fresh || prev.is_none_or(|p| !joins(p, m) || p.failed() || !p.reactions.is_empty());
+        let last = next.is_none_or(|n| {
+            !joins(m, n)
+                || n.sent_at.saturating_sub(m.sent_at) > 3600
+                || s.fresh_from.as_deref() == Some(n.id.as_str())
+                || m.failed()
+                || !m.reactions.is_empty()
+        });
+        let meta = if m.failed() {
+            Some(comp::delivery(m))
+        } else if Some(i) == last_mine {
+            Some(comp::delivery_short(m))
+        } else {
+            None
+        };
+        let above = if gap || fresh || i == 0 { 0.0 } else if first { 12.0 } else { 2.0 };
+        items.push(ThreadItem::Bubble(
+            comp::BubbleView { msg: m, first, last, name: group && first && !m.from_me, meta, images: &s.images },
+            above,
+        ));
+    }
 }
 
 fn summary_block(sum: &Summary, t: &Theme) -> El {

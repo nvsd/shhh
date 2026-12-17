@@ -1124,10 +1124,31 @@ impl Store {
         Ok(hash)
     }
 
+    /// A downloaded attachment, filed under its network id (`blobs/r-<sha256 of remote>`).
+    pub fn put_remote_blob(&self, remote: &str, bytes: &[u8]) -> Result<Option<PathBuf>> {
+        let Some(dir) = &self.blobs else { return Ok(None) };
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join(remote_blob_name(remote));
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(Some(path))
+    }
+
+    pub fn remote_blob(&self, remote: &str) -> Option<PathBuf> {
+        let p = self.blobs.as_ref()?.join(remote_blob_name(remote));
+        p.exists().then_some(p)
+    }
+
     pub fn blob_path(&self, sha256: &str) -> Option<PathBuf> {
         let p = self.blobs.as_ref()?.join(sha256);
         p.exists().then_some(p)
     }
+}
+
+fn remote_blob_name(remote: &str) -> String {
+    let h: String = Sha256::digest(remote.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("r-{h}")
 }
 
 fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {

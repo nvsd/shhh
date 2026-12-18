@@ -1,6 +1,6 @@
 # Diagnostic Capture (`.runecap` v1), Inspect Socket v2 & Fixture Replay
 
-OpenCode (Rune) adopts Rune's observed diagnostic capture format (`.runecap` v1), `--inspect-socket` v2 transport (including same-user Windows named pipes), off-UI encoding with fast interval-preserving trimming (`anomalyco/rune#4747`, `anomalyco/rune#5009`), and controlled fixture replay contract.
+Shhh adopts Rune's observed diagnostic capture format (`.runecap` v1), `--inspect-socket` v2 transport (including same-user Windows named pipes), off-UI encoding with fast interval-preserving trimming (`anomalyco/rune#4747`, `anomalyco/rune#5009`), and controlled fixture replay contract.
 
 ## Built-in command: `diag.save_capture`
 
@@ -14,16 +14,16 @@ Open the command palette (`Cmd+K` / `Ctrl+K` or `Cmd+Shift+P` / `Ctrl+Shift+P`) 
 Inspect or diff saved captures offline with `rune-cli`:
 
 ```bash
-rune capture inspect opencode-capture-20261209T120000.runecap
+rune capture inspect shhh-capture-20261209T120000.runecap
 rune capture diff before.runecap after.runecap
 ```
 
 ## Live inspector socket (`--inspect-socket` v2)
 
-Native `opencode-desktop` builds link `rune/tooling`, enabling Rune's newline-delimited JSON-RPC 2.0 v2 inspector endpoint (strict superset of v1):
+Native `shhh` builds link `rune/tooling`, enabling Rune's newline-delimited JSON-RPC 2.0 v2 inspector endpoint (strict superset of v1):
 
-- **macOS / Linux:** `--inspect-socket /path/to/opencode.sock` (Unix domain socket)
-- **Windows:** `--inspect-socket \\.\pipe\opencode-inspect` (same-user local named pipe guarded by a protected single-ACE `TokenUser` DACL and `PIPE_REJECT_REMOTE_CLIENTS`)
+- **macOS / Linux:** `--inspect-socket /path/to/shhh.sock` (Unix domain socket)
+- **Windows:** `--inspect-socket \\.\pipe\shhh-inspect` (same-user local named pipe guarded by a protected single-ACE `TokenUser` DACL and `PIPE_REJECT_REMOTE_CLIENTS`)
 
 New v2 methods exposed alongside `hello`, `windows`, `tree`, `snap`, `input`, `wait`, and `clock`:
 

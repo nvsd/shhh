@@ -5,8 +5,8 @@
 
 use crate::is_windows_device_name;
 
-/// Prefix used by inline-code file links (`opencode_ui::style::CODE_LINK`).
-const CODE_LINK_PREFIX: &str = "opencode-code-path:";
+/// Prefix used by inline-code file links.
+const CODE_LINK_PREFIX: &str = "shhh-code-path:";
 
 /// Returns `true` if `raw` is unsafe to pass to any local filesystem API on this host OS.
 /// Pure string inspection — never touches the filesystem.
@@ -68,7 +68,7 @@ pub fn is_unc_or_device_path_for(raw: &str, windows: bool) -> bool {
 }
 
 /// Detects raw UNC, SMB, NT device, control/bidi-prefixed, percent-encoded UNC, or remote/UNC
-/// `file:` hrefs (including `opencode-code-path:` links) BEFORE link classification collapses
+/// `file:` hrefs (including `shhh-code-path:` links) BEFORE link classification collapses
 /// slashes, invokes plugins, or touches the filesystem.
 pub fn is_raw_unc_href(href: &str) -> bool {
     if is_raw_unc_href_inner(href) {
@@ -317,7 +317,7 @@ fn strip_file_scheme_slashes(s: &str) -> Option<&str> {
 
 /// Allow-lists ONLY non-redirecting local Windows reparse tags carried by ordinary files and
 /// Windows 11 OneDrive / Cloud Filter folders (shared by `browser-policy` and
-/// `opencode-browser-engine`'s `oc-preview://` handler):
+/// the browser engine's `oc-preview://` handler):
 /// - `IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F` (`(tag & !0x0000_F000) == 0x9000_001A`)
 ///   and legacy `IO_REPARSE_TAG_ONEDRIVE` (`0x8000_0021`): Windows Cloud Filter (`cldflt.sys`)
 ///   placeholders (OneDrive Known Folder Move Desktop/Documents, iCloud, Dropbox, Google Drive);

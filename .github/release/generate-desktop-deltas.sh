@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
 # generate-desktop-deltas.sh: builds self-verified ocpatch-v1 binary deltas against up to K=3 prior
-# non-revoked releases from opencode.ai/update. Runs in an unprivileged job (no secrets / id-token).
+# non-revoked releases on the update server ($SHHH_UPDATE_ORIGIN/update). Runs in an unprivileged job (no secrets / id-token).
 . "$(dirname "$0")/lib.sh"
 
-: "${OPENCODE_VERSION:?OPENCODE_VERSION required}"
-: "${OPENCODE_CHANNEL:?OPENCODE_CHANNEL required}"
+: "${SHHH_VERSION:?SHHH_VERSION required}"
+: "${SHHH_CHANNEL:?SHHH_CHANNEL required}"
 
-case "$OPENCODE_CHANNEL" in
+case "$SHHH_CHANNEL" in
   latest) wire_channel=latest ;;
   dev|pr) wire_channel=dev ;;
-  *) die "Unsupported OPENCODE_CHANNEL '$OPENCODE_CHANNEL'" ;;
+  *) die "Unsupported SHHH_CHANNEL '$SHHH_CHANNEL'" ;;
 esac
 
-update_base="https://opencode.ai/update"
-if dry_run && [[ "${OPENCODE_UPDATE_BASE_URL:-}" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
-  update_base="$OPENCODE_UPDATE_BASE_URL"
+if dry_run && [[ "${SHHH_UPDATE_BASE_URL:-}" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; then
+  update_base="$SHHH_UPDATE_BASE_URL"
+else
+  update_base="$(update_origin)/update"
 fi
-feed_url="$update_base/api/$wire_channel/desktop/opencode"
+feed_url="$update_base/api/$wire_channel/desktop/shhh"
 work=$(mktemp -d)
 entries_dir="" out_dir=""
 pids=()
@@ -64,7 +65,7 @@ trap 'on_signal 143' TERM
 trap 'on_signal 130' INT
 
 if [ "${1:-}" = --preflight ]; then
-  feed_kind=$(read_desktop_feed "$feed_url" "$work/feed.json" "$wire_channel" "$OPENCODE_VERSION")
+  feed_kind=$(read_desktop_feed "$feed_url" "$work/feed.json" "$wire_channel" "$SHHH_VERSION")
   echo "ok - pre-publish desktop feed verified (kind=$feed_kind)" >&2
   exit 0
 fi
@@ -81,7 +82,12 @@ zstd_level=${DELTA_ZSTD_LEVEL:-19}
 [[ "$max_conc" =~ ^[1-9][0-9]*$ ]] || die "DELTA_CONCURRENCY must be a positive integer (got '$max_conc')"
 { [[ "$delta_threads" =~ ^[1-9][0-9]*$ ]] && [ "$delta_threads" -le 64 ]; } || die "DELTA_THREADS must be an integer in 1..=64 (got '$delta_threads')"
 { [[ "$zstd_level" =~ ^[1-9][0-9]*$ ]] && [ "$zstd_level" -le 22 ]; } || die "DELTA_ZSTD_LEVEL must be an integer in 1..=22 (got '$zstd_level')"
-url_re=${DELTA_ALLOWED_URL_RE:-'^(https://opencode\.ai/files/|http://127\.0\.0\.1:)'}
+if [ -n "${SHHH_UPDATE_ORIGIN:-}" ]; then
+  origin_re=$(update_origin | sed 's/[.[\*^$()+?{|]/\\&/g')
+  url_re=${DELTA_ALLOWED_URL_RE:-"^($origin_re/files/|http://127\\.0\\.0\\.1:)"}
+else
+  url_re=${DELTA_ALLOWED_URL_RE:-'^http://127\.0\.0\.1:'}
+fi
 in_dir=$(posix "$IN_DIR")
 out_dir=$(posix "$OUT_DIR")
 delta_bin=$(posix "$UPDATE_DELTA_BIN")
@@ -131,7 +137,7 @@ verify_tree() {
 }
 
 feed_json="$work/feed.json"
-feed_kind=$(read_desktop_feed "$feed_url" "$feed_json" "$wire_channel" "$OPENCODE_VERSION")
+feed_kind=$(read_desktop_feed "$feed_url" "$feed_json" "$wire_channel" "$SHHH_VERSION")
 if [ "$feed_kind" != rune ]; then
   echo "deltas: no prior Rune targets on $feed_url (feed=$feed_kind); skipping delta generation" >&2
   exit 0
@@ -144,7 +150,7 @@ run_bounded() {
   if command -v timeout > /dev/null 2>&1; then timeout --foreground --kill-after=15s "$sec" "$@"; else "$@"; fi
 }
 
-priors=$(jq -c --arg cur "$OPENCODE_VERSION" --argjson k "$history_k" '
+priors=$(jq -c --arg cur "$SHHH_VERSION" --argjson k "$history_k" '
   ([(.metadata.revoked_versions // []), (.metadata.revokedVersions // []), (.revoked_versions // []), (.revokedVersions // [])] | add) as $rev
   | ([{version: .version, targets: .metadata.targets}]
      + ((.metadata.history // []) | if type == "array" then map(select(type == "object" and (.version | type == "string") and (.targets | type == "object"))) else [] end))
@@ -157,12 +163,12 @@ priors=$(jq -c --arg cur "$OPENCODE_VERSION" --argjson k "$history_k" '
 [ "$(jq 'length' <<< "$priors")" -gt 0 ] || { echo "deltas: no eligible prior releases; skipping" >&2; exit 0; }
 
 target_specs=(
-  "macos-arm64-zst=$in_dir/sign-desktop-macos-arm64/opencode-desktop-mac-arm64.tar.zst"
-  "macos-x64-zst=$in_dir/sign-desktop-macos-x64/opencode-desktop-mac-x64.tar.zst"
-  "windows-x64-zst=$in_dir/sign-desktop-windows-zst-x64/opencode-desktop-win-x64.tar.zst"
-  "windows-arm64-zst=$in_dir/sign-desktop-windows-zst-arm64/opencode-desktop-win-arm64.tar.zst"
-  "linux-x64-zst=$in_dir/build-desktop-linux-x64/opencode-desktop-linux-x86_64.tar.zst"
-  "linux-arm64-zst=$in_dir/build-desktop-linux-arm64/opencode-desktop-linux-arm64.tar.zst"
+  "macos-arm64-zst=$in_dir/sign-desktop-macos-arm64/shhh-mac-arm64.tar.zst"
+  "macos-x64-zst=$in_dir/sign-desktop-macos-x64/shhh-mac-x64.tar.zst"
+  "windows-x64-zst=$in_dir/sign-desktop-windows-zst-x64/shhh-win-x64.tar.zst"
+  "windows-arm64-zst=$in_dir/sign-desktop-windows-zst-arm64/shhh-win-arm64.tar.zst"
+  "linux-x64-zst=$in_dir/build-desktop-linux-x64/shhh-linux-x86_64.tar.zst"
+  "linux-arm64-zst=$in_dir/build-desktop-linux-arm64/shhh-linux-arm64.tar.zst"
 )
 
 entries_dir="$work/entries"
@@ -223,22 +229,22 @@ process_target() {
         137) reason="SIGKILL (timeout or OOM)" ;;
         *) reason="error" ;;
       esac
-      echo "::warning::deltas: diff failed for $key ($from_ver -> $OPENCODE_VERSION): rc=$rc ($reason, elapsed=${elapsed}s); skipping" >&2; rm -rf "$patch" "$tdir/old"; continue
+      echo "::warning::deltas: diff failed for $key ($from_ver -> $SHHH_VERSION): rc=$rc ($reason, elapsed=${elapsed}s); skipping" >&2; rm -rf "$patch" "$tdir/old"; continue
     fi
     psize=$(size "$patch")
     psha=$(sha256 "$patch" | cut -c1-64)
     if [ "$psize" -le 0 ] || [ $((psize * 100)) -ge $((to_size * max_percent)) ] || [ "$psha" = "$to_sha" ] || [ "$psha" = "$from_sha" ]; then
-      echo "deltas: discarding $key ($from_ver -> $OPENCODE_VERSION): size=$psize/$to_size (diff=${elapsed}s)" >&2; rm -rf "$patch" "$tdir/old"; continue
+      echo "deltas: discarding $key ($from_ver -> $SHHH_VERSION): size=$psize/$to_size (diff=${elapsed}s)" >&2; rm -rf "$patch" "$tdir/old"; continue
     fi
     rem=$((deadline - $(date +%s)))
     step_cap=$((rem < 120 ? (rem > 10 ? rem : 10) : 120))
     if ! run_bounded "$step_cap" "$delta_bin" apply "$old_root" "$patch" "$verify_dir" --expect-from-sha256 "$from_sha" --expect-to-sha256 "$to_sha" \
         || ! verify_tree "$new_root" "$verify_dir"; then
-      echo "::warning::deltas: self-verify failed for $key ($from_ver -> $OPENCODE_VERSION, diff=${elapsed}s); discarding" >&2; rm -rf "$patch" "$verify_dir" "$tdir/old"; continue
+      echo "::warning::deltas: self-verify failed for $key ($from_ver -> $SHHH_VERSION, diff=${elapsed}s); discarding" >&2; rm -rf "$patch" "$verify_dir" "$tdir/old"; continue
     fi
     rm -rf "$verify_dir" "$tdir/old"
 
-    fname="opencode-desktop-${key%-zst}-${from_sha:0:12}-to-${to_sha:0:12}.ocpatch"
+    fname="shhh-${key%-zst}-${from_sha:0:12}-to-${to_sha:0:12}.ocpatch"
     cp -f "$patch" "$out_dir/$fname.tmp"
     mv -f "$out_dir/$fname.tmp" "$out_dir/$fname"
     rm -f "$patch"

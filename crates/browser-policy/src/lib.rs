@@ -1,10 +1,8 @@
 //! Shared browser URL policy, workspace `file://` confinement, address resolution, and CDP
-//! allow-list enforced identically by `browser-pane` (app) and `opencode-browser-engine` (sidecar).
+//! allow-list enforced identically by a browser pane (app) and the browser engine (sidecar).
 //!
-//! Matches OpenCode Desktop (`packages/gui-plugins/src/browser/policy.ts`, `address.ts`,
-//! `pane.ts:103-107,162,334-340`, `chromium.ts:432-446`) plus Rune's stricter physical
-//! symlink/junction confinement (matching `#63002`'s `disk/contained-file.ts`) and 22-method
-//! DevTools allow-list.
+//! Strict about the physical path: symlinks and junctions can't lead a `file:` URL out of the
+//! allowed roots, and DevTools calls go through a 22-method allow-list.
 //!
 //! - Top-level pages may open `about:blank`, `http:`/`https:` without embedded credentials, and
 //!   local `file:` URLs physically inside the session's allowed workspace roots (`file_roots`).

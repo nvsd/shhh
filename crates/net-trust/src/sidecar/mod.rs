@@ -1,5 +1,5 @@
 //! Shared release-source, trust-policy, URL resolution, staging/trash cleanup, and stall-watched
-//! HTTP download helpers for on-demand sidecar engines (`browser-pane` and `opencode-feature-office`).
+//! HTTP download helpers for on-demand sidecar engines (a browser engine, an office engine).
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read};
@@ -457,7 +457,7 @@ pub fn fetch_small(url: &str, make_agent: impl FnOnce() -> ureq::Agent) -> Resul
     Ok(body)
 }
 
-const SIDECAR_USER_AGENT: &str = "OpenCode";
+const SIDECAR_USER_AGENT: &str = "Shhh";
 
 /// Resolves redirect `location` against `current` and validates it against `trust`, rejecting
 /// `file:` targets, any consecutive remote→local hop, or disallowed schemes.

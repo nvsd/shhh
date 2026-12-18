@@ -1,9 +1,8 @@
 //! DevTools Protocol allow-list and parameter guards shared between desktop and browser-engine.
 
-/// Validates a DevTools Protocol call against the 22-method allow-list: 17 protocol calls used by
-/// OpenCode Desktop's fixed actions (`packages/gui-plugins/src/browser/chromium.ts:592,796-880,
-/// 912,938,974,1003,1026,1205,1267-1389,1469-1484,1698-1722`) plus 5 read-only `DOM` inspection
-/// methods (`DOM.getDocument`, `DOM.getBoxModel`, `DOM.getContentQuads`, `DOM.querySelector`,
+/// Validates a DevTools Protocol call against the 22-method allow-list: 17 protocol calls the
+/// browser's fixed actions use (navigate, click, type, scroll, screenshot and the like) plus 5
+/// read-only `DOM` inspection methods (`DOM.getDocument`, `DOM.getBoxModel`, `DOM.getContentQuads`, `DOM.querySelector`,
 /// `DOM.querySelectorAll`) used by Rune's tools. Enforced in both the app and the sidecar.
 pub fn check_cdp(method: &str, params: &serde_json::Value, engine_has_policy: bool) -> Result<(), String> {
     if !engine_has_policy {

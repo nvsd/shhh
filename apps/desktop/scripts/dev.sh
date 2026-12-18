@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command dev build and install of "OpenCode Dev.app" into ~/Applications.
+# One-command dev build and install of "Shhh Dev.app" into ~/Applications.
 #   apps/desktop/scripts/dev.sh              build (dev-fast profile), install, relaunch with --live
 #   apps/desktop/scripts/dev.sh --release    same with the release profile
 # Skips the relaunch when the binary is unchanged.
@@ -7,10 +7,10 @@ set -uo pipefail
 export PATH="$HOME/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-APP_NAME=${OPENCODE_RUNE_APP_NAME:-OpenCode Dev}
+APP_NAME=${SHHH_APP_NAME:-Shhh Dev}
 APP="$HOME/Applications/$APP_NAME.app"
-INSTALLED="$APP/Contents/MacOS/opencode-desktop"
-STAMP="$HOME/.cache/opencode-rune-build-sha"
+INSTALLED="$APP/Contents/MacOS/shhh"
+STAMP="$HOME/.cache/shhh-build-sha"
 PROFILE=dev-fast; CARGO_FLAGS=(--profile dev-fast)
 for a in "$@"; do
   case "$a" in
@@ -19,28 +19,23 @@ for a in "$@"; do
   esac
 done
 if [ "$PROFILE" = dev-fast ] \
-  && [ "${OPENCODE_RUNE_PACKAGED:-}" != 1 ] \
-  && [ "${OPENCODE_RUNE_BUILD_CHANNEL:-local}" = local ]; then
-  # Skip `embed-plugins` (host-side `.psbc` precompilation) in local `dev-fast` builds unless an
-  # env override forces embedding; `build.rs` emits `disk_builtins` and loads `plugins/` from disk.
-  if [ "${OPENCODE_RUNE_EMBED_PLUGINS:-}" != 1 ]; then
-    CARGO_FLAGS+=(--no-default-features --features knobs,office,perf-monitor,stories)
-  fi
-  # Keep English embedded and load the other locales on demand via `OPENCODE_I18N_DEV_DIR`
+  && [ "${SHHH_PACKAGED:-}" != 1 ] \
+  && [ "${SHHH_BUILD_CHANNEL:-local}" = local ]; then
+  # Keep English embedded and load the other locales on demand via `SHHH_I18N_DEV_DIR`
   # (`OUT_DIR/i18n`, matching `scripts/dev-fast.sh`) without enabling `apps/desktop`'s macOS
   # font-bundle `cfg(bundle_assets)` (~8 MiB less `.rodata` per relink; set `=0` to embed all).
-  if [ "${OPENCODE_RUNE_BUNDLE_ASSETS:-}" != 1 ]; then
-    export OPENCODE_RUNE_BUNDLE_I18N="${OPENCODE_RUNE_BUNDLE_I18N:-1}"
+  if [ "${SHHH_BUNDLE_ASSETS:-}" != 1 ]; then
+    export SHHH_BUNDLE_I18N="${SHHH_BUNDLE_I18N:-1}"
   fi
 fi
 
 say() { echo "$(date '+%F %T') $*"; }
-pids() { local p; for p in $(pgrep -x opencode-desktop); do ps -o command= -p "$p" | grep -qF "$INSTALLED" && echo "$p"; done | sort | tr '\n' ' '; }
+pids() { local p; for p in $(pgrep -x shhh); do ps -o command= -p "$p" | grep -qF "$INSTALLED" && echo "$p"; done | sort | tr '\n' ' '; }
 overlaps() { local p; for p in $1; do case " $2 " in *" $p "*) return 0;; esac; done; return 1; }
 
 start=$SECONDS
-bin="$ROOT/target/$PROFILE/opencode-desktop"
-( cd "$ROOT" && cargo build -p opencode-desktop ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} ) || { say "build failed"; exit 1; }
+bin="$ROOT/target/$PROFILE/shhh"
+( cd "$ROOT" && cargo build -p shhh-app ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} ) || { say "build failed"; exit 1; }
 test -x "$bin" || { say "no binary at $bin after build"; exit 1; }
 sha=$(shasum "$bin" | cut -d" " -f1)
 if [ "$(cat "$STAMP" 2>/dev/null)" = "$sha" ] && [ -n "$(pids)" ]; then

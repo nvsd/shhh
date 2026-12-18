@@ -1,5 +1,5 @@
 //! Symlink/reparse-point-safe filesystem cleanup, version retention, and stale partial/trash
-//! sweepers shared by on-demand sidecar installers (`browser-pane` and `opencode-feature-office`).
+//! sweepers shared by on-demand sidecar installers (a browser engine, an office engine).
 
 use std::io::ErrorKind;
 use std::path::Path;

@@ -10,7 +10,7 @@ export function gitLsFiles(root, ...patterns) {
   return out.split("\0").filter(Boolean);
 }
 
-// Repo-root prefix for `root` (empty at repo root; e.g. `packages/desktop/` when nested in a
+// Repo-root prefix for `root` (empty at repo root; e.g. `sub/dir/` when nested in a
 // monorepo) so GitHub Actions `::error`/`::warning` file annotations resolve to the right PR path.
 export function gitPrefix(root) {
   try {

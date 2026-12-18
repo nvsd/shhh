@@ -3,7 +3,7 @@
 
     layers-exports.py <folder of the built exe> <exe>
 
-build-app.sh runs it after cargo when OPENCODE_RUNE_LAYERS=1. Why: at every launch dyld walks every
+build-app.sh runs it after cargo when SHHH_LAYERS=1. Why: at every launch dyld walks every
 exported name of every library it loads (mach_o::GenericTrie::validate) and looks up each name one
 file takes from another (GenericTrie::find); measured on the Air, 51,700 exported names and 12,600
 taken ones cost 15 ms before `main`. A Rust `dylib` exports every public function of every crate in
@@ -18,7 +18,7 @@ The names are also made short. dyld's look-up walks the name, and a Rust name is
 and more: a toy that takes 2,763 names from a library pays 2.0 ms a launch for long names and
 0.5 ms for short ones. The library exports each taken name under a short alias only (the linker's
 -alias_list), and short_names.py writes the alias over the long name in the files that take it.
-OPENCODE_RUNE_LAYER_NAMES=long keeps the names as they are.
+SHHH_LAYER_NAMES=long keeps the names as they are.
 """
 import os
 import re
@@ -40,7 +40,7 @@ def short_name(index):
     return "_oc" + text
 
 
-TAKES = re.compile(r"\(undefined\) (?:weak )?external (\S+) \(from (libopencode_layer_[a-z0-9]+)\)")
+TAKES = re.compile(r"\(undefined\) (?:weak )?external (\S+) \(from (libshhh_layer_[a-z0-9]+)\)")
 
 
 def fail(text):
@@ -73,7 +73,7 @@ def main():
         names = f.read().split()
     above = [exe]
     for name in reversed(names):
-        library = "libopencode_layer_%s" % name
+        library = "libshhh_layer_%s" % name
         built = os.path.join(folder, "deps", library + ".dylib")
         kept = built + ".relink"
         if not os.path.isfile(os.path.join(kept, "args")):
@@ -96,7 +96,7 @@ def main():
         args = [a for a in args if not a.endswith(("-symbols.o", "-rmeta.o"))]
         short = {}
         extra = []
-        if os.environ.get("OPENCODE_RUNE_LAYER_NAMES") != "long":
+        if os.environ.get("SHHH_LAYER_NAMES") != "long":
             short = {name: short_name(i) for i, name in enumerate(sorted(wanted))}
             aliases = os.path.join(kept, "aliases")
             with open(aliases, "w", encoding="utf-8", newline="\n") as f:

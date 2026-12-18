@@ -1,6 +1,6 @@
 //! Authoritative OS-level local path verification and safe file-manager reveal shared across
 //! `browser-policy`, `features/open-in`, `features/files`, `crates/session-view`,
-//! `crates/opencode-plugin-runtime`, `apps/desktop`, and `apps/browser-engine`.
+//! the desktop app and the browser engine.
 //!
 //! Every caller that touches a user- or model-influenced local path (`reveal`, `open_in`,
 //! `location_card`, `images/menu`, local video playback, workspace `file://` confinement) MUST

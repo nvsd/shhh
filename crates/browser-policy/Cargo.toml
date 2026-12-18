@@ -1,7 +1,7 @@
 [package]
 name = "browser-policy"
 version = "0.0.1"
-description = "Shared URL, workspace file confinement, local-path verification, and CDP allow-list policy for browser-pane, desktop, and opencode-browser-engine"
+description = "Shared URL, workspace file confinement, local-path verification, and CDP allow-list policy for a browser pane, the desktop app, and the browser engine sidecar"
 edition = "2024"
 license = "MIT"
 

@@ -2,7 +2,7 @@
 //! path validation, MIME mapping, and HTTP Range parsing (`#63002`: `scheme.ts`, `preview.ts`,
 //! `preview-path.ts`, `disk/preview-scope.ts`, `artifact-link.ts`, `profile/range.ts`).
 //!
-//! Pure, `#![forbid(unsafe_code)]`, and `wasm32`-safe so `opencode-browser-engine`,
+//! Pure, `#![forbid(unsafe_code)]`, and `wasm32`-safe so the browser engine,
 //! `crates/browser-pane`, and `apps/desktop` enforce the exact same rules.
 
 use crate::{

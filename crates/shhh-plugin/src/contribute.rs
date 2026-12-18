@@ -9,7 +9,7 @@
 //! "contributes": {
 //!   "drawers":  [{ "id": "inbox", "title": "Discord" }],
 //!   "commands": [{ "id": "reply", "title": "Reply on Discord", "keys": "mod+shift+d", "slash": "discord" }],
-//!   "tools":    [{ "name": "send_message", "description": "Send a Discord DM." }],
+//!   "tools":    [{ "name": "send_message", "description": "Send a Discord DM.", "input": { "type": "object" } }],
 //!   "voice":    [{ "phrases": ["message {person} on discord"], "run": { "tool": "send_message" } }]
 //! }
 //! ```
@@ -69,12 +69,15 @@ pub struct Command {
     pub opens: Option<LocalId>,
 }
 
-/// An action the assistant can take on the user's behalf. Its input schema comes from the plugin
-/// at runtime (MCP `tools/list`, or the built-in connector).
+/// An action the assistant can take on the user's behalf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
     pub name: Box<str>,
     pub description: Box<str>,
+    /// A JSON Schema object for the tool's input. MCP tools and built-ins report theirs at
+    /// runtime (`tools/list`); a script plugin declares it here. None means no input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
 }
 
 /// Things the user may say that should go to this plugin. The nucleus routes an utterance by

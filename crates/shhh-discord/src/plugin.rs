@@ -12,6 +12,9 @@ use shhh_core::{Channel, Part, ThreadId};
 use shhh_plugin::Manifest;
 use shhh_sync::{EngineHandle, InboxQuery};
 
+/// How long `send_message` waits to hear whether Discord took the message.
+const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The plugin's `plugin.json`, as shipped.
 pub const MANIFEST: &str = include_str!("../plugin.json");
 
@@ -23,20 +26,73 @@ pub fn manifest() -> Manifest {
     m
 }
 
-/// Runs one of the tools the manifest declares. `input` is the call's JSON arguments.
-pub async fn call(engine: &EngineHandle, tool: &str, input: &Value) -> Result<Value, String> {
-    match tool {
-        "list_conversations" => list(engine, input).await,
-        "read_conversation" => read(engine, input).await,
-        "send_message" => send(engine, input).await,
-        _ => Err(unknown_tool(tool)),
+/// Why a tool call failed, in words the model can pass on. One pointer, so `Result`s stay small.
+#[derive(Debug)]
+pub struct ToolError(Box<ToolErrorInner>);
+
+#[derive(Debug)]
+struct ToolErrorInner {
+    message: Box<str>,
+}
+
+impl ToolError {
+    #[cold]
+    #[inline(never)]
+    fn new(message: impl Into<Box<str>>) -> Self {
+        ToolError(Box::new(ToolErrorInner { message: message.into() }))
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0.message
     }
 }
 
-#[cold]
-#[inline(never)]
-fn unknown_tool(tool: &str) -> String {
-    format!("Discord has no tool called {tool}")
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        ToolError::new(message)
+    }
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        ToolError::new(message)
+    }
+}
+
+impl From<shhh_sync::EngineError> for ToolError {
+    fn from(e: shhh_sync::EngineError) -> Self {
+        ToolError::new(e.to_string())
+    }
+}
+
+impl From<shhh_sync::StoreError> for ToolError {
+    fn from(e: shhh_sync::StoreError) -> Self {
+        ToolError::new(e.to_string())
+    }
+}
+
+type Out<T> = Result<T, ToolError>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Out<Box<Value>>>() == 16);
+
+/// Runs one of the tools the manifest declares. `input` is the call's JSON arguments.
+pub async fn call(engine: &EngineHandle, tool: &str, input: &Value) -> Out<Box<Value>> {
+    let out = match tool {
+        "list_conversations" => list(engine, input).await,
+        "read_conversation" => read(engine, input).await,
+        "send_message" => send(engine, input).await,
+        _ => Err(ToolError::new(format!("Discord has no tool called {tool}"))),
+    };
+    out.map(Box::new)
 }
 
 fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -47,7 +103,7 @@ fn limit(input: &Value, default: u32, max: u32) -> u32 {
     input.get("limit").and_then(Value::as_u64).map_or(default, |n| n.clamp(1, max as u64) as u32)
 }
 
-async fn list(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
+async fn list(engine: &EngineHandle, input: &Value) -> Out<Value> {
     let q = InboxQuery {
         unread_only: input.get("unread").and_then(Value::as_bool).unwrap_or(false),
         archived: Some(false),
@@ -56,7 +112,7 @@ async fn list(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
         limit: limit(input, 20, 100),
         ..Default::default()
     };
-    let rows = engine.query(move |s| s.inbox(&q)).await.map_err(|e| e.to_string())?;
+    let rows = engine.query(move |s| s.inbox(&q)).await?;
     Ok(json!(rows
         .iter()
         .map(|t| json!({
@@ -69,42 +125,47 @@ async fn list(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
 /// Finds the conversation a tool call means: its id, or else the one DM or group DM whose name
 /// matches (exactly first, then by substring). Several matches is an error that names them, so
 /// the model asks instead of guessing who to message.
-async fn resolve(engine: &EngineHandle, input: &Value) -> Result<ThreadId, String> {
+async fn resolve(engine: &EngineHandle, input: &Value) -> Out<ThreadId> {
     let want = text(input, "conversation").ok_or("say which conversation")?.to_owned();
     let id = ThreadId(want.clone());
-    let by_id = engine.query(move |s| s.thread(&id)).await.map_err(|e| e.to_string())?;
+    let by_id = engine.query(move |s| s.thread(&id)).await?;
     if let Some(t) = by_id.filter(|t| t.channel == Channel::Discord) {
         return Ok(t.id);
     }
     let q = InboxQuery { channel: Some(Channel::Discord), limit: 500, ..Default::default() };
-    let rows = engine.query(move |s| s.inbox(&q)).await.map_err(|e| e.to_string())?;
+    let rows = engine.query(move |s| s.inbox(&q)).await?;
     let lower = want.to_lowercase();
-    let exact: Vec<_> = rows.iter().filter(|t| t.title.to_lowercase() == lower).collect();
-    let found = if exact.is_empty() {
-        rows.iter().filter(|t| t.title.to_lowercase().contains(&lower)).collect()
-    } else {
-        exact
-    };
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for t in &rows {
+        let title = t.title.to_lowercase();
+        if title == lower {
+            exact.push(t);
+        } else if title.contains(&lower) {
+            partial.push(t);
+        }
+    }
+    let found = if exact.is_empty() { partial } else { exact };
     match found.as_slice() {
         [one] => Ok(one.id.clone()),
-        [] => Err(format!("no Discord conversation with {want}")),
+        [] => Err(ToolError::new(format!("no Discord conversation with {want}"))),
         many => {
             let names: Vec<&str> = many.iter().take(5).map(|t| t.title.as_str()).collect();
-            Err(format!("more than one Discord conversation matches {want}: {}", names.join(", ")))
+            Err(ToolError::new(format!("more than one Discord conversation matches {want}: {}", names.join(", "))))
         }
     }
 }
 
-async fn read(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
+async fn read(engine: &EngineHandle, input: &Value) -> Out<Value> {
     let id = resolve(engine, input).await?;
     let n = limit(input, 30, 200);
     let tid = id.clone();
     let (summary, people, msgs) = engine
         .query(move |s| (s.thread(&tid), s.participants(&tid), s.messages(&tid, None, n)))
         .await;
-    let summary = summary.map_err(|e| e.to_string())?.ok_or("that conversation is gone")?;
+    let summary = summary?.ok_or("that conversation is gone")?;
     let messages: Vec<Value> = msgs
-        .map_err(|e| e.to_string())?
+        ?
         .iter()
         .map(|m| {
             let files: Vec<&str> = m
@@ -122,7 +183,7 @@ async fn read(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
         })
         .collect();
     if input.get("mark_read").and_then(Value::as_bool).unwrap_or(false) {
-        engine.mark_read(&id).await.map_err(|e| e.to_string())?;
+        engine.mark_read(&id).await?;
     }
     Ok(json!({
         "id": summary.id.as_str(), "name": summary.title, "unread": summary.unread,
@@ -131,27 +192,37 @@ async fn read(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
     }))
 }
 
-async fn send(engine: &EngineHandle, input: &Value) -> Result<Value, String> {
+async fn send(engine: &EngineHandle, input: &Value) -> Out<Value> {
     let body = text(input, "text").ok_or("nothing to send")?;
     let id = resolve(engine, input).await?;
-    let sent = engine.send(&id, body, text(input, "reply_to")).await.map_err(|e| e.to_string())?;
+    // Listen before queueing, so the outbox's answer can't slip past.
+    let mut changes = engine.subscribe();
+    let sent = engine.send(&id, body, text(input, "reply_to")).await?;
     // The message's own id changes once Discord assigns one, so follow it by its outbox id.
     let local = engine.query(move |s| s.message(&sent).ok().flatten().and_then(|m| m.local_id)).await;
-    let Some(local) = local else {
-        return Ok(json!({ "conversation": id.as_str(), "status": "pending" }));
-    };
-    // The outbox sends it once; report where it got to without waiting on the network for long.
-    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let l = local.clone();
-        let status = engine.query(move |s| s.message_by_local(&l).ok().flatten().map(|m| m.status)).await;
-        match status {
-            Some(MessageStatus::Pending) | None if tokio::time::Instant::now() < until => {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-            Some(MessageStatus::Failed(why)) => return Err(format!("Discord didn't take it: {why}")),
-            Some(s) => return Ok(json!({ "conversation": id.as_str(), "status": s.key() })),
-            None => return Ok(json!({ "conversation": id.as_str(), "status": "pending" })),
+    let status = match local {
+        // The outbox sends it once. Each committed change wakes the check; give up waiting
+        // (not sending) after a short while and report it as still going.
+        Some(local) => {
+            let settled = async {
+                loop {
+                    let l = local.clone();
+                    let now = engine.query(move |s| s.message_by_local(&l).ok().flatten().map(|m| m.status)).await;
+                    match now {
+                        Some(MessageStatus::Pending) | None => {}
+                        Some(done) => return done,
+                    }
+                    if let Err(tokio::sync::broadcast::error::RecvError::Closed) = changes.recv().await {
+                        return MessageStatus::Pending;
+                    }
+                }
+            };
+            tokio::time::timeout(SEND_WAIT, settled).await.unwrap_or(MessageStatus::Pending)
         }
+        None => MessageStatus::Pending,
+    };
+    match status {
+        MessageStatus::Failed(why) => Err(ToolError::new(format!("Discord didn't take it: {why}"))),
+        s => Ok(json!({ "conversation": id.as_str(), "status": s.key() })),
     }
 }

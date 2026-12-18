@@ -1,233 +1,110 @@
-- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client` (it also regenerates the Rust client's API files in `packages/cli-rs`, which needs `rustfmt`). Do not edit generated client files directly.
-- Keep `@opencode/ai` (`packages/ai`) and `opencode-ai` (`packages/ai-rs`) in sync at all times; see `packages/ai/AGENTS.md` and `packages/ai-rs/AGENTS.md`.
-- Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk` composes Client, Core, and Server.
-- This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
-- The default branch is `dev`. Base branches and worktrees on `origin/dev`, target PRs at `dev`, and diff against `origin/dev` unless told otherwise.
+# OpenCode (Rune) (`packages/desktop`)
 
-## Live TUI Testing
+`packages/desktop` in `anomalyco/opencode` houses **OpenCode (Rune)** (`apps/desktop`, `apps/web`, `apps/installer`) and the shared Rust crates (`crates/*`) that any Rune app can embed by git dependency (`git = "https://github.com/anomalyco/opencode"`). All paths below are relative to `packages/desktop/`, and all Cargo and `scripts/*` commands run with `packages/desktop` as the working directory.
 
-- Run `bun run dev:live` from a development worktree to test its TUI against the currently elected `opencode` background server and live sessions.
-- Pass a directory after the script when needed, for example `bun run dev:live /path/to/project`.
-- The script discovers the server with `opencode service status`, injects its private local credential from `opencode service get password`, and uses the `dev` TUI storage channel so tabs and other client-local state match the installed client.
-- Prefer `dev:live` over plain `bun run dev` for this workflow. An implicit managed-service connection may replace the live server when the worktree client version differs; explicit `--server` warns and continues without replacing it.
+## Layout (Progressive Disclosure)
 
-## Desktop (OpenCode Rune)
+Start at the top and go deeper only when a feature needs lower-level control. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the complete crate inventory, dependency graph, and "Which file do I touch?" wiring guide.
 
-- `packages/desktop` is a self-contained Rust/Rune Cargo workspace (native desktop app, WebGPU browser app, Windows installer, and shared Rune crates) with its own `Cargo.toml`, `Cargo.lock`, `AGENTS.md`, `ARCHITECTURE.md`, and `scripts/guardrails.sh` / `scripts/guardrails.ps1`.
-- Always run Cargo commands and Rune scripts with working directory set to `packages/desktop` (for example, `cd packages/desktop && cargo run -p opencode-desktop` or `cd packages/desktop && pwsh scripts/guardrails.ps1`). Never pass `--manifest-path packages/desktop/Cargo.toml` from the monorepo root: Rune's `.cargo/config.toml` and workspace scripts expect `packages/desktop` as the current working directory.
-- Read `packages/desktop/AGENTS.md` before making changes inside `packages/desktop`.
-- Compiling `packages/cli` (`bun run build` / `bun run build:node`) embeds the Rune Web bundle from `packages/desktop/target/web`: build it first with `cd packages/desktop && pwsh scripts/web.ps1 -NoServe`, set `OPENCODE_WEB_DIR` to a prebuilt bundle, or pass `--skip-web-ui` for a headless CLI build.
+- **`plugins/`** (Tier 1 — default): Psychoscript JS plugins (`plugins/*.js`, CommonJS, typed via `plugins/opencode.d.ts`) targeting `opencode-plugin-spec`, hot-reloaded in place with zero Rust edits.
+- **`features/`** (Tier 2): decoupled Rust feature crates (`opencode-feature-*`) with zero cross-feature dependencies and non-generic `&mut dyn *Host` boundaries. Scaffold new plugins or features with `scripts/new-feature.sh` (or `pwsh scripts/new-feature.ps1`).
+- **`crates/`** (Tier 3): shell kernel (`opencode-kernel`), bottom-layer UI design-system foundation (`opencode-ui`, zero `session-view` dependency), headless runtime (`opencode-runtime`), platform/storage/search/i18n/plugin-runtime libraries, and embeddable crates (`session-view` built on `opencode-ui`, `opencode-code-view`, `opencode-pickers`, `opencode-kit`, `rune-parts`, `terminal`, `browser-pane`, `office-preview`, `project-icon`, `hex-client`, `otlp-lite`). Keep `session-view` free of `opencode-desktop`-only window/tab/sidebar assumptions and `opencode-kit` free of app-specific concepts so other Rune apps can embed them directly.
+- **`apps/`** (Tier 4):
+  - `apps/desktop` (`opencode-desktop`): shared desktop library (`opencode_desktop`) plus thin native binary (`main.rs`), organized into root entry/wiring files and domain folders (`shell/`, `session/`, `workspace/`, `surfaces/`, `dialogs/`, `plugin_host/`, `stories/`). Legacy `App` fields are clustered in `shell/app_state.rs`; new feature state goes in `opencode_kernel::StateSlots` and modal dialogs, Escape layers, commands, and per-frame polls register in `Feature::register`.
+  - `apps/web` (`opencode-web`): thin `wasm32`/WebGPU browser entrypoint depending directly on `opencode-desktop` with zero duplicated `features/*` dependencies.
+  - `apps/installer` (`opencode-rune-setup`): Windows per-user setup bootstrapper.
+  - `apps/desktop-thin` + `apps/desktop-library`: a packaged Windows build is a thin `opencode-desktop.exe` that loads the app from `opencode-desktop.dll` beside it (`apps/installer/scripts/package.ps1`); `cargo run` and the other platforms build the one-file exe of `apps/desktop`.
+  - `apps/browser-engine` (`opencode-browser-engine`): standalone out-of-process CEF sidecar bundle, excluded from the Cargo workspace in workspace root `Cargo.toml` (`packages/desktop/Cargo.toml`).
+  - `apps/office-engine` (`opencode-office-engine`): standalone lazy-downloaded BetterOffice + Vello sidecar binary (using `crates/office-preview` and `crates/office-protocol`), excluded from the Cargo workspace in workspace root `Cargo.toml` (`packages/desktop/Cargo.toml`).
 
-## TUI Stories
+Rune comes from `anomalyco/rune` as a git dependency pinned in the workspace root `Cargo.toml` (`packages/desktop/Cargo.toml`). Keep every `anomalyco/rune` dependency and patch on the same rev (enforced by `scripts/arch-check.sh`); pin only revs on Rune's `dev` branch and land upstream fixes in `anomalyco/rune` first (convention).
 
-- When a user asks for a TUI story, add a fixture-driven story under `packages/tui/src/feature-plugins/system/storybook` and register it in `index.tsx`.
-- Render the real production component rather than a visual copy. Keep submissions and other side effects local to the story so it is safe to explore repeatedly.
-- Expose the meaningful state dimensions through story keybindings and list them in `StoryFooter`; include a reset command when combinations can leave the fixture in a confusing state.
-- Run a specific story with `OPENCODE_STORY=<story-id> bun run dev:live` from the development worktree, and exercise narrow and wide terminal sizes when layout is relevant.
+## No tests
 
-## TUI Theme Tokens
+Application code only. This workspace (`packages/desktop`) has no automated tests of any kind, and none get added back (Hona and Kit, Nov 10: "Application code is truth, tests are a poor replica"):
 
-- Choose theme tokens by semantic role, not by their current color. Do not use raw `theme.hue` values or borrow an unrelated semantic token to achieve a preferred appearance.
-- Use `text.feedback` and `background.feedback` only for outcome or status feedback such as errors, warnings, success messages, and informational messages. Use `formfield` states for form-control text, ordinals, and selection markers, and `action` states for actions.
-- If the theme does not expose a token for the required semantic role, extend the theme schema, defaults, resolution, and types with that role before using it in a component. Do not repurpose the nearest-looking existing token.
-- When changing the public theme token surface, verify the built-in light and dark defaults and the custom-theme fallback path in addition to the affected TUI component.
+- No unit tests, `#[test]` or `#[cfg(test)]` code, `tests.rs` / `*_tests.rs` files, mocks, fuzzers, golden or snapshot files, motion audits, test benchmarks or CI test steps.
+- Don't spend time writing, fixing or running tests. Verify a change by building and running the app (`--fixture`, a story, or live).
+- Stories and `--fixture` are app features for looking at the app, not tests: don't turn them into assertions.
 
-## Branch Names
+## Working here
 
-Use a short branch name of at most three words, separated by hyphens. Do not use slashes or type prefixes such as `feat/` or `fix/`.
+- **Before opening a PR (cheap guardrails, not while iterating):** run `scripts/guardrails.sh` (macOS/Linux/Git Bash) or `pwsh scripts/guardrails.ps1` (Windows PowerShell). Requires Bun or Node.js 18+ (no Python), runs the 14 checks in `scripts/guardrails/run.mjs`, and exits non-zero on any failure. Full rule list and conventions live in [`ARCHITECTURE.md`](ARCHITECTURE.md):
+  - `scripts/arch-check.sh`: enforces resolved transitive downward crate layers and zero cycles (`cargo metadata`), zero cross-feature deps, core-crate isolation (temporary exceptions in `scripts/arch-check-exceptions.txt`), core/feature `#![forbid(unsafe_code)]` (including `opencode-platform` and `opencode-plugin-spec`), `<= 10` root `.rs` files in `apps/desktop/src/`, `struct App` `<= 94` effective fields (counting through `shell/app_state.rs` and any `Tracked` wrappers), `apps/web` depending directly on `opencode-desktop` with zero duplicated `features/*` deps, zero automated tests (`#[test]`, `#[cfg(...test...)]`, `tests.rs`, `*_tests.rs`, `*_test.rs`, `tests/`), hard `<= 800`-line cap in `apps/desktop/`, `features/`, and hand-written workspace `crates/`, zero `use crate::*;` wildcards in `apps/desktop/src/`, `opencode-feature-*` naming, workspace manifest completeness, a single `anomalyco/rune` rev pin, and CommonJS built-in Psychoscript JS plugins (no ESM `import`/`export`).
+  - `scripts/file-size.sh`: repo-wide line-count monitor and 1,500-line ratchet across every tracked `.rs` file under `apps/`, `crates/`, and `features/` (including `apps/web/`, `apps/installer/`, `apps/browser-engine/`, `crates/browser-pane/`, and generated files outside `arch-check.sh` Rule 8); warns `> 800`, errors `> 1500` unless ratcheted in `scripts/file-size-exceptions.txt`.
+  - `scripts/folder-shape.sh`: enforces prefix-family subfolders and folder breadth (`> 40` warn, `> 60` error).
+  - `scripts/dialog-size.sh`: every dialog takes an `opencode_ui::dialog::DialogSize` preset (re-exported as `session_view::dialog::DialogSize`; `Normal` 480 × 368, `Large` 680 × 600, `XLarge` 880 × 680; `opencode_ui::widgets::{sized, sized_modal}`, re-exported as `crate::widgets` in `apps/desktop`), never its own width or height.
+  - `scripts/tables-check.sh`: checks `apps/desktop/src/stories/order.rs` against `STORY_LIST`, `apps/desktop/src/shell/commands/order.rs` against registered built-in commands, `crates/opencode-i18n/locales/rune/*.json` coverage and unknown keys against `en.json`, and `cargo run -q -p opencode-plugin-spec -- --check` against `contract.json`.
+  - `scripts/guardrails/{plugin-props,external-open,engine-revision,office-engine-revision,text-clip,private-strings,motion-check}.mjs`: built-in plugin `ui.<node>` props exist in `contract.json`; external opens go through `harness_log`; browser and office engine inputs change only with an `ENGINE_REVISION` / `OFFICE_ENGINE_REVISION` bump; no descender-clipping text layouts; no private hostnames, CGNAT IPs or personal paths in scripts and config files; structural disclosure/motion invariants in `crates/session-view/src/`.
+  - `scripts/guardrails/net-trust.mjs`: checks that every native HTTPS request and `wss://` socket trusts the OS root store via `crates/net-trust`, and that every `net_trust::agent_config*()` pairs with `net_trust::build_agent(...)` or `connector_for(...)` so default native TLS clients share one `Arc<rustls::ClientConfig>` (browser requests use browser trust; `features/updater/src/engine.rs` keeps a compiled-in roots retry fallback).
+  - `scripts/guardrails/cursor-allow.mjs`: the pointer's cursor follows the official app element by element (the arrow on controls; another cursor only where official's source gives one). Every `.cursor(...)` call, text link (`.link`) and selectable text (`.selectable`) under `apps/`, `crates/` and `features/` is listed in `scripts/cursor-allow.txt` (`path | kind | count | the official line that justifies it`); a call that is not listed, a count that differs and a stale line all fail.
+- **Slow / compile checks (run separately):**
+  - `scripts/clippy.sh`: zero clippy diagnostics (`-D warnings`) across the workspace and each feature set that compiles different code.
+  - `cargo check -p session-view --examples`: keep `session-view`'s standalone examples building.
+  - `pwsh scripts/web.ps1 -Check`: checks the `wasm32` browser build (`opencode-web`) and runs `scripts/web-clock.ts` to keep `std::time::Instant` and `SystemTime::now` out of the browser build.
+- Fast local loop & profiles: `scripts/dev-fast.sh` / `pwsh scripts/dev-fast.ps1` with Psychoscript JS `--plugin-hot` (see [`docs/fast-builds.md`](docs/fast-builds.md)); macOS `.app` install via `apps/desktop/scripts/dev.sh` (`apps/desktop/scripts/bundle.sh` / `scripts/mac-app`).
+- Convention: keep personal paths (`/Users/<real-name>`), tailnet hostnames (`*.ts.net`, except `*.example.ts.net`), real session IDs, and credentials out of code, scripts, and commits.
 
-Examples: `session-recovery`, `fix-scroll-state`, `regenerate-sdk`.
+## Official app
 
-## Commits and PR Titles
+`packages/desktop` is now the OpenCode desktop and WebGPU browser client in `anomalyco/opencode`, replacing the former SolidJS/Electron `packages/app`, `packages/gui-plugins`, `packages/session-ui`, and legacy `packages/desktop` (while shared web tokens, icons, and UI primitives remain in `packages/ui`).
 
-Use conventional commit-style messages and PR titles: `type(scope): summary`.
+- **Match shared conventions:** when behaviour or styling intersects with shared web tokens/icons or established OpenCode UX, check `packages/ui` and existing Rune behaviour first.
+- **Historical parity citations:** existing source comments and `scripts/cursor-allow.txt` entries cite `packages/ui/...` and pre-`#70567` `packages/app/...` / `packages/gui-plugins/...` paths for behaviour and cursor justification; keep those citations intact when maintaining `scripts/cursor-allow.txt`.
+- **Don't copy bugs:** keep a difference from historical web/Electron behaviour where the old behaviour was plainly a bug, and document why at the site.
 
-Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional and must be a single `[a-zA-Z0-9-]+` package or area name (for example `core`, `opencode`, `tui`, `desktop`, `ui`, `sdk`, or `plugin`). Do not use comma-separated or multi-package scopes such as `feat(tui,desktop):` — pick the primary package or omit the scope.
+## Explicit state machines
 
-Examples: `fix(tui): simplify thinking toggle styling`, `docs: update contributing guide`, `chore(sdk): regenerate types`.
+No implicit state machines. Any behaviour with modes or phases is an explicit state machine. Examples: lifecycle, connection and reconnect, streaming, send/queue/steer, drag, popovers and menus, focus, dialogs, quit, update, animation, and request/retry.
 
-## Pull Requests
+- **No encoded state:** don't encode state in combinations of `bool`s, `Option`s, timestamps, counters, `dismissed`/`pending`/`loading` flags or high-water marks.
+- **Shape:**
+  - One `enum State` whose variants carry only the data valid in that state, so illegal states can't be represented.
+  - One transition function, `step(&mut State, Event) -> Effects`. Effects (I/O, timers, redraws, focus moves) are returned for the caller to run, not performed inside the transition.
+  - Timers and async completions arrive as events.
+- **Official machines:** when the official app has a `*-machine.ts` for the same behaviour, match its states and transitions following the rule above.
+- **Touched code:** if you touch code that contains an implicit state machine, convert it in the same change.
 
-- Before opening or updating a PR, load the `pull-request` skill in `.opencode/skills/pull-request`.
-- Always use `.github/pull_request_template.md` verbatim, keeping all five required `###` headings (`### Issue for this PR`, `### Type of change`, `### What does this PR do?`, `### How did you verify your code works?`, `### Checklist`), checking at least one `Type of change` box and both `Checklist` boxes. Keep the write-up brief.
-- `fix`, `chore`, and `test` PRs must reference an existing issue (`Closes #<number>` or `Fixes #<number>`) under `### Issue for this PR`; `feat`, `docs`, and `refactor` PRs are exempt.
-- Keep each PR focused on one logical change. Split large or multi-feature diffs before opening; review automation closes oversized multi-feature PRs.
-- For UI changes, include before/after screenshots or a short recording when practical.
+## Motion & disclosure invariants
 
-## Style Guide
+Keep timeline disclosures smooth, clip-clean, and zero-drift across Open, Shutting, and Shut (enforced statically by `scripts/guardrails/motion-check.mjs` and dynamically on PR builds by `apps/desktop/scripts/smoke-app.sh`):
 
-### General Principles
+- **Main-axis collapse wrappers & external top padding:** Always build `.h(0.0)` collapse wrappers (`disclosure::body_slot`, `steps-box`, `summary-box`) with `col()`, never `el()` (which cross-stretches children on Frame 0), keep `.clip_soft(0.0)` on the enclosing growth row, and place standalone row `.pt(pt)` outside the folding inner box.
+- **Constant external bottom overhangs:** Carry open-state overhang trims (such as a thought's `TRIGGER_INSET - prose_insets().1`) inside `body_slot` so sibling `row_gaps` and external `.pb(...)` stay constant across Open, Shutting, and Shut with zero Frame-0 sibling snap.
+- **Stuck-only pinned-end `keep_on_screen`:** When closing a disclosure while pinned at the timeline's end, emit `tx.keep_on_screen(header)` only when `recall::Marks::is_header_stuck(header)` confirms that sticky header (outer or nested) is actually clamped at its `sticky_top` inset; on-screen folds must emit zero `keep_on_screen` requests so `stick_bottom` stays pinned.
+- **Flush `Drum` fade pads inside 28 pt triggers:** Set `.pad_y(TRIGGER_INSET)` (`6.0 pt`) on `Drum` inside 28 pt disclosure triggers so its `16 + 2 * 6 = 28 pt` window sits flush inside the opaque `p.bg_base` header with zero top clipping or bottom bleed (keep default `WORD_PAD = 8.0` in 36 pt status lanes).
+- **Whole-point virtualized growth & opaque sticky headers:** Pair every animated `.growth(...).virtual_rows(...)` stack with `.whole_rows()` to match outer timeline integer-point stacking, and give every `.sticky_top(...)` header an opaque `.fill(p.bg_base)` (unless explicitly annotated `// motion-check: spacer`).
 
-- Keep things in one function unless composable or reusable
-- Validate unknown values once at the boundary that owns them. Pass typed values inward instead of repeating `typeof value === "object"` and property-existence checks. Do not defensively revalidate values already guaranteed by a schema, constructor, or internal type.
-- Do not extract single-use helpers preemptively. Inline the logic at the call site unless the helper is reused, hides a genuinely complex boundary, or has a clear independent name that improves the caller.
-- Before adding complexity for a speculative or vanishingly unlikely race or security edge case, explain the concrete failure mode, likelihood, and complexity cost to the user and get their buy-in. Do not silently expand scope for theoretical robustness.
-- Avoid `try`/`catch` where possible
-- Avoid using the `any` type
-- Use Bun APIs when possible, like `Bun.file()`
-- Rely on type inference when possible; avoid explicit type annotations or interfaces unless necessary for exports or clarity
-- Prefer functional array methods (flatMap, filter, map) over for loops; use type guards on filter to maintain type inference downstream
-- In `src/config`, follow the existing self-export pattern at the top of the file (for example `export * as ConfigAgent from "./agent.js"`) when adding a new config module.
-- In Effect generators, bind services to named variables before calling methods. Do not use nested service yields such as `yield* (yield* Foo.Service).bar()`.
+## Memory & performance guardrails
 
-Reduce total variable count by inlining when a value is only used once.
+Keep real OS private memory `<= 200 MB` active (`~100 MB` idle) across Windows `Private WS`, Linux `RssAnon`, and macOS `phys_footprint`. Never fake wins with `EmptyWorkingSet`, throttle interactive spinners/scroll/drag, evict open sidebar tabs into loading spinners (`0 ms` switch — pack and deduplicate instead), or detach live `workspace_panes.browser` panes before tab close. See [`docs/memory-and-performance.md`](docs/memory-and-performance.md) for per-subsystem invariants, `size_of` lock locations, and plugin dormancy contracts.
 
-```ts
-// Good
-const journal = await Bun.file(path.join(dir, "journal.json")).json()
+- **OS allocators & Metal:**
+  - Windows uses `std::alloc::System` (`SegmentHeap`, `~1.25×` `Private WS`/heap vs `mimalloc` `~2.07×`); Linux keeps patched `mimalloc` v3.3 (never switch Linux to glibc `System` — `malloc_trim` pauses break 180 Hz frames; measure `RssAnon`, never `VmRSS`, and keep `.trim_c_heap_at_rest(true)` for off-UI C-library arenas); macOS uses `std::alloc::System` (`libmalloc`).
+  - Keep allocator choices aligned across all 7 manifests (`apps/desktop/src/main.rs`, `apps/desktop/Cargo.toml`, `apps/desktop-library/src/lib.rs`, `apps/desktop-library/Cargo.toml`, `apps/desktop/layers/base.rs`, `apps/desktop/layers/layers.txt`, `apps/desktop/scripts/layers.py`).
+  - Never add persistent `.backdrop_blur()` — on macOS Metal it flips `CAMetalLayer` to `framebufferOnly = false`, disables AFBC, and pins ~42–135 MiB AGX blit slabs (transient overlays only).
+- **Hot structs, caches & active sweeps:**
+  - Never loosen a 64-bit `const _: () = assert!(size_of::<T>() ...)` lock without measuring peak impact; box cold fields (`Option<Box<*Cold>>`), intern repeated strings, share `Arc` catalogs, and update `retained_bytes()` plus `apps/desktop/src/shell/perf/breakdown/`.
+  - Bound every cache and monotonic collection with `shrink_to` hysteresis, remove empty map keys when draining (e.g. `inboxes`), share `Server::agent` behind `Arc<OnceLock<...>>` (`crates/opencode-kit/src/client.rs`) with small `ureq` buffers, and run bounded periodic active sweeps (streaming/animating sessions rarely reach `App::on_rest`).
+- **Dormant plugin VMs & instant navigation:**
+  - Render persistent chrome natively and keep Command Palette/`/` zero-wake for bundled plugins so idle JS VMs stay asleep; never call full-panel `handle.Refresh()` on hover.
+  - Never debounce visible tab switching (`0 ms` on single tap and held repeats) — coalesce only invisible background HTTP/RPC side effects on rapid repeats and cancel abandoned foreground fetches on tab or server switches.
+- **Narrow stamps, `Tracked` isolation & `RetainedRegion`:**
+  - Gate per-frame systems (`working.sync`, `panels.poll`, `browser.poll`, `browser_rpc.poll`) on narrow structural stamps — never hash coarse `self.transcripts` or `self.sessions` per streaming token, and never poll synchronous `placement()` at 2 Hz on stationary windows (use `App::on_window_placement`).
+  - Read cross-session state via `Tracked::untracked`, key row stamps and resolvers on the displayed session (never `active_session_id()`), cap ambient decorative loops at `30 fps` (`AnimRate::DEFAULT_ICON_FPS` / `AMBIENT_FPS`), and restrict `RetainedRegion` to isolated high-frequency leaf islands (never wrap scroll/sticky/input containers).
+- **Pre-merge verification checklist** (for changes touching models, transcripts, caches, polls, GPU/surfaces, or plugins):
+  1. Run `scripts/guardrails.sh` (or `pwsh scripts/guardrails.ps1`), keeping `struct App <= 94` effective fields (`StateSlots`) and respecting the file-size caps in `## Working here`.
+  2. Confirm all 64-bit `size_of` locks hold, no hot struct gained unboxed cold fields, and every new or edited cache has a byte cap, active + rest eviction, and an export-time `shell/perf/breakdown/` entry (strictly separated from off-allocator rows and `memory.residency`).
+  3. Confirm zero unwanted `Tracked` invalidations or dormant VM wakes on hot paths, no persistent `.backdrop_blur()`, and no `RetainedRegion` wrapping scroll/sticky/input containers.
+  4. Compare OS-native private memory (`Private WS` on Windows, `RssAnon` on Linux, `phys_footprint` on macOS), `heapLive`, and `memory.breakdown` in `opencode-perf-*.json` (never `ReadProcessMemory` untouched non-heap/GPU spans on Windows), and verify rapid `Alt+Down` tab switching stays instant (`0 ms`) with zero stuck lanes or spinners.
 
-// Bad
-const journalPath = path.join(dir, "journal.json")
-const journal = await Bun.file(journalPath).json()
-```
+## Rust best practices
 
-### Destructuring
+Write low-bloat, allocation-disciplined, strict-provenance Rust across desktop, `wasm32` (`opencode-web`), and sidecars. See [`docs/rust-best-practices.md`](docs/rust-best-practices.md) for full patterns and before/after examples:
 
-Avoid unnecessary destructuring. Use dot notation to preserve context.
-
-```ts
-// Good
-obj.a
-obj.b
-
-// Bad
-const { a, b } = obj
-```
-
-### Imports
-
-- Never alias imports. Do not use `import { foo as bar } from "..."` or renamed imports like `resolve as pathResolve`.
-- Never use type-position `import("...")` references such as `Schema.declare<import("@opencode/plugin/effect/plugin").Plugin["effect"]>`. Only when two imports genuinely collide on a name and no other option exists, an aliased type import (`import type { Plugin as PluginDefinition } from "..."`) is permitted as a last resort — still strongly preferred not to.
-- Never use star imports. Do not use `import * as Foo from "..."` or `import type * as Foo from "..."`.
-- If a namespace-style value is needed, import the module's own exported namespace by name, for example `import { Project } from "@opencode/core/project"`, then reference `Project.ID`.
-- Prefer dynamic imports for heavy modules that are only needed in selected code paths, especially in startup-sensitive entrypoints. Destructure dynamic import bindings near the top of the narrowest scope that needs them so they read like normal imports. Avoid inline chains such as `await import("./module").then((mod) => mod.value())` or `(await import("./module")).value()`. Keep branch-specific imports inside the branch that needs them to preserve lazy loading.
-
-### Variables
-
-Prefer `const` over `let`. Use ternaries or early returns instead of reassignment.
-
-```ts
-// Good
-const foo = condition ? 1 : 2
-
-// Bad
-let foo
-if (condition) foo = 1
-else foo = 2
-```
-
-### Control Flow
-
-Avoid `else` statements. Prefer early returns.
-
-```ts
-// Good
-function foo() {
-  if (condition) return 1
-  return 2
-}
-
-// Bad
-function foo() {
-  if (condition) return 1
-  else return 2
-}
-```
-
-### Complex Logic
-
-When a function has several validation branches or supporting details, make the main function read as the happy path and move supporting details into small helpers below it.
-
-```ts
-// Good
-export function loadThing(input: unknown) {
-  const config = requireConfig(input)
-  const metadata = readMetadata(input)
-  return createThing({ config, metadata })
-}
-
-function requireConfig(input: unknown) {
-  ...
-}
-```
-
-- Keep helpers close to the code they support, below the main export when that improves readability.
-- Do not over-abstract simple expressions into many single-use helpers; extract only when it names a real concept like `requireConfig` or `readMetadata`.
-- Do not return `Effect` from helpers unless they actually perform effectful work. Synchronous parsing, validation, and option building should stay synchronous.
-- Prefer Effect schema helpers such as `Schema.UnknownFromJsonString` and `Schema.decodeUnknownOption` over manual `JSON.parse` wrapped in `Effect.try` when parsing untrusted JSON strings.
-- Add comments for non-obvious constraints and surprising behavior, not for obvious assignments or control flow.
-
-### Schema Definitions (Drizzle)
-
-Use snake_case for field names so column names don't need to be redefined as strings.
-
-```ts
-// Good
-const table = sqliteTable("session", {
-  id: text().primaryKey(),
-  project_id: text().notNull(),
-  created_at: integer().notNull(),
-})
-
-// Bad
-const table = sqliteTable("session", {
-  id: text("id").primaryKey(),
-  projectID: text("project_id").notNull(),
-  createdAt: integer("created_at").notNull(),
-})
-```
-
-### Experimental API
-
-- An experimental endpoint lives at `/api/experimental/<group>/...`, its OpenAPI identifier is `experimental.<group>.<method>`, and it lands in the SDK as `client.experimental.<group>.<method>`. Its description says "Experimental: may change without compatibility guarantees."
-- `packages/protocol/test/experimental-identifiers.test.ts` enforces the path and identifier match in both directions; the SDK namespace follows from the path.
-- An experimental field or parameter on a stable endpoint goes under an `experimental` key (`experimental.<name>`), the same way config does (`config.experimental.*`).
-- New endpoints and new default behaviors start experimental.
-- To graduate one, move the route out of `/api/experimental`, drop the `experimental.` prefix, and note it in `CHANGELOG.md`.
-- Experimental HTTP routes change without aliases: rename or remove the route, then update the callers.
-- A breaking move of shipped SDK or plugin API (including moving it under `experimental`) keeps the old path and type names as deprecated aliases of the new ones until the next minor, each marked `@deprecated` with the replacement and "Removed in the next minor". Generated SDK moves get them from the codegen (`compile(..., { aliases: true })` in `packages/client/script/generate.ts`), not by hand.
-- Experimental plugin hooks are named `experimental.*` (`experimental.ws.handshake`).
-
-### Feature Flags
-
-- When you open a PR, decide whether the change needs a flag: new user-visible behavior, risky core changes, and anything not ready to release get one; fixes, refactors, docs and tests do not.
-- Gate risky behavior, or behavior that lands over several PRs, with a key and a description in `packages/schema/src/config/flag.ts`, and read it with `Flag.enabled("<key>")` from `@opencode/core/flag`.
-- Flags default to on in local and dev builds and off in releases, except `optInOnly` flags (such as `todo`), which require an explicit `OPENCODE_FLAGS=<key>` or `experimental.<key>: true` in every build.
-- Say in the PR body which flag guards the change. The reserved switches `OPENCODE_FLAGS=all` and `experimental.all_flags: true` skip opt-in-only flags; use `all,-<key>` or `experimental.<key>: false` to opt out within the respective source.
-- Ship a feature by deleting its flag and the checks that read it.
-
-## Testing
-
-- Avoid mocks as much as possible, you shouldn't be using globalThis.\* at all unless it's the only option.
-- Test actual implementation, do not duplicate logic into tests
-- Tests cannot run from repo root (guard: `do-not-run-tests-from-root`); run from package directories such as `packages/core`.
-- Before writing or changing tests, read the matching skill in `.opencode/skills`: `unit-tests` (bun test) or `tui-tests` (OpenTUI renderer tests). They cover what has made tests slow or flaky in CI.
-
-## Checks
-
-- While iterating on a change, don't run compile checks (`cargo check`, `clippy`, `bun typecheck`) or guardrail scripts. The build or run that produces what you're looking at is the only compile needed. Run checks and guardrails once, when preparing a PR.
-- Run `bun run check` from the repository root as the canonical full lint and type-check verification.
-- When changing files in UI packages (`packages/ui`), also run `bun run lint:changed`. `bun run check` does not run it, while CI's `typecheck` job runs `bun run lint:changed HEAD^1` and fails on warn-level `anti-slop` oxlint diagnostics.
-- During focused iteration, run `bun typecheck` from the affected package directory (for example, `packages/core`). Never run `tsc` directly.
-- Local `typecheck` scripts use `bun check`. CI and package publishing run `typecheck:tsc`, which uses the official TypeScript compiler (`@typescript/native`). When the two disagree, `tsc` is the source of truth; reproduce with `bun run typecheck:tsc` from the package directory.
-- `bun check` aims to match TypeScript 7.1, not the `7.0.2` that `process.versions.typescript` reports (oven-sh/bun#46536). When `bun check` and `tsc` from the pinned `@typescript/native` report different errors, file a minimal, dependency-free repro at https://github.com/oven-sh/bun/issues, with the output of both. `bun check` writes no declaration files, so declaration-emit errors such as TS5088 or TS2883 are expected to appear only in `tsc`; do not report those.
-
-## Plugin Loading
-
-- Plugins load asynchronously. Server handlers never wait for them (`Plugin.awaitActivation`), never retry until something appears, and never turn slow plugins into a timeout or 503. This applies to reads and to actions such as `generate.*`, `rpc.call`, `vcs.init` and `websearch.query`.
-- The server answers with what is loaded now: lists may be empty or partial on a cold Location, and an action whose model, provider or RPC hasn't loaded yet fails with not-found. That is expected, not a bug to fix on the server.
-- Clients are responsible for making sure what they need is loaded before they call. Long-lived clients refresh on the matching `*.updated` event (`model.updated`, `agent.updated`, `skill.updated`, `integration.updated`, `plugin.updated`, ...). One-shot clients (CLI commands, ACP, SDK callers) wait on their side, for example by polling `plugin.list` or the entry they need. See `packages/cli/src/services/plugin-startup.ts`.
-- Running the hooks that are registered and waiting for their result is fine (for example `hooks.trigger("session", "http.request", ...)`). What is not allowed is waiting for plugins to load first: if the plugin that adds a hook hasn't loaded yet, the call runs without that hook.
-
-## Session Core
-
-- Keep durable events minimal: record irreducible new facts and do not repeat state derivable by folding the ordered aggregate history. Enrich projections and read models with previous or derived state when consumers need self-contained views.
-- Keep durable prompt admission separate from model execution. `Session.prompt(...)` publishes `session.inbox.enqueued`, whose projection inserts one durable `session_inbox` row, before scheduling advisory `SessionExecution.wake(sessionID)` unless `resume: false` requests admit-only behavior. Delivery publishes `session.inbox.delivered`; its projection consumes the inbox row and inserts the visible message in the same transaction. `session_inbox` stores only unconsumed work.
-- Reusing a Session ID adopts the existing Session. Reusing a user or synthetic inbox item ID is idempotent when Session and type match: the first admission wins and the retried payload, metadata, and delivery mode are ignored, whether the item is still pending or already delivered (reconciled from the projected message without retained enqueue history). Cross-Session or cross-type reuse fails. Control items keep their operation-specific conflict behavior.
-- Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID. Interruption targets the active process-local ownership chain for that Session; interruption of a known but idle or locally unowned Session is a no-op, while the public API rejects an unknown Session.
-- Keep `SessionRunner`, model resolution, tool registry, permissions, and filesystem Location-scoped. Omitted `Location.workspaceID` means implicit-local placement; explicit workspace identity remains reserved for future placement semantics.
-- Each step is one explicit `llm.stream` call that continues from reloaded history. Do not add an in-memory tool loop.
-- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. A write-ahead execution claim marks a process-local busy period for restart recovery: terminal completion, failure, or user interruption releases it, while shutdown interruption and process death preserve it. Startup recovery resumes claimed Sessions with durable per-execution attempt accounting. Running subagent Jobs own recovery of the children they represent. The claim is a recovery marker, not clustered ownership, fencing, or an exactly-once guarantee.
-- Keep delivery vocabulary explicit. Prompts steer by default. At safe step boundaries, steered compaction takes priority up to the first steered move control; other steers retain enqueue order. At an idle boundary, steers take priority; otherwise exactly one queued item delivers before the runner reevaluates continuation. Inbox items may be cancelled or changed between queue and steer before delivery. Promoting new user input resets the selected agent's step allowance; a batch of steers resets it once.
-- One step is one logical LLM call; its durable record covers only the model-visible span. Do not write "provider turn", and do not use bare "turn" for a single call: "turn" is reserved for the future assistant-turn unit containing all steps from prompt promotion until the session would go idle.
-- Keep event replay ownership separate from clustered Session execution ownership.
+- **Compile & codegen:** split `>= 15`-line generic `impl Into/AsRef` entrypoints into thin `#[inline]` shells + non-generic inner functions, erase chunked `<R: Read, W: Write>` engines to `&mut dyn Read` / `&mut dyn Write`, outline slow paths with `#[cold] #[inline(never)]`, `Box::pin` large cold sub-futures, and put `#[track_caller]` on `Index`/invariant helpers.
+- **Layout & allocations:** keep `Result<T, E> <= 16 B` and hot enums `<= 128 B` by boxing cold payloads (locking with `#[cfg(target_pointer_width = "64")]` and updating `retained_bytes()` + `shell/perf/breakdown/`), freeze immutable tails to `Box<str>` / `Box<[T]>` / `Arc<str>` / `Arc<[T]>`, reuse buffers via `clone_from` + `shrink_to`, pack optional indices as `Option<NonZeroU32>`, compact via `Vec::retain`, and use lazy `_else` thunks.
+- **Strings & Serde:** skip `format!` on lookup keys and hot builders (use tuples, `Display` adapters, and single-pass `Cow<'_, str>` fast scans), use ASCII byte `eq_ignore_ascii_case` fast paths while preserving Unicode parity, stream `serde_json::to_writer`, call `T::deserialize(&val)` without cloning `Value`, and mark borrowed wire `Cow<'de, str>` fields `#[serde(borrow)]`.
+- **Loops, maps & math:** narrow slices once before loops (`chunks_exact`), drain `try_recv()` channels in bounded batches before mutating `Tracked<T>`, use `FxHashMap`/`FxHashSet` + `.entry()` on trusted internal keys (`SipHash` `HashMap` on untrusted inputs), use `select_nth_unstable*` / `sort_unstable*` only with deterministic tie-breakers, prefer `x * x` over `powi(2)`/`powf(2.0)` and `[u8; 256]` LUTs over byte ladders, cache launch `env::var_os` flags in `OnceLock`, and use `rune::time::Instant` (never `std::time::Instant` in `wasm32`).
+- **Locks & filesystem I/O:** lift `.lock()` / `.read()` / `.write()` into standalone `let` bindings outside `if let` / `while let` / `match` headers, swap and `drop` heavy collections outside locks, prefer OS `Mutex` + RAII unwind guards + Reserve-First over spinlocks, check `#[must_use]` `flush()` results (`let_underscore_must_use`), use `DirEntry::file_type()` + caller scratch buffers, preserve `O_NOFOLLOW | O_NONBLOCK` / `FILE_FLAG_OPEN_REPARSE_POINT` (+ component-wise parent walks) symlink safety, and respect `ENGINE_REVISION` / `OFFICE_ENGINE_REVISION` sidecar input hashes.
+- **Unsafe & FFI:** keep `#![forbid(unsafe_code)]` in core/feature crates; in platform/FFI code use `.addr()` / `.wrapping_byte_add()` / `without_provenance*` / `ptr::from_ref` (never `usize` round-trips), `&raw const` / `&raw mut` place projections, `read_unaligned`, full-slice `.as_mut_ptr()`, `u8` FFI bool out-params, and immediate `OwnedFd` / Win32 RAII handle wrappers.

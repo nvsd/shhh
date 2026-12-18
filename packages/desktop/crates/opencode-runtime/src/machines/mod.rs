@@ -1,7 +1,0 @@
-//! Pure headless session and inbox state machines extracted from `apps/desktop`.
-
-pub mod fork;
-pub mod pages;
-pub mod rewind;
-pub mod send_failed;
-pub mod send_reason;

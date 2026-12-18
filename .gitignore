@@ -1,40 +1,17 @@
+/target
+/captures
 .DS_Store
-node_modules
-.worktrees
-.env
-.env.local
-.idea
-.vscode
-.codex
-*~
-playground
-tmp
-dist
-dist-node
-ts-dist
-.turbo
-.typecheck-profiles
-**/.serena
-.serena/
-**/.omo
-.omo/
-/result
-refs
-Session.vim
-/opencode.json
-a.out
-target
-.scripts
-.cache
-.direnv/
+__pycache__/
+*.pyc
+/apps/browser-engine/target
+/apps/office-engine/target
+/apps/office-engine/dist
+# The macOS build's library crates (apps/desktop/scripts/layers.py writes them for a build).
+/apps/desktop/layers/gen/
 
-# Local dev files
-opencode-dev
-RELEASE_REVIEW.md
-logs/
-*.bun-build
-tsconfig.tsbuildinfo
-/artifacts/
+# perf/ pins strobe (bun add -d @hona/strobe); its packages are not checked in.
+perf/node_modules/
 
-# Legal drafts pending review are kept outside the repository; never copy them in.
-legal-drafts-private/
+# Shhh local dev state
+.shhh-dev/
+.env.google

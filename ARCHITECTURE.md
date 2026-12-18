@@ -15,14 +15,21 @@ apps/desktop (shhh-app: bin shhh, bin shhh-cli)
  ├─ shhh-index ─ shhh-core
  └─ shhh-core
 
-shhh-plugin   (no workspace dependencies yet)
+shhh-voice ─┬─ shhh-plugin
+            ├─ hex-client ─ net-trust, harness-log
+            └─ net-trust
+shhh-plugin-script ─ shhh-plugin
+shhh-plugin, shhh-voice, shhh-plugin-script   (not linked by the app yet)
 shhh-vault, shhh-web   (standalone)
 ```
 
 | Crate | Part of | What it holds |
 | --- | --- | --- |
 | `apps/desktop` (`shhh-app`) | Nucleus | The window (composer and drawers), `backend.rs` (keychain, data folder, connector registry), `shhh-cli`. |
-| `shhh-plugin` | Nucleus | `plugin.json` manifest, categories, the official catalog, the plugin lifecycle state machine. |
+| `shhh-plugin` | Nucleus | `plugin.json` manifest, contract version, contributions and their registry, categories, the official catalog, the plugin lifecycle state machine. |
+| `shhh-plugin-script` | Nucleus | Runs `script` plugins: JavaScript in Rune's Psychoscript VM. |
+| `shhh-voice` | Nucleus | Voice: its state machine, microphone and speaker, the `Transcriber` and `LiveEngine` traits, Hex and Gemini Live. |
+| `hex-client` | Nucleus | Hex's local API, taken from OpenCode Desktop. |
 | `shhh-core` | Nucleus | The model (accounts, threads, messages), the `Connector` and `Login` traits, events. |
 | `shhh-store` | Nucleus | SQLite (SQLCipher) with FTS5, migrations, outbox. |
 | `shhh-sync` | Nucleus | The single writer, connector supervisor, sign-in flows, OAuth. |
@@ -53,6 +60,8 @@ Release infrastructure, not linked by the app yet ([`docs/releasing.md`](docs/re
 | A coding agent | A catalog entry with an `acp` runtime in `crates/shhh-plugin/src/catalog.rs`. |
 | A tool the assistant can use (browser, files, an app) | A catalog entry with an `mcp` runtime, when a good MCP server exists. |
 | A new network or service that needs Rust | A `crates/shhh-<name>` crate implementing `shhh_core::Connector` and `Login`, registered in `apps/desktop/src/backend.rs`, plus a `builtin` catalog entry. |
+| A dictation or conversation engine | A `Transcriber` or `LiveEngine` in `crates/shhh-voice`. |
+| A plugin with its own drawer, without native code | A `script` plugin (`crates/shhh-plugin-script/sample/counter`). |
 | Something with modes or phases | An explicit state machine (`enum State` + `step`), like `shhh_plugin::lifecycle` ([`AGENTS.md`](AGENTS.md)). |
 | UI | `apps/desktop/src/ui/` and the composer (`apps/desktop/src/mini.rs`). |
 

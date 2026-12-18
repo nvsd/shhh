@@ -11,7 +11,10 @@ for the crates. All commands run from the repository root.
 - **`apps/desktop`** (`shhh-app`): the app. Binary `shhh` (the window) and `shhh-cli` (the
   backend from a terminal).
 - **`crates/shhh-*`**: the nucleus and the built-in plugins.
-  - `shhh-plugin`: the plugin system (manifest, categories, official catalog, lifecycle).
+  - `shhh-plugin`: the plugin system (manifest, contract version, contributions, registry,
+    categories, official catalog, lifecycle). `shhh-plugin-script` runs `script` plugins.
+  - `shhh-voice`: voice, which is core: its state machine, mic and speaker, and the swappable
+    `Transcriber` (Hex, through `hex-client`) and `LiveEngine` (Gemini Live) engines.
   - `shhh-core`: the model and the `Connector` / `Login` traits that built-in plugins implement.
   - `shhh-store`, `shhh-sync`, `shhh-index`, `shhh-vault`: database, sync engine, search, backup.
   - `shhh-discord`, `shhh-gm`, `shhh-gmail`, `shhh-ai`: built-in connectors.
@@ -27,7 +30,8 @@ land upstream fixes in `anomalyco/rune` first.
 ## Plugins
 
 Every plugin, official or community, ships a `plugin.json` (`shhh_plugin::Manifest`) with a
-category and a runtime:
+`contract` version (minor versions only add), a category, what it `contributes` (drawers,
+commands, tools, voice intents) and a runtime:
 
 - `builtin`: a Rust connector in this workspace (official plugins only).
 - `acp`: a coding agent over the [Agent Client Protocol](https://agentclientprotocol.com).
@@ -38,6 +42,9 @@ Start a new plugin with `scripts/new-plugin.sh <id>` (`--runtime script|acp|mcp`
 `--help`; `pwsh scripts/new-plugin.ps1` on Windows). It writes `plugin.json` against the current
 contract (`ContractVersion::CURRENT`) and, for script plugins, an entry module that implements
 every drawer, command and tool it declares, into `./local-plugins/<id>` (git-ignored).
+
+There is no plugin permission system. Voice engines are not plugins: add one as a
+`Transcriber` or `LiveEngine` in `crates/shhh-voice`.
 
 Add an official plugin to `crates/shhh-plugin/src/catalog.rs`. Prefer ACP or MCP over a new
 built-in connector when a good agent or server already exists.

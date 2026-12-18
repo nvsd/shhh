@@ -11,7 +11,7 @@ nothing else.
 | Platform | **macOS first.** Windows and Linux later. |
 | Models | **Local or cloud**, per task. Voice and AI can run on-device or call a cloud model. |
 | Stack | **Rust + [Rune](https://github.com/anomalyco/rune)** (AnomalyCo's GPU UI engine). Fixed. |
-| Voice | Start from **[Hex](https://github.com/anomalyco/hex)** (AnomalyCo, MIT) for transcription. |
+| Voice | **Core**, with swappable engines: [Hex](https://github.com/anomalyco/hex) for dictation, Gemini Live for conversation. |
 | Coding agents | Over the **[Agent Client Protocol](https://agentclientprotocol.com) (ACP)**, the open standard editors use to drive coding agents. |
 | Tool plugins | Over the **[Model Context Protocol](https://modelcontextprotocol.io) (MCP)** where a good server exists. |
 
@@ -73,16 +73,23 @@ starting, running, backing off, stopping, failed.
 | Claude Code | Coding | ACP (`@agentclientprotocol/claude-agent-acp`) | Preview |
 | OpenCode | Coding | ACP (`opencode acp`) | Preview |
 
-## Voice notes
+## Voice
 
-Hex already does local, on-device speech-to-text on macOS (Parakeet, Whisper, Qwen3-ASR and
-others), and it exposes a local API, a CLI (`hex transcribe`, `hex dictation`) and a TypeScript
-SDK. Shhh can either talk to a running Hex or embed the same models. Hex does not do
-text-to-speech or two-way conversation, so **conversational voice is still open**: a local TTS
-plus turn-taking, or a cloud realtime voice model.
+Voice is core: it is part of the nucleus, not a plugin, and can't be turned off. The nucleus owns
+the microphone, the speaker, turn-taking and interruptions, and hands what you say to plugins.
+What listens and talks is an **engine** behind a trait (`crates/shhh-voice`), so a better one
+replaces it with a setting:
+
+| Kind | Trait | First engine |
+| --- | --- | --- |
+| Dictation: press, talk, words land in the composer | `Transcriber` | **Hex**, on-device, through its local API (`crates/hex-client`, from OpenCode Desktop) |
+| Conversation: talk back and forth, interrupt, let it act | `LiveEngine` | **Gemini Live**, over its WebSocket API |
+
+In a conversation, every tool, command and coding agent that turned-on plugins contribute is a
+function the model can call, with the plugin's voice phrases in its description, so "text Sam I'm
+running late" or "ask Codex to fix the build" works mid-sentence. OpenAI's Realtime API or a local
+text-to-speech pipeline would be other `LiveEngine`s.
 
 ## Open questions
 
-1. Conversational voice: local TTS or a cloud realtime model first?
-2. Talk to a running Hex app, or embed its speech models in Shhh?
-3. Where community plugins are listed and installed from (a registry, git URLs, or both).
+1. Where community plugins are listed and installed from (a registry, git URLs, or both).

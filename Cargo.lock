@@ -4870,7 +4870,6 @@ dependencies = [
  "hex-client",
  "net-trust",
  "rune",
- "rustls",
  "serde_json",
  "shhh-plugin",
  "tungstenite",

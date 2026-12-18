@@ -194,7 +194,7 @@ impl Tree {
         }
     }
     fn start(&mut self, tag: &Tag) -> TokenSinkResult<()> {
-        let name = (&*tag.name).to_ascii_lowercase();
+        let name = str::to_ascii_lowercase(&tag.name);
         if matches!(name.as_str(), "html" | "body") {
             if name == "body" {
                 self.close_to("head", &[]);
@@ -217,7 +217,7 @@ impl Tree {
             }
             _ => {}
         }
-        let attrs = tag.attrs.iter().map(|a| ((&*a.name.local).to_ascii_lowercase(), a.value.to_string())).collect();
+        let attrs = tag.attrs.iter().map(|a| (str::to_ascii_lowercase(&a.name.local), a.value.to_string())).collect();
         let node = ElNode { name: name.clone(), attrs, kids: Vec::new() };
         if VOID.contains(&name.as_str()) || tag.self_closing {
             self.stack.last_mut().unwrap().kids.push(Node::El(node));
@@ -232,7 +232,7 @@ impl Tree {
         }
     }
     fn end(&mut self, tag: &Tag) {
-        let name = (&*tag.name).to_ascii_lowercase();
+        let name = str::to_ascii_lowercase(&tag.name);
         if name == "br" {
             // `</br>` is read as `<br>` by browsers.
             self.stack.last_mut().unwrap().kids.push(Node::El(ElNode { name, ..ElNode::default() }));

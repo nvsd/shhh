@@ -127,7 +127,7 @@ impl State {
         self.open.iter().any(|(_, h)| *h)
     }
     fn start(&mut self, tag: &Tag) -> TokenSinkResult<()> {
-        let name = (&*tag.name).to_ascii_lowercase();
+        let name = str::to_ascii_lowercase(&tag.name);
         if name == "body" {
             // A <head> left open ends here.
             self.open.retain(|(n, _)| n != "head");
@@ -148,7 +148,7 @@ impl State {
         }
     }
     fn end(&mut self, tag: &Tag) {
-        let name = (&*tag.name).to_ascii_lowercase();
+        let name = str::to_ascii_lowercase(&tag.name);
         if let Some(i) = self.open.iter().rposition(|(n, _)| *n == name) {
             self.open.truncate(i);
         }

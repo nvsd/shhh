@@ -836,7 +836,7 @@ fn decode_lsng_value(val: rusqlite::types::Value, compression: i64, utf16_len: i
     };
     let bytes = if compression == 1 { snappy_decompress(&raw)? } else { raw };
     if utf16_len > 0 && bytes.len() == (utf16_len as usize) * 2 {
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16(&units).ok();
     }
     String::from_utf8(bytes).ok()

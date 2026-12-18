@@ -112,7 +112,7 @@ pub struct VectorSlab {
 
 impl VectorSlab {
     pub fn new(dims: usize) -> Self {
-        assert!(dims >= 64 && dims % 64 == 0, "dims must be a multiple of 64");
+        assert!(dims >= 64 && dims.is_multiple_of(64), "dims must be a multiple of 64");
         Self {
             dims,
             bit_words: dims / 64,
@@ -221,15 +221,15 @@ impl VectorSlab {
         let mut stage1: Vec<(u32, usize)> = Vec::with_capacity(self.seqs.len());
 
         for (slot, &seq) in self.seqs.iter().enumerate() {
-            if let Some(bm) = allowed {
-                if !bm.contains(seq) {
-                    continue;
-                }
+            if let Some(bm) = allowed
+                && !bm.contains(seq)
+            {
+                continue;
             }
             let base = slot * self.bit_words;
             let mut hamming: u32 = 0;
-            for w in 0..self.bit_words {
-                hamming += (self.bits[base + w] ^ q_bits[w]).count_ones();
+            for (a, b) in self.bits[base..base + self.bit_words].iter().zip(q_bits.iter()) {
+                hamming += (a ^ b).count_ones();
             }
             stage1.push((hamming, slot));
         }

@@ -759,7 +759,7 @@ impl ClaudeProjectsConnector {
     async fn sync_once(&self, initial: bool) -> Result<(), ConnectorError> {
         let mut projects = self.client.list_projects().await?;
         // Most recently active projects first.
-        projects.sort_by(|a, b| b.last_activity_unix().cmp(&a.last_activity_unix()));
+        projects.sort_by_key(|p| std::cmp::Reverse(p.last_activity_unix()));
 
         let mut to_fetch_timeline: Vec<(String, Option<String>)> = Vec::new();
         for (idx, p) in projects.into_iter().enumerate() {

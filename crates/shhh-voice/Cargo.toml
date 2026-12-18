@@ -12,5 +12,4 @@ net-trust = { path = "../net-trust" }
 rune.workspace = true
 serde_json.workspace = true
 shhh-plugin.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake", "__rustls-tls"] }

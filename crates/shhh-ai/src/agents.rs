@@ -749,8 +749,8 @@ fn codex_tool(name: &str, input: &Value, cwd: Option<&str>) -> (String, String) 
         }
     };
     match name {
-        "shell" | "exec_command" | "shell_command" | "local_shell" | "container.exec" => {
-            let c = [&input["command"], &input["cmd"]].into_iter().find(|v| !v.is_null()).map(command).unwrap_or_default();
+        "shell" | "exec" | "exec_command" | "shell_command" | "local_shell" | "container.exec" => {
+            let c = [&input["command"], &input["cmd"], input].into_iter().find(|v| !v.is_null()).map(command).unwrap_or_default();
             ("Ran".into(), c)
         }
         "apply_patch" => {
@@ -1696,7 +1696,7 @@ mod tests {
         let mut s = Session::new("x".into());
         let got = s.feed(Agent::Codex, &(t.join("\n") + "\n"));
         assert_eq!(s.id, "d-1");
-        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "fix the build"), (false, "Fixed.")]);
+        assert_eq!(got.iter().map(|e| (e.from_me, e.text.as_str())).collect::<Vec<_>>(), [(true, "fix the build"), (false, "\u{2063}Ran\tls"), (false, "Fixed.")]);
         assert_eq!(s.title(), "fix the build");
         assert_eq!(s.activity(0, 10), Activity::Waiting);
         assert_eq!(s.subtitle(Activity::Waiting), "app · waiting on you");

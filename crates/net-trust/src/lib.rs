@@ -68,6 +68,9 @@ mod native {
 
     use ureq::unversioned::transport::Buffers as _;
 
+    /// A trust anchor's identity for deduplication: subject, public key info, name constraints.
+    type AnchorKey<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>);
+
     /// Default per-transport input buffer size (`16 KiB`, vs `ureq 3.5.0`'s `128 KiB` default).
     const DEFAULT_INPUT_BUFFER_SIZE: usize = 16 * 1024;
     /// Default per-transport output buffer size (`8 KiB`, vs `ureq 3.5.0`'s `128 KiB` default).
@@ -297,16 +300,22 @@ mod native {
     }
 
     fn finish_client_config(store: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
+        // A process-wide provider installed elsewhere wins, but if it can't do TLS 1.2 or 1.3 we
+        // fall back to aws-lc-rs, which always can.
+        let builder = rustls::crypto::CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("default TLS protocol versions")
-                .with_root_certificates(store)
-                .with_no_client_auth(),
-        )
+            .and_then(|p| rustls::ClientConfig::builder_with_provider(p).with_safe_default_protocol_versions().ok())
+            .unwrap_or_else(aws_lc_builder);
+        Arc::new(builder.with_root_certificates(store).with_no_client_auth())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::expect_used, reason = "aws-lc-rs's default provider supports TLS 1.2 and 1.3")]
+    fn aws_lc_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the default TLS versions")
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -337,7 +346,7 @@ mod native {
         // corporate anchors sharing `(subject, spki)` with distinct constraints are never dropped
         // order-dependently, while skipping unconstrained OS copies of Mozilla-constrained roots
         // so Mozilla's explicit restrictions stay intact.
-        let mut seen_anchors: std::collections::HashSet<(&[u8], &[u8], Option<&[u8]>)> =
+        let mut seen_anchors: std::collections::HashSet<AnchorKey<'_>> =
             std::collections::HashSet::with_capacity(
                 webpki_roots::TLS_SERVER_ROOTS.len() + os_store.roots.len(),
             );

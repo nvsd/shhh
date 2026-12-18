@@ -251,7 +251,7 @@ async fn claude_projects_login_sync_and_send() {
         other => panic!("expected Done, got {other:?}"),
     };
     assert_eq!(new_account.channel, Channel::Ai);
-    assert_eq!(new_account.who, "claude-projects");
+    assert_eq!(new_account.who, "claude-projects:org-test-1");
     assert_eq!(new_account.label, "Claude Projects");
 
     // 2. Connector syncs projects & timeline messages, then sends a new message.

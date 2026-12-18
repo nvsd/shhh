@@ -60,7 +60,7 @@ fn sign_in_send_and_receive_through_the_bridge() {
 
     let alex = ThreadId("other:sandbox/dc-alex".into());
     b.send(Cmd::Open(alex.clone(), true));
-    b.send(Cmd::Send(alex.clone(), "on my way".into()));
+    b.send(Cmd::Send(alex.clone(), "on my way".into(), Vec::new()));
     assert!(
         wait(&b, 20, |u| matches!(u, Update::Messages { thread, msgs } if thread == &alex
             && msgs.iter().any(|m| m.text == "Got it: on my way"))),

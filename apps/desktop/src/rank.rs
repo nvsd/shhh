@@ -160,10 +160,10 @@ pub fn fuzzy(query: &str, text: &str) -> Option<f32> {
             if i == 0 || !t[i - 1].is_alphanumeric() {
                 starts += 1;
             }
-            if let Some(l) = last {
-                if i > l + 1 {
-                    gaps += 1;
-                }
+            if let Some(l) = last
+                && i > l + 1
+            {
+                gaps += 1;
             }
             last = Some(i);
             qi += 1;

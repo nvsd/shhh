@@ -1,0 +1,11 @@
+[package]
+name = "shhh-plugin-script"
+description = "Runs Shhh's `script` plugins: JavaScript in Rune's confined Psychoscript VM that draws drawers, runs commands and answers tool calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-psychoscript.workspace = true
+shhh-plugin.workspace = true

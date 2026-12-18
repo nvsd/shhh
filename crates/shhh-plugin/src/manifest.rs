@@ -2,6 +2,7 @@
 //!
 //! ```json
 //! {
+//!   "contract": "1.0",
 //!   "id": "codex",
 //!   "name": "Codex",
 //!   "version": "0.1.0",
@@ -9,14 +10,20 @@
 //!   "category": "coding",
 //!   "publisher": "official",
 //!   "stage": "preview",
-//!   "runtime": { "kind": "acp", "command": "npx", "args": ["-y", "@agentclientprotocol/codex-acp"] },
-//!   "permissions": ["files", "network"]
+//!   "runtime": { "kind": "acp", "command": "npx", "args": ["-y", "@agentclientprotocol/codex-acp@0.3.0"] },
+//!   "contributes": { "voice": [{ "phrases": ["ask codex to {task}"], "run": "agent" }] }
 //! }
 //! ```
+//!
+//! Fields this build doesn't know are ignored, so a manifest written for a newer 1.x contract
+//! still loads (see [`crate::contract`]).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+use crate::contract::{ContractVersion, Support};
+use crate::contribute::Contributions;
 
 /// A plugin's id: lowercase ASCII letters, digits and `-`, starting with a letter, at most 64
 /// bytes. Community plugins are namespaced by their author (`ada-weather`); official ids are
@@ -123,7 +130,8 @@ pub enum Stage {
     Stable,
 }
 
-/// How the nucleus talks to a plugin.
+/// How the nucleus runs a plugin. What the plugin adds is declared separately, in
+/// [`Manifest::contributes`], the same way for every runtime.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Runtime {
@@ -144,33 +152,39 @@ pub enum Runtime {
         #[serde(default)]
         args: Box<[Box<str>]>,
     },
+    /// JavaScript files in the plugin's folder, run in a confined Psychoscript VM inside Shhh
+    /// (Rune's scripting engine, the one OpenCode Desktop runs its plugins on). This is how a
+    /// community plugin draws a drawer: its entry module exports a `render(view)` function per
+    /// drawer, built with `@rune/ui`. See `crates/shhh-plugin-script`.
+    Script {
+        /// The entry module, relative to the plugin's folder.
+        #[serde(default = "default_entry")]
+        entry: Box<str>,
+    },
 }
 
-/// What a plugin asks to use. Most map onto a macOS privacy prompt, which Shhh shows only
-/// when a plugin that needs it is first turned on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Permission {
-    /// Read and write files (Files and Folders / Full Disk Access).
-    Files,
-    /// Reach the internet.
-    Network,
-    /// See the screen (Screen Recording).
-    Screen,
-    /// Click and type in other apps (Accessibility).
-    Accessibility,
-    /// Drive a browser.
-    Browser,
-    /// Read and send messages on the user's behalf.
-    Messages,
-    /// Hear the microphone directly, beyond what the nucleus transcribes.
-    Microphone,
+fn default_entry() -> Box<str> {
+    "init.js".into()
+}
+
+impl Runtime {
+    /// Whether the plugin's tools are only known once it runs (MCP `tools/list`, a built-in
+    /// connector), so the manifest need not declare them.
+    pub fn tools_at_runtime(&self) -> bool {
+        matches!(self, Runtime::Builtin { .. } | Runtime::Mcp { .. })
+    }
+
+    /// Whether the plugin is an agent that takes prompts (ACP).
+    pub fn has_agent(&self) -> bool {
+        matches!(self, Runtime::Acp { .. })
+    }
 }
 
 /// One plugin's `plugin.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
+    /// The plugin contract this manifest was written against.
+    pub contract: ContractVersion,
     pub id: PluginId,
     pub name: Box<str>,
     pub version: Box<str>,
@@ -179,16 +193,33 @@ pub struct Manifest {
     pub publisher: Publisher,
     pub stage: Stage,
     pub runtime: Runtime,
+    /// What the plugin adds: drawers, commands, tools, voice intents.
     #[serde(default)]
-    pub permissions: Box<[Permission]>,
+    pub contributes: Contributions,
 }
 
 impl Manifest {
-    /// Reads and checks a `plugin.json`.
+    /// Reads and checks a `plugin.json`. A manifest for a newer minor contract loads; the
+    /// caller can tell from [`Manifest::support`] and warn once.
     pub fn from_json(text: &str) -> Result<Manifest, ManifestError> {
+        // Read the contract first, so a manifest from another major version fails on that and
+        // not on whatever else changed in it.
+        #[derive(Deserialize)]
+        struct Head {
+            contract: ContractVersion,
+        }
+        let head: Head = serde_json::from_str(text).map_err(ManifestError::Json)?;
+        if head.contract.support() == Support::WrongMajor {
+            return Err(ManifestError::Contract(head.contract));
+        }
         let manifest: Manifest = serde_json::from_str(text).map_err(ManifestError::Json)?;
         manifest.check()?;
         Ok(manifest)
+    }
+
+    /// How well this build supports the manifest's contract.
+    pub fn support(&self) -> Support {
+        self.contract.support()
     }
 
     /// The rules serde can't express.
@@ -199,18 +230,42 @@ impl Manifest {
         if self.version.trim().is_empty() {
             return Err(ManifestError::Empty("version"));
         }
+        if self.contract.support() == Support::WrongMajor {
+            return Err(ManifestError::Contract(self.contract));
+        }
         match &self.runtime {
             Runtime::Builtin { .. } if self.publisher == Publisher::Community => {
-                Err(ManifestError::BuiltinNotOfficial)
+                return Err(ManifestError::BuiltinNotOfficial);
             }
             Runtime::Acp { command, .. } | Runtime::Mcp { command, .. }
                 if command.trim().is_empty() =>
             {
-                Err(ManifestError::Empty("runtime.command"))
+                return Err(ManifestError::Empty("runtime.command"));
             }
-            _ => Ok(()),
+            Runtime::Script { entry } if !is_relative_js(entry) => {
+                return Err(ManifestError::BadEntry(entry.clone()));
+            }
+            _ => {}
         }
+        self.contributes
+            .check(self.runtime.tools_at_runtime(), self.runtime.has_agent())
     }
+}
+
+/// A script entry stays inside the plugin's folder, names a module the VM can load, and uses only
+/// ASCII letters, digits, `.`, `_`, `-` and `/`.
+fn is_relative_js(entry: &str) -> bool {
+    let plain = entry
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    let inside = !entry.starts_with('/')
+        && entry
+            .split('/')
+            .all(|part| !part.is_empty() && part != "..");
+    let js = [".js", ".jsx", ".ts", ".tsx"]
+        .iter()
+        .any(|ext| entry.ends_with(ext));
+    plain && inside && js
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,4 +278,16 @@ pub enum ManifestError {
     BuiltinNotOfficial,
     #[error("plugin.json: {0}")]
     Json(serde_json::Error),
+    #[error("plugin contract {0} is not supported; this Shhh runs {current}", current = ContractVersion::CURRENT)]
+    Contract(ContractVersion),
+    #[error(
+        "script entry {0:?} must be a .js, .jsx, .ts or .tsx file inside the plugin's folder, named with ASCII letters, digits, '.', '_', '-' and '/'"
+    )]
+    BadEntry(Box<str>),
+    #[error("two {0}s are named {1:?}")]
+    Duplicate(&'static str, Box<str>),
+    #[error("no {0} is named {1:?}")]
+    Unknown(&'static str, Box<str>),
+    #[error("a voice intent runs the agent, but only ACP plugins have one")]
+    NoAgent,
 }

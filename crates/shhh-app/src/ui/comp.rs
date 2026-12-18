@@ -5,13 +5,12 @@
 //! Every screen is built from these, so perfecting one perfects every place it appears. Each one
 //! follows its Seven Years component's "Made with" spec; the tokens are in `theme.rs`.
 
-use rune::{Align, Color, Cursor, El, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text, text_input};
+use rune::{Color, Cursor, El, Span, Tx, col, el, icon as rune_icon, rich, row, spacer, text};
 use shhh_core::{Channel, MessageStatus, ThreadId};
 
 use super::icons::{Brand, Glyph};
 use super::theme::{Theme, ty};
 use super::time;
-use crate::State;
 use crate::model::{Action, Convo, Msg, MsgKind};
 
 // ── Icon ────────────────────────────────────────────────────────────────────────────────────
@@ -535,85 +534,11 @@ pub fn row_view(it: &RowItem, key: String, t: &Theme) -> El {
             .lift(1, t)
             .group_opacity(0.0, 1.0);
         for (g, label, action) in actions {
-            let id = id.clone();
-            bar = bar.child(
-                icon_button(format!("{}/act/{:?}", id.as_str(), action), label, g, t.ink2, t)
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.act(&id, action, tx)),
-            );
+            bar = bar.child(icon_button(format!("{}/act/{:?}", id.as_str(), action), label, g, t.ink2, t));
         }
         r = r.child(bar);
     }
     r
-}
-
-// ── ListHeader ──────────────────────────────────────────────────────────────────────────────
-
-/// The list's one line: the scope control (title, unread count, chevron) and search. While
-/// searching it becomes the search field.
-/// Height of the floating headers; content scrolls under them from here.
-pub const HEADER_H: f32 = 52.0;
-
-pub fn list_header(s: &State, title: &str, count: u32, lead: f32, t: &Theme) -> El {
-    let r = row().key("list/header").w_full().h(HEADER_H).pl(if lead > 0.0 { lead + 8.0 } else { 16.0 }).pr(12.0).gap(8.0).center_y();
-    if s.searching {
-        let field = text_input(&s.search, ty::SM)
-            .key("search")
-            .label("Search every conversation")
-            .placeholder("Search every conversation", t.ink3)
-            .color(t.ink)
-            .caret_color(t.ink)
-            .single_line()
-            .align_y(Align::Center)
-            .grow(1.0)
-            .shrink()
-            .on_edit(|s: &mut State| &mut s.search)
-            .on_input_change(|s: &mut State, tx: &mut Tx| s.search_changed(tx));
-        return r.child(
-            row()
-                .grow(1.0)
-                .h(28.0)
-                .ml(-4.0)
-                .pl(8.0)
-                .pr(4.0)
-                .gap(4.0)
-                .center_y()
-                .radius(14.0)
-                .fill(t.hov)
-                .border(0.5, t.line2)
-                .child(icon(Glyph::Search, 16.0, t.ink3))
-                .child(field)
-                .child(key_chip("esc", t)),
-        );
-    }
-    let mut scope = row()
-        .key("scope")
-        .role("button")
-        .label(title.to_owned())
-        .description(if count > 0 {
-            format!("{count} unread. Change what the list shows")
-        } else {
-            "Change what the list shows".to_owned()
-        })
-        .has_popup(rune::HasPopup::Listbox)
-        .expanded(s.scope_open)
-        .controls("scope/menu")
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .h(28.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .focus_ring(1.5, 1.0, t.focus)
-        .on_press(|s: &mut State| s.scope_open = !s.scope_open)
-        .child(text(title.to_owned()).font(ty::TITLE).color(t.ink));
-    if count > 0 {
-        scope = scope.child(count_pill(count, t).a11y_hidden());
-    }
-    scope = scope.child(icon(Glyph::Chevron, 12.0, t.ink3).a11y_hidden());
-    r.child(scope).child(spacer()).child(
-        icon_button("search/open", "Search", Glyph::Search, t.ink2, t)
-            .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),
-    )
 }
 
 // ── Notice ──────────────────────────────────────────────────────────────────────────────────
@@ -654,20 +579,10 @@ pub fn notice(it: &NoticeItem, t: &Theme) -> El {
         .child(icon(if it.alert { Glyph::Alert } else { Glyph::Inbox }, 16.0, if it.alert { t.bad } else { t.ink2 }))
         .child(body);
     if let Some(a) = &it.action {
-        let key = it.key.clone();
-        r = r.child(
-            button(format!("notice/{}/act", it.key), a, Kind::Primary, t)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.notice_action(&key, tx)),
-        );
+        r = r.child(button(format!("notice/{}/act", it.key), a, Kind::Primary, t));
     }
     if it.dismiss {
-        let key = it.key.clone();
-        r = r.child(
-            el().child(
-                icon_button(format!("notice/{}/x", it.key), "Dismiss", Glyph::X, t.ink2, t)
-                    .on_press(move |s: &mut State| s.dismiss_notice(&key)),
-            ),
-        );
+        r = r.child(el().child(icon_button(format!("notice/{}/x", it.key), "Dismiss", Glyph::X, t.ink2, t)));
     }
     r
 }
@@ -688,118 +603,9 @@ pub fn hold_bar(label: &str, t: &Theme) -> El {
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
         .cursor(Cursor::Pointer)
-        .on_press(|s: &mut State| s.hold = None)
         .child(icon(Glyph::Hold, 16.0, t.ink2))
         .child(text(label.to_owned()).font(ty::SM_NUM).color(t.ink).grow(1.0).shrink().truncate())
         .child(key_chip("⌘⇧H", t))
-}
-
-// ── InboxList ───────────────────────────────────────────────────────────────────────────────
-
-/// An entry in the list body: a group label, or a row.
-#[allow(clippy::large_enum_variant)]
-pub enum ListEntry {
-    Group(String),
-    Row(RowItem),
-}
-
-/// An empty state: a Newsreader sentence, an optional line under it and an optional action.
-pub struct Empty {
-    pub big: String,
-    pub sub: String,
-    pub action: Option<&'static str>,
-}
-
-/// The whole list region: header, notices, rows (or an empty state), and the hold bar.
-pub fn inbox_list(
-    s: &State,
-    title: &str,
-    count: u32,
-    notices: &[NoticeItem],
-    entries: Vec<ListEntry>,
-    empty: Option<Empty>,
-    lead: f32,
-    t: &Theme,
-) -> El {
-    // The header floats over the rows on a blurred, see-through bar; the rows scroll under it.
-    let mut c = col().key("list").role("navigation").label("Conversations").w_full().h_full().min_h(0.0);
-    let mut body = col()
-        .key("rows")
-        .role("listbox")
-        .label("Conversations")
-        .focus_group()
-        .w_full()
-        .px(8.0)
-        .pt(HEADER_H)
-        .pb(8.0)
-        .gap(0.0);
-    if !notices.is_empty() {
-        let mut n = col().key("notices").w_full().pb(8.0).gap(4.0);
-        for it in notices {
-            n = n.child(notice(it, t));
-        }
-        body = body.child(n);
-    }
-    if let Some(e) = &empty {
-        let mut box_ = col().key("list/empty").w_full().pt(48.0).px(8.0).gap(4.0).items_start();
-        box_ = box_.child(text(e.big.clone()).font(ty::EMPTY).color(t.ink).wrap());
-        if !e.sub.is_empty() {
-            box_ = box_.child(text(e.sub.clone()).font(ty::SM).color(t.ink3).wrap());
-        }
-        if let Some(a) = e.action {
-            box_ = box_.child(
-                row()
-                    .gap(8.0)
-                    .mt(12.0)
-                    .center_y()
-                    .child(
-                        button("empty/action", a, Kind::Secondary, t)
-                            .on_press(|s: &mut State, tx: &mut Tx| s.open_palette(true, tx)),
-                    )
-                    .child(key_chip("⌘N", t)),
-            );
-        }
-        body = body.child(box_);
-    } else {
-        for e in entries {
-            body = body.child(match e {
-                ListEntry::Group(g) => el().w_full().pt(12.0).px(8.0).pb(4.0).child(text(g).font(ty::META_500).color(t.ink3)),
-                ListEntry::Row(r) => {
-                    let key = match &r.id {
-                        Some(id) => format!("row/{}", id.as_str()),
-                        None => format!("row/{}", r.name),
-                    };
-                    let id = r.id.clone();
-                    let mut v = row_view(&r, key, t);
-                    if let Some(id) = id {
-                        v = v.on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), tx));
-                    }
-                    v
-                }
-            });
-        }
-    }
-    c = c.child(
-        el().key("list/stack").w_full().grow(1.0).min_h(0.0).child(
-            col()
-                .key("rows/scroll")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(body),
-        )
-        .child(
-            el().key("list/bar")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .fill(t.side_bar)
-                .backdrop_blur(glass_blur())
-                .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
-                .child(list_header(s, title, count, lead, t)),
-        ),
-    );
-    if let Some(h) = &s.hold {
-        c = c.child(hold_bar(h, t));
-    }
-    c
 }
 
 // ── ConvHeader ──────────────────────────────────────────────────────────────────────────────
@@ -825,9 +631,7 @@ pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
     let mut r = row().key("conv/header").role("toolbar").label("Conversation").w_full().h(52.0).pl(h.lead).gap(10.0).center_y().hover_group();
     if h.back {
         r = r.child(
-            el().ml(-6.0).mr(-4.0).child(
-                icon_button("back", "Back to list", Glyph::Back, t.ink2, t).on_press(|s: &mut State| s.back()),
-            ),
+            el().ml(-6.0).mr(-4.0).child(icon_button("back", "Back to list", Glyph::Back, t.ink2, t)),
         );
     }
     r = r.child(channel(h.brand, Tone::Color, 16.0, t)).child(
@@ -859,25 +663,16 @@ pub fn conv_header(h: &HeadItem, t: &Theme) -> El {
                     .hover_fill(t.hov)
                     .press_fill(t.rise)
                     .focus_ring(1.5, 1.0, t.focus)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.summarize(tx))
                     .child(text("Ask AI").font(ty::SM_500).color(t.ink)),
             );
         }
-        for (g, label, action) in [
-            (Glyph::Pin, if h.pinned { "Unpin" } else { "Pin" }, Some(Action::Pin)),
-            (Glyph::Mute, if h.muted { "Unmute" } else { "Mute" }, Some(Action::Mute)),
-            (Glyph::Archive, "Archive", Some(Action::Archive)),
-            (Glyph::Open, "Open in original app", None),
+        for (g, label) in [
+            (Glyph::Pin, if h.pinned { "Unpin" } else { "Pin" }),
+            (Glyph::Mute, if h.muted { "Unmute" } else { "Mute" }),
+            (Glyph::Archive, "Archive"),
+            (Glyph::Open, "Open in original app"),
         ] {
-            let b = icon_button(format!("conv/{label}"), label, g, t.ink2, t);
-            acts = acts.child(match action {
-                Some(a) => b.on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(id) = s.selected.clone() {
-                        s.act(&id, a, tx);
-                    }
-                }),
-                None => b.on_press(|s: &mut State, tx: &mut Tx| s.open_original(tx)),
-            });
+            acts = acts.child(icon_button(format!("conv/{label}"), label, g, t.ink2, t));
         }
         r = r.child(acts);
     }
@@ -906,7 +701,7 @@ pub struct MsgView<'a> {
 
 /// Seven Years' Message: theirs are plain text under the name and time; yours sit right in an
 /// overlay-2 bubble. AI answers carry an "AI" tag after the name.
-pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
+pub fn message<S: 'static>(v: &MsgView, key: String, t: &Theme) -> El {
     let m = v.msg;
     let mine = m.from_me;
     let mut c = col().key(key).w_full().gap(if mine { 4.0 } else { 8.0 });
@@ -986,7 +781,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
             );
         }
         MsgKind::Text if doc.is_some() => {
-            c = c.child(mail_body(doc.unwrap(), &m.id, v.quotes_open, t));
+            c = c.child(mail_body::<S>(doc.unwrap(), &m.id, v.quotes_open, t));
         }
         MsgKind::Text if v.channel == Channel::Discord => {
             let dim = mine && (m.failed() || m.status == MessageStatus::Pending);
@@ -995,7 +790,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                     continue;
                 }
                 let _ = dim;
-                let b = super::discord::body(x, v.revealed, t);
+                let b = super::discord::body::<S>(x, v.revealed, t);
                 let b = if mine { b } else { b.w_full() };
                 c = c.child(if mine {
                     el().key(format!("line{i}")).max_w_frac(0.8).px(16.0).py(8.0).radius(8.0).fill(t.bub).child(b)
@@ -1015,7 +810,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
                         .w_full()
                         .max_w(680.0)
                         .min_w(0.0)
-                        .child(super::md::markdown(line, format!("md/{}/{i}", m.id), t)),
+                        .child(super::md::markdown::<S>(line, format!("md/{}/{i}", m.id), t)),
                 );
             }
         }
@@ -1043,7 +838,7 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
         );
     }
     for (i, card) in m.cards.iter().enumerate() {
-        c = c.child(super::discord::card(card, format!("card{i}"), t));
+        c = c.child(super::discord::card::<S>(card, format!("card{i}"), t));
     }
     if !m.reactions.is_empty() {
         let mut rr = row().gap(4.0).mt(2.0);
@@ -1070,10 +865,9 @@ pub fn message(v: &MsgView, key: String, t: &Theme) -> El {
         if m.failed()
             && let Some(local) = &m.local_id
         {
-            let (a, b) = (local.clone(), local.clone());
             line = line
-                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
-                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t).on_press(move |s: &mut State, tx: &mut Tx| s.discard(&b, tx)));
+                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t))
+                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t));
         }
         c = c.child(line);
     }
@@ -1105,16 +899,15 @@ struct MailInk {
 
 /// The body of an email set like a page: paragraphs, headings, lists, quotes, tables and
 /// buttons, the signature muted under it and quoted history folded behind one line.
-fn mail_body(doc: &shhh_gmail::doc::Doc, id: &str, open: bool, t: &Theme) -> El {
+fn mail_body<S: 'static>(doc: &shhh_gmail::doc::Doc, id: &str, open: bool, t: &Theme) -> El {
     let body = MailInk { font: ty::READ, color: t.ink, link: t.sig };
     let muted = MailInk { font: ty::SM, color: t.ink3, link: t.ink2 };
     let mut c = col().key(format!("mail/{id}")).w_full().max_w(640.0).gap(12.0);
-    c = c.children(blocks(&doc.body, "b", body, t));
+    c = c.children(blocks::<S>(&doc.body, "b", body, t));
     if !doc.signature.is_empty() {
-        c = c.child(col().w_full().gap(4.0).pt(4.0).children(blocks(&doc.signature, "s", muted, t)));
+        c = c.child(col().w_full().gap(4.0).pt(4.0).children(blocks::<S>(&doc.signature, "s", muted, t)));
     }
     if !doc.quoted.is_empty() {
-        let key = id.to_owned();
         c = c.child(row().w_full().child(
             row()
                 .key(format!("quoted/{id}"))
@@ -1130,30 +923,25 @@ fn mail_body(doc: &shhh_gmail::doc::Doc, id: &str, open: bool, t: &Theme) -> El 
                 .fill(t.hov)
                 .hover_fill(t.rise)
                 .focus_ring(1.5, 1.0, t.focus)
-                .on_press(move |s: &mut State| {
-                    if !s.quotes_open.remove(&key) {
-                        s.quotes_open.insert(key.clone());
-                    }
-                })
                 .child(icon(Glyph::More, 12.0, t.ink3))
                 .child(text(if open { "Hide quoted text" } else { "Show quoted text" }).font(ty::META_500).color(t.ink3)),
         ));
         if open {
             let quoted = MailInk { font: ty::UI, color: t.ink2, link: t.ink2 };
-            c = c.child(col().w_full().gap(10.0).pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.line).children(blocks(&doc.quoted, "q", quoted, t)));
+            c = c.child(col().w_full().gap(10.0).pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.line).children(blocks::<S>(&doc.quoted, "q", quoted, t)));
         }
     }
     c
 }
 
-fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) -> Vec<El> {
+fn blocks<S: 'static>(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) -> Vec<El> {
     use shhh_gmail::doc::Block;
     let mut out = Vec::with_capacity(bs.len());
     for (i, b) in bs.iter().enumerate() {
         let k = format!("{key}{i}");
         let prev_item = i > 0 && matches!(bs[i - 1], Block::Item { .. });
         out.push(match b {
-            Block::Para(p) => prose(p, tone, t).key(k),
+            Block::Para(p) => prose::<S>(p, tone, t).key(k),
             Block::Heading(level, p) => {
                 let font = match level {
                     1 => rune::tok::TextStyle::new(22.0, 650.0).lh(28.0),
@@ -1161,7 +949,7 @@ fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) ->
                     _ => ty::TITLE,
                 };
                 let font = if tone.font == ty::READ { font } else { ty::UI_600 };
-                col().key(k).w_full().pt(if i == 0 { 0.0 } else { 8.0 }).child(prose(p, MailInk { font, ..tone }, t))
+                col().key(k).w_full().pt(if i == 0 { 0.0 } else { 8.0 }).child(prose::<S>(p, MailInk { font, ..tone }, t))
             }
             Block::Item { depth, marker, body } => row()
                 .key(k)
@@ -1173,16 +961,16 @@ fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) ->
                     el().w(if marker.chars().count() > 2 { 24.0 } else { 14.0 })
                         .child(text(marker.clone()).font(tone.font.features("'tnum' 1")).color(t.ink3)),
                 )
-                .child(prose(body, tone, t).shrink().min_w(0.0)),
+                .child(prose::<S>(body, tone, t).shrink().min_w(0.0)),
             Block::Quote(inner) => col()
                 .key(k)
                 .w_full()
                 .gap(8.0)
                 .pl(12.0)
                 .border_sides([0.0, 0.0, 0.0, 2.0], t.line)
-                .children(blocks(inner, &format!("{key}{i}q"), MailInk { color: t.ink2, ..tone }, t)),
-            Block::Table { rows, header } => table(rows, *header, &k, tone, t),
-            Block::Fine(p) => prose(p, MailInk { font: ty::META, color: t.ink3, link: t.ink2 }, t).key(k),
+                .children(blocks::<S>(inner, &format!("{key}{i}q"), MailInk { color: t.ink2, ..tone }, t)),
+            Block::Table { rows, header } => table::<S>(rows, *header, &k, tone, t),
+            Block::Fine(p) => prose::<S>(p, MailInk { font: ty::META, color: t.ink3, link: t.ink2 }, t).key(k),
             Block::Button(label) => {
                 let url = label.link().unwrap_or("").to_owned();
                 let b = row()
@@ -1200,7 +988,7 @@ fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) ->
                     .hover_fill(t.hov)
                     .press_fill(t.rise)
                     .focus_ring(1.5, 1.0, t.focus)
-                    .on_press(move |_: &mut State, tx: &mut Tx| {
+                    .on_press(move |_: &mut S, tx: &mut Tx| {
                         let _ = tx.open_url(&url);
                     })
                     .child(text(label.text.clone()).font(ty::SM_600).color(t.ink))
@@ -1228,7 +1016,7 @@ fn blocks(bs: &[shhh_gmail::doc::Block], key: &str, tone: MailInk, t: &Theme) ->
 }
 
 /// A run of mail text with its bold, italic, code and links.
-fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
+fn prose<S: 'static>(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
     use shhh_gmail::doc::MarkKind;
     let mut spans = Vec::new();
     let mut links = Vec::new();
@@ -1249,7 +1037,7 @@ fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
         for (r, url) in links {
             e = e.link(rune::Link::new(r, url).hover(rune::LinkPaint::default().underline(tone.link)));
         }
-        e = e.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+        e = e.on_link(|_: &mut S, url: &str, tx: &mut Tx| {
             let _ = tx.open_url(url);
         });
     }
@@ -1257,7 +1045,7 @@ fn prose(p: &shhh_gmail::doc::Inline, tone: MailInk, t: &Theme) -> El {
 }
 
 /// A data table from a mail (a receipt's lines): a clean grid, figures to the right.
-fn table(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: MailInk, t: &Theme) -> El {
+fn table<S: 'static>(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: MailInk, t: &Theme) -> El {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
     let font = if tone.font == ty::READ { ty::UI } else { tone.font };
     let mut g = col().key(key.to_owned()).w_full().max_w(520.0);
@@ -1276,7 +1064,7 @@ fn table(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &str, tone: M
                 f = f.features("'tnum' 1");
             }
             let ink = if head { t.ink2 } else if i == 0 && cols > 1 { t.ink2 } else { tone.color };
-            let p = prose(cell, MailInk { font: f, color: ink, ..tone }, t);
+            let p = prose::<S>(cell, MailInk { font: f, color: ink, ..tone }, t);
             let cellbox = if figure { el().shrink().items_end().child(p) } else { el().grow(1.0).shrink().min_w(0.0).child(p) };
             line = line.child(cellbox.key(format!("c{i}")));
         }
@@ -1371,7 +1159,7 @@ pub fn find_links(t: &str) -> Vec<(std::ops::Range<usize>, String)> {
 }
 
 /// A message's text with its links coloured and pressable.
-fn linked_text(body: &str, font: rune::tok::TextStyle, color: Color, link: Color) -> El {
+fn linked_text<S: 'static>(body: &str, font: rune::tok::TextStyle, color: Color, link: Color) -> El {
     let links = find_links(body);
     let mut tx = text(body.to_owned()).font(font).color(color).wrap().shrink().min_w(0.0).selectable(true);
     if !links.is_empty() {
@@ -1379,7 +1167,7 @@ fn linked_text(body: &str, font: rune::tok::TextStyle, color: Color, link: Color
         for (r, url) in &links {
             tx = tx.link(rune::Link::new(r.clone(), url.clone()).href(url.clone()));
         }
-        tx = tx.on_link(|_: &mut State, url: &str, tx: &mut Tx| {
+        tx = tx.on_link(|_: &mut S, url: &str, tx: &mut Tx| {
             let _ = tx.open_url(url);
         });
     }
@@ -1388,7 +1176,7 @@ fn linked_text(body: &str, font: rune::tok::TextStyle, color: Color, link: Color
 
 /// Seven Years' Message, made for texting: both sides in bubbles, runs stacked tight with
 /// tucked corners, mine in the accent on the right, theirs on overlay-2 on the left.
-pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
+pub fn bubble<S: 'static>(v: &BubbleView, key: String, t: &Theme) -> El {
     let m = v.msg;
     let mine = m.from_me;
     let mut c = col().key(key).w_full().gap(2.0);
@@ -1432,7 +1220,7 @@ pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
                     .py(8.0)
                     .corners(bubble_corners(mine, first, v.last))
                     .fill(fill)
-                    .child(linked_text(&m.text, ty::MSG, ink, link_ink)),
+                    .child(linked_text::<S>(&m.text, ty::MSG, ink, link_ink)),
             );
         }
     }
@@ -1453,10 +1241,9 @@ pub fn bubble(v: &BubbleView, key: String, t: &Theme) -> El {
         if m.failed()
             && let Some(local) = &m.local_id
         {
-            let (a, b) = (local.clone(), local.clone());
             line = line
-                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t).on_press(move |s: &mut State, tx: &mut Tx| s.retry(&a, tx)))
-                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t).on_press(move |s: &mut State, tx: &mut Tx| s.discard(&b, tx)));
+                .child(link(format!("retry/{local}"), "Retry", ty::META_500, t.bad, t))
+                .child(link(format!("delete/{local}"), "Delete", ty::META_500, t.ink2, t));
         }
         c = c.child(line);
     }
@@ -1499,14 +1286,6 @@ pub struct ToolsView<'a> {
 
 /// Lines of output shown before "Show all".
 const OUTPUT_LINES: usize = 14;
-
-fn toggle(key: String) -> impl Fn(&mut State, &mut Tx) + 'static {
-    move |s: &mut State, _: &mut Tx| {
-        if !s.unfolded.remove(&key) {
-            s.unfolded.insert(key.clone());
-        }
-    }
-}
 
 /// "Ran 3 commands, read 2 files": what a run of tool calls did, in order of first use.
 fn tools_summary(calls: &[shhh_ai::agents::ToolCall]) -> String {
@@ -1564,8 +1343,7 @@ fn tool_row(m: &Msg, call: shhh_ai::agents::ToolCall, unfolded: &std::collection
             .label(if open { "Hide output" } else { "Show output" })
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .hover_fill(t.hov)
-            .on_press(toggle(open_key));
+            .hover_fill(t.hov);
     }
     let mut c = col().key(format!("tool/{}", m.id)).w_full().min_w(0.0).child(line);
     if open && has_out {
@@ -1587,7 +1365,7 @@ fn tool_row(m: &Msg, call: shhh_ai::agents::ToolCall, unfolded: &std::collection
             .child(text(shown).font(ty::CODE).color(if call.failed { t.bad } else { t.ink2 }).wrap().min_w(0.0).selectable(true));
         if lines.len() > OUTPUT_LINES {
             let label = if full { "Show less".to_owned() } else { format!("Show all {} lines", lines.len()) };
-            out = out.child(link(format!("all/{}", m.id), &label, ty::META_500, t.sig, t).on_press(toggle(full_key)));
+            out = out.child(link(format!("all/{}", m.id), &label, ty::META_500, t.sig, t));
         }
         c = c.child(out);
     }
@@ -1623,7 +1401,6 @@ pub fn tools(v: &ToolsView, t: &Theme) -> El {
         .focusable(true)
         .cursor(Cursor::Pointer)
         .hover_fill(t.hov)
-        .on_press(toggle(group_key))
         .child(text(tools_summary(&list)).font(ty::SM_500).color(t.ink2).truncate().shrink().min_w(0.0));
     if failed > 0 {
         head = head.child(text(format!("{failed} failed")).font(ty::META_500).color(t.bad));
@@ -1640,7 +1417,7 @@ pub fn tools(v: &ToolsView, t: &Theme) -> El {
     c
 }
 
-pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
+pub fn thread<S: 'static>(items: Vec<ThreadItem>, t: &Theme) -> El {
     // Texts space their own runs; everything else keeps Seven Years' 32 between messages.
     let texts = items.iter().any(|i| matches!(i, ThreadItem::Bubble(..)));
     let mut c = col().key("thread").w_full().gap(if texts { 0.0 } else { 32.0 });
@@ -1659,7 +1436,7 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
                 .pb(4.0)
                 .justify_center()
                 .child(text(at).font(ty::META_NUM).color(t.ink3)),
-            ThreadItem::Bubble(v, above) => el().w_full().pt(above).child(bubble(&v, format!("msg/{}", v.msg.id), t)),
+            ThreadItem::Bubble(v, above) => el().w_full().pt(above).child(bubble::<S>(&v, format!("msg/{}", v.msg.id), t)),
             ThreadItem::Fresh => row()
                 .key("fresh")
                 .w_full()
@@ -1685,11 +1462,11 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
                     .border(0.5, t.line2)
                     .lift(2, t)
                     .hover_fill(t.over.brightness(if t.dark { 1.1 } else { 0.97 }))
-                    .on_press(|_: &mut State, tx: &mut Tx| tx.scroll_to_bottom("conv/scroll"))
+                    .on_press(|_: &mut S, tx: &mut Tx| tx.scroll_to_bottom("conv/scroll"))
                     .child(icon(Glyph::Down, 16.0, t.ink2))
                     .child(text(label).font(ty::SM_500).color(t.ink)),
             ),
-            ThreadItem::Msg(v) => message(&v, format!("msg/{}", v.msg.id), t),
+            ThreadItem::Msg(v) => message::<S>(&v, format!("msg/{}", v.msg.id), t),
             ThreadItem::Tools(v) => tools(&v, t),
         });
         let _ = i;
@@ -1697,324 +1474,9 @@ pub fn thread(items: Vec<ThreadItem>, t: &Theme) -> El {
     c
 }
 
-// ── Composer ────────────────────────────────────────────────────────────────────────────────
-
-/// What the composer shows around its field.
-#[derive(Default)]
-pub struct ComposerItem {
-    pub placeholder: String,
-    /// The draft came from AI: amber text and a tag until it's edited.
-    pub ai: bool,
-    /// Email: "To Priya and 2 others", unfolds the fields.
-    pub summary: String,
-    pub fields: Vec<(String, String)>,
-    /// Replaces the field: why you can't send here, and the one fix.
-    pub locked: Option<(String, Option<String>)>,
-    pub note: Option<(String, Color)>,
-    pub note_tag: Option<String>,
-    pub note_key: Option<String>,
-    pub send_key_hint: &'static str,
-}
-
-/// How far the `/` drawer tucks behind the composer: half the 48 px pill, so its square end hides.
-const DRAWER_TUCK: f32 = 24.0;
-const DRAWER_OPEN: rune::Curve = rune::Curve::tween(0.2, rune::Easing::cubic(0.2, 0.0, 0.0, 1.0));
-const DRAWER_CLOSE: rune::Curve = rune::Curve::tween(0.15, rune::Easing::cubic(0.4, 0.0, 1.0, 1.0));
-
-/// The `/` list, as mini mode's drawer: it slides up from behind the composer, its square
-/// bottom tucked under the pill and its top corners rounded 24. Rows are 40 px, best match
-/// first (see rank.rs). Arrows move, Enter or Tab runs, Escape clears.
-fn slash_drawer(s: &State, t: &Theme) -> El {
-    let open = s.slash_query().is_some();
-    let items = if open { s.slash_items() } else { Vec::new() };
-    let count = items.len();
-    let sel = s.slash_sel.min(count.saturating_sub(1));
-    let mut list = col()
-        .key("slash")
-        .role("listbox")
-        .label("Commands")
-        .w_full()
-        .px(4.0)
-        .pt(4.0)
-        .max_h(320.0)
-        .scroll(rune::ScrollSpec { stick_bottom: false });
-    if open && items.is_empty() {
-        list = list.child(row().key("slash/none").h(40.0).pl(12.0).center_y().child(text("No command matches. Enter sends it as text.").font(ty::UI).color(t.ink3)));
-    }
-    for (i, it) in items.into_iter().enumerate() {
-        let cmd = it.cmd;
-        let active = i == sel;
-        let lead = if let Some(b) = it.brand {
-            channel(b, Tone::Color, 16.0, t)
-        } else {
-            let g = it.glyph.unwrap_or(Glyph::More);
-            icon(g, 16.0, if g == Glyph::Ai { t.ai } else { t.ink2 })
-        };
-        let mut r = row()
-            .key(format!("slash/{}", it.id))
-            .role("option")
-            .label(it.label.clone())
-            .checked(active)
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .h(40.0)
-            .pl(12.0)
-            .pr(8.0)
-            .gap(8.0)
-            .center_y()
-            .radius(12.0)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.run_slash(cmd.clone(), tx);
-                tx.focus("composer", false);
-            })
-            .child(lead)
-            .child(text(it.label).font(ty::UI_500).color(t.ink))
-            .child(text(it.sub).font(ty::META).color(t.ink3).truncate().grow(1.0).shrink());
-        r = if active { r.fill(t.osel) } else { r.hover_fill(t.hov) };
-        if !it.key.is_empty() {
-            r = r.child(key_chip(it.key, t));
-        }
-        list = list.child(r);
-    }
-    // The tray: surface-3 with an overlay tint, so it reads as behind the composer.
-    let tray = col().w_full().fill(t.hov).pb(DRAWER_TUCK + 4.0).child(list);
-    let drawer = col()
-        .key("slash/menu")
-        .role("group")
-        .label("Commands")
-        .w_full()
-        .corners([24.0, 24.0, 0.0, 0.0])
-        .clip_corners([24.0, 24.0, 0.0, 0.0])
-        .fill(t.over)
-        .border(0.5, t.line2)
-        .lift(2, t)
-        .opacity(if open { 1.0 } else { 0.0 })
-        .opacity_motion(if open { DRAWER_OPEN } else { DRAWER_CLOSE })
-        .frame_motion(if open { DRAWER_OPEN } else { DRAWER_CLOSE })
-        .child(tray);
-    if open { drawer.hit() } else { drawer.h(DRAWER_TUCK).inert() }
-}
-
-pub fn composer(s: &State, it: &ComposerItem, t: &Theme) -> El {
-    let mut c = col().key("composer/box").w_full().gap(8.0);
-    if !it.summary.is_empty() && it.fields.is_empty() {
-        c = c.child(
-            row()
-                .key("composer/summary")
-                .role("button")
-                .label(it.summary.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .h(20.0)
-                .px(16.0)
-                .gap(6.0)
-                .center_y()
-                .self_start()
-                .on_press(|s: &mut State| s.email_open = true)
-                .child(text(it.summary.clone()).font(ty::META).color(t.ink2))
-                .child(icon(Glyph::Chevron, 12.0, t.ink3)),
-        );
-    }
-    if !it.fields.is_empty() {
-        let mut f = col().key("composer/fields").w_full().py(4.0).fill(t.over).border(0.5, t.line2).radius(16.0).clip_rounded(16.0);
-        for (label, value) in &it.fields {
-            f = f.child(
-                row()
-                    .w_full()
-                    .h(32.0)
-                    .px(16.0)
-                    .gap(12.0)
-                    .center_y()
-                    .border_sides([0.0, 0.0, 0.5, 0.0], t.line)
-                    .child(text(label.clone()).font(ty::META_500).color(t.ink3).w(48.0))
-                    .child(text(value.clone()).font(ty::SM).color(t.ink).shrink().truncate()),
-            );
-        }
-        c = c.child(f);
-    }
-    if let Some((why, action)) = &it.locked {
-        let mut l = row()
-            .key("composer/locked")
-            .role("status")
-            .w_full()
-            .min_h(48.0)
-            .pl(16.0)
-            .pr(8.0)
-            .gap(12.0)
-            .center_y()
-            .radius(24.0)
-            .fill(t.hov)
-            .border(0.5, t.line2)
-            .child(text(why.clone()).font(ty::SM).color(t.ink).grow(1.0).shrink().wrap());
-        if let Some(a) = action {
-            l = l.child(link("composer/fix", a, ty::SM_500, t.sig, t).on_press(|s: &mut State, tx: &mut Tx| s.fix_account(tx)));
-        }
-        c = c.child(l);
-    } else {
-        let can_send = !s.draft.text.trim().is_empty() || !s.pending_files.is_empty();
-        if !s.pending_files.is_empty() {
-            let mut strip = row()
-                .key("composer/files")
-                .w_full()
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .wrap();
-            for (idx, a) in s.pending_files.iter().enumerate() {
-                let kind = crate::model::MediaKind::detect(&a.mime, &a.name);
-                let remote = format!("file:{}", a.path);
-                let thumb = (kind == crate::model::MediaKind::Image)
-                    .then(|| s.images.get(&remote).cloned().flatten())
-                    .flatten();
-                let remove = el()
-                    .key(format!("attach/rm/{idx}"))
-                    .role("button")
-                    .label(format!("Remove {}", a.name))
-                    .cursor(Cursor::Pointer)
-                    .size(18.0, 18.0)
-                    .radius(9.0)
-                    .fill(t.rise)
-                    .hover_fill(t.line2)
-                    .center()
-                    .on_press(move |s: &mut State| s.remove_pending_file(idx))
-                    .child(icon(Glyph::X, 12.0, t.ink2));
-                let chip = if let Some(img) = thumb {
-                    row()
-                        .key(format!("attach/item/{idx}"))
-                        .gap(6.0)
-                        .pl(4.0)
-                        .pr(6.0)
-                        .py(4.0)
-                        .center_y()
-                        .radius(12.0)
-                        .fill(t.over)
-                        .border(0.5, t.line2)
-                        .child(
-                            el().size(36.0, 36.0)
-                                .radius(8.0)
-                                .fill(t.rise)
-                                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
-                        )
-                        .child(text(a.name.clone()).font(ty::META_500).color(t.ink).max_w(140.0).truncate())
-                        .child(remove)
-                } else {
-                    let g = match kind {
-                        crate::model::MediaKind::Image => Glyph::Image,
-                        crate::model::MediaKind::Video => Glyph::Video,
-                        crate::model::MediaKind::Audio => Glyph::Audio,
-                        crate::model::MediaKind::File => Glyph::File,
-                    };
-                    row()
-                        .key(format!("attach/item/{idx}"))
-                        .h(32.0)
-                        .pl(10.0)
-                        .pr(6.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(12.0)
-                        .fill(t.over)
-                        .border(0.5, t.line2)
-                        .child(icon(g, 14.0, t.ink2))
-                        .child(text(a.name.clone()).font(ty::META_500).color(t.ink).max_w(160.0).truncate())
-                        .child(remove)
-                };
-                strip = strip.child(chip);
-            }
-            c = c.child(strip);
-        }
-        let field = text_input(&s.draft, ty::MSG)
-            .key("composer")
-            .label(it.placeholder.clone())
-            .placeholder(it.placeholder.clone(), t.ink3)
-            .color(if it.ai { t.ai } else { t.ink })
-            .caret_color(t.ink)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .py(4.0)
-            .max_h(200.0)
-            .return_inserts_newline(s.current().is_some_and(|c| c.is_email()))
-            .on_edit(|s: &mut State| &mut s.draft)
-            .on_input_change(|s: &mut State, _: &mut Tx| {
-                s.draft_ai = false;
-                s.slash_sel = 0;
-            })
-            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| s.slash_key(ev, tx))
-            .on_submit(|s: &mut State, tx: &mut Tx| s.send(tx));
-        // Seven Years' Composer: a 48 px pill on surface-3 with a hairline and shadow-2; Add on
-        // the left, the text, and a solid Send at half strength while there is nothing to send.
-        let send = el()
-            .key("send")
-            .role("button")
-            .label("Send")
-            .help(format!("Send  {}", it.send_key_hint))
-            .disabled(!can_send)
-            .focusable(can_send)
-            .cursor(if can_send { Cursor::Pointer } else { Cursor::Default })
-            .size(32.0, 32.0)
-            .radius(16.0)
-            .fill(t.ink)
-            .opacity(if can_send { 1.0 } else { 0.5 })
-            .center()
-            .focus_ring(1.5, 1.0, t.focus)
-            .on_press(|s: &mut State, tx: &mut Tx| s.send(tx))
-            .child(icon(Glyph::Send, 16.0, t.on_ink));
-        let add = el()
-            .key("attach")
-            .role("button")
-            .label("Attach a file")
-            .help("Add images, videos, or files")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .size(32.0, 32.0)
-            .radius(16.0)
-            .border(0.5, t.line2)
-            .center()
-            .hover_fill(t.hov)
-            .press_fill(t.rise)
-            .focus_ring(1.5, 1.0, t.focus)
-            .on_press(|s: &mut State| s.pick_files())
-            .child(icon(Glyph::Plus, 16.0, t.ink2));
-        let boxr = row()
-            .w_full()
-            .min_h(48.0)
-            .padding(8.0)
-            .gap(8.0)
-            .items_end()
-            .radius(24.0)
-            .fill(t.over)
-            .backdrop_blur(glass_blur())
-            .border(0.5, t.line2)
-            .lift(2, t)
-            .focus_within_ring(0.5, 0.0, t.ink3)
-            .child(add)
-            .child(field)
-            .child(send);
-        // The drawer sits right above the pill and the pill overlaps its bottom by TUCK, so a
-        // closed drawer hides entirely behind it and an open one grows upward only.
-        c = c.child(slash_drawer(s, t));
-        c = c.child(boxr.mt(-(DRAWER_TUCK + 8.0)));
-    }
-    if it.note.is_some() || it.note_tag.is_some() {
-        let mut n = row().key("composer/note").w_full().min_h(18.0).px(16.0).gap(12.0).center_y();
-        if let Some(label) = &it.note_tag {
-            n = n.child(text(label.clone()).font(ty::META_500).color(t.ai));
-        }
-        if let Some((note, color)) = &it.note {
-            n = n.child(text(note.clone()).font(ty::META).color(*color).shrink().wrap());
-        }
-        n = n.child(spacer());
-        if let Some(k) = &it.note_key {
-            n = n.child(key_chip(k, t));
-        }
-        c = c.child(n);
-    }
-    c
-}
-
 /// Renders an image, video, audio clip, or generic file attachment inside a message or bubble.
 #[allow(clippy::too_many_arguments)]
-fn attachment_view(
+pub fn attachment_view(
     f: &crate::model::File,
     i: usize,
     corners: [f32; 4],
@@ -2028,9 +1490,7 @@ fn attachment_view(
     let img = matches!(f.kind, MediaKind::Image | MediaKind::Video)
         .then(|| images.get(&f.remote).cloned().flatten())
         .flatten();
-    let remote = f.remote.clone();
-    let name = f.name.clone();
-    let size = f.size;
+    let has_remote = !f.remote.is_empty();
 
     match f.kind {
         MediaKind::Image => match img {
@@ -2046,10 +1506,8 @@ fn attachment_view(
                     .role("img")
                     .label(f.name.clone())
                     .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
-                if !remote.is_empty() {
-                    e = e
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut State| s.open_media(remote.clone(), name.clone(), size));
+                if has_remote {
+                    e = e.cursor(Cursor::Pointer);
                 }
                 e
             }
@@ -2064,10 +1522,8 @@ fn attachment_view(
                     .role("img")
                     .label(f.name.clone())
                     .child(icon(Glyph::Image, 16.0, t.ink3));
-                if !remote.is_empty() {
-                    e = e
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+                if has_remote {
+                    e = e.cursor(Cursor::Pointer);
                 }
                 e
             }
@@ -2112,10 +1568,8 @@ fn attachment_view(
             if let Some(im) = img {
                 card = card.pixels_fit(im.pixels(), rune::SurfaceFit::Fill);
             }
-            if !remote.is_empty() {
-                card = card
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            if has_remote {
+                card = card.cursor(Cursor::Pointer);
             }
             card
         }
@@ -2154,11 +1608,8 @@ fn attachment_view(
                         )
                         .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
                 );
-            if !remote.is_empty() {
-                pill = pill
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(if mine { fill } else { t.rise })
-                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            if has_remote {
+                pill = pill.cursor(Cursor::Pointer).hover_fill(if mine { fill } else { t.rise });
             }
             pill
         }
@@ -2184,11 +1635,8 @@ fn attachment_view(
                         .child(text(f.name.clone()).font(ty::UI_500).color(ink).truncate())
                         .child(text(time::size(f.size)).font(ty::META_NUM).color(if mine { ink.alpha(0.75) } else { t.ink3 })),
                 );
-            if !remote.is_empty() {
-                pill = pill
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(if mine { fill } else { t.rise })
-                    .on_press(move |s: &mut State| s.open_attachment(remote.clone(), name.clone()));
+            if has_remote {
+                pill = pill.cursor(Cursor::Pointer).hover_fill(if mine { fill } else { t.rise });
             }
             pill
         }

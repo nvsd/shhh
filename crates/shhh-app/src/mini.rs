@@ -9,12 +9,11 @@
 //! only their far edge travels, so a drawer opening or closing can't shift what you type in.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, App, AppHandle, AppSpec, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent,
+    Align, App, AppSpec, Color, Cursor, Curve, Cx, Easing, El, Icon, Key, KeyEvent,
     KeyPolicy, LoopSpec, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec,
     RunOptions, ScreenEdge, Shadow, TextDecoration, TextEdit, Tx, WindowSpec, col, el, icon,
     oklch, oklcha, row, spacer, text, text_input,
@@ -158,7 +157,6 @@ pub enum Command {
     CatchUp,
     Draft,
     New,
-    Open,
     Sample,
 }
 
@@ -199,14 +197,6 @@ enum Timer {
     ShowNext,
 }
 
-#[derive(Default)]
-struct LiveMirror {
-    seeded: bool,
-    dests: Vec<Dest>,
-    seen_activity: HashMap<ThreadId, u64>,
-    pending_items: Vec<Item>,
-}
-
 pub struct Mini {
     pub input: TextEdit,
     /// The text is an AI draft you haven't touched: it shows in the AI colour.
@@ -229,10 +219,11 @@ pub struct Mini {
     pub demo: bool,
     /// Paint a desktop-coloured backdrop, for headless renders. The floating bar has none.
     pub stage: bool,
-    /// The full window, opened by `/open`.
-    pub main: Option<AppHandle<crate::State>>,
-    live: Option<Arc<Mutex<LiveMirror>>>,
-    last_sync: f64,
+    bridge: Option<crate::live::Bridge>,
+    accounts: Vec<crate::model::AccountView>,
+    seeded: bool,
+    dests: Vec<Dest>,
+    seen_activity: HashMap<ThreadId, u64>,
     started: bool,
     next_id: u64,
     status_seq: u64,
@@ -260,9 +251,11 @@ impl Default for Mini {
             hold: false,
             demo: false,
             stage: false,
-            main: None,
-            live: None,
-            last_sync: -10.0,
+            bridge: None,
+            accounts: Vec::new(),
+            seeded: false,
+            dests: Vec::new(),
+            seen_activity: HashMap::new(),
             started: false,
             next_id: 0,
             status_seq: 0,
@@ -379,7 +372,6 @@ impl Mini {
                     ("catchup", "Catch up", "AI sums up what you missed", "", Glyph::Ai, Command::CatchUp),
                     ("draft", "Draft a reply", "AI writes, you send", "⌘J", Glyph::Ai, Command::Draft),
                     ("new", "New message", "Pick who it goes to", "⌘N", Glyph::Add, Command::New),
-                    ("open", "Open Shhh", "The full window", "⌘O", Glyph::Open, Command::Open),
                 ];
                 if self.demo {
                     all.push(("sample", "Sample", "Something arrives: a text, a mention, a result, an alert", "", Glyph::Reply, Command::Sample));
@@ -398,12 +390,8 @@ impl Mini {
                     .collect()
             }
             Bottom::At => {
-                if !self.demo
-                    && let Some(live) = &self.live
-                {
-                    let mut list: Vec<Dest> = live
-                        .lock()
-                        .unwrap()
+                if !self.demo && self.bridge.is_some() {
+                    let mut list: Vec<Dest> = self
                         .dests
                         .iter()
                         .filter(|d| {
@@ -655,13 +643,6 @@ impl Mini {
                 self.query.clear();
                 self.sel = 0;
             }
-            Command::Open => {
-                if let Some(main) = &self.main {
-                    main.open();
-                    main.focus();
-                }
-                self.say(tx, "Opening the full window.", false, Glyph::Open, Tone::Plain);
-            }
             Command::Sample => {
                 let order = [Sample::Mention, Sample::Result, Sample::Alert, Sample::Text];
                 let sample = order[self.sample_turn % order.len()];
@@ -679,36 +660,24 @@ impl Mini {
         if body.is_empty() {
             return;
         }
-        let sent_live = if !self.demo
-            && let Some(main) = self.main.clone()
-        {
-            if let Some(tid) = self.dest.thread_id.clone() {
-                let text = body.clone();
-                main.update(move |state, stx| {
-                    state.select(tid);
-                    let n = text.len();
-                    state.draft.text = text;
-                    state.draft.anchor = n;
-                    state.draft.focus = n;
-                    state.send(stx);
-                });
-                true
-            } else if self.dest.is_ai() {
-                let text = body.clone();
-                let main_open = main.clone();
-                main.update(move |state, stx| {
-                    if let Some(acc) = state
+        let sent_live = if !self.demo {
+            if let Some(bridge) = &self.bridge {
+                if let Some(tid) = self.dest.thread_id.clone() {
+                    bridge.send(crate::live::Cmd::Send(tid, body.clone(), Vec::new()));
+                    true
+                } else if self.dest.is_ai() {
+                    if let Some(acc) = self
                         .accounts
                         .iter()
                         .find(|a| a.channel == Channel::Ai && crate::model::chat_name(&a.id).is_some())
                         .map(|a| a.id.clone())
                     {
-                        state.new_chat(acc, text, stx);
-                        main_open.open();
-                        main_open.focus();
+                        bridge.send(crate::live::Cmd::NewChat(acc, body.clone()));
                     }
-                });
-                true
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -883,32 +852,15 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
         s.started = true;
         s.later(tx, 1.4, Timer::Arrive(Sample::Text));
     }
-    if !s.demo
-        && let (Some(main), Some(live)) = (s.main.clone(), s.live.clone())
-    {
-        let pending: Vec<Item> = {
-            let mut m = live.lock().unwrap();
-            std::mem::take(&mut m.pending_items)
-        };
-        for mut item in pending {
-            s.next_id += 1;
-            item.id = s.next_id;
-            s.incoming(item);
-            changed = true;
-        }
-        if clock - s.last_sync >= 1.5 {
-            s.last_sync = clock;
-            let mirror = live.clone();
-            main.update(move |state, _| {
-                let mut m = mirror.lock().unwrap();
-                let mut threads: Vec<_> = state
-                    .convos
-                    .iter()
-                    .filter(|t| !t.archived)
-                    .collect();
+    if !s.demo && s.bridge.is_some() {
+        let updates = s.bridge.as_ref().map(|b| b.drain()).unwrap_or_default();
+        for u in updates {
+            if let crate::live::Update::Data { accounts, convos } = u {
+                s.accounts = accounts;
+                let mut threads: Vec<_> = convos.iter().filter(|t| !t.archived).collect();
                 threads.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
 
-                m.dests = threads
+                s.dests = threads
                     .iter()
                     .take(40)
                     .map(|t| {
@@ -921,18 +873,19 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
                     })
                     .collect();
 
-                if !m.seeded {
+                if !s.seeded {
                     if !threads.is_empty() {
                         for t in &threads {
-                            m.seen_activity.insert(t.id.clone(), t.last_activity);
+                            s.seen_activity.insert(t.id.clone(), t.last_activity);
                         }
-                        m.seeded = true;
+                        s.seeded = true;
                     }
-                    return;
+                    continue;
                 }
 
+                let mut incoming_items = Vec::new();
                 for t in threads.iter().take(20) {
-                    let prev = m.seen_activity.insert(t.id.clone(), t.last_activity);
+                    let prev = s.seen_activity.insert(t.id.clone(), t.last_activity);
                     let is_new = prev.is_none_or(|p| t.last_activity > p);
                     if is_new && t.unread > 0 && !t.preview_from_me && !t.preview.trim().is_empty() {
                         let sub = if !t.subtitle.is_empty() {
@@ -941,7 +894,7 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
                             crate::ui::icons::Brand::of(t.channel, t.account.as_str()).name().to_owned()
                         };
                         let dest = Dest::thread(t.channel, &t.title, &sub, t.id.clone());
-                        m.pending_items.push(Item {
+                        incoming_items.push(Item {
                             id: 0,
                             kind: if t.channel == Channel::Ai { Kind::Ai } else { Kind::Message },
                             channel: t.channel,
@@ -956,8 +909,13 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
                         });
                     }
                 }
-            });
-            tx.wake_after(Duration::from_millis(1600));
+                for mut item in incoming_items {
+                    s.next_id += 1;
+                    item.id = s.next_id;
+                    s.incoming(item);
+                    changed = true;
+                }
+            }
         }
     }
     loop {
@@ -1500,10 +1458,9 @@ fn composer(s: &Mini, k: &Look) -> El {
         .center()
         .cursor(Cursor::Grab)
         .hover_fill(k.hover)
-        .child(icon(&I_GRIP, 14.0).color(k.ink3))
-        .on_press(|_: &mut Mini, tx: &mut Tx| {
-            tx.drag_window();
-        });
+        .hit()
+        .window_drag_only()
+        .child(icon(&I_GRIP, 14.0).color(k.ink3));
     let mut bar = row()
         .key("composer")
         .role("group")
@@ -1590,19 +1547,15 @@ const HEADLESS: [&str; 12] = [
     "--until-idle", "--first-pixels", "--list-scenes", "--list-windows",
 ];
 
-/// Float mini mode on the live Shhh engine above every other window, near the bottom of the
-/// screen. All accounts sync in the background; `/open` opens the full window.
+/// Float Shhh on the live engine above every other window, near the bottom of the screen.
 pub fn run_live() {
     rune::run_windows_with(RunOptions { accessory: false }, |_displays| {
-        let mut app = crate::menus::app()
-            .init(|| crate::State::live(crate::live::Bridge::start()))
-            .windowless();
+        let mut app = App::new(AppSpec::new("Shhh", (1.0, 1.0), || (), |_, _| el())).windowless();
         let state = Mini {
-            main: Some(app.handle()),
-            live: Some(Arc::new(Mutex::new(LiveMirror::default()))),
+            bridge: Some(crate::live::Bridge::start()),
             ..Mini::default()
         };
-        let spec = OverlaySpec::new("Shhh mini", SIZE, view)
+        let spec = OverlaySpec::new("Shhh", SIZE, view)
             .options(OverlayOptions {
                 placement: Some(OverlayPlacement::Edge {
                     edge: ScreenEdge::Bottom,
@@ -1615,26 +1568,29 @@ pub fn run_live() {
                 input: OverlayInput::Regions,
                 ..OverlayOptions::default()
             })
+            .setup(|s, waker| {
+                if let Some(bridge) = &s.bridge {
+                    bridge.set_waker(waker);
+                }
+            })
             .poll(poll);
         let mini = app.overlay(spec, state);
         mini.show();
         mini.request_keys();
-        vec![WindowSpec::from_app("main", app)]
+        vec![WindowSpec::from_app("shhh", app)]
     });
 }
 
-/// Float mini mode above every other window, near the bottom of the screen. Only the
-/// composer and its open drawers take the pointer: everything around them clicks through.
-/// The full window stays closed until `/open`.
+/// Float Shhh above every other window on sample data, near the bottom of the screen.
 pub fn run() {
     if std::env::args().any(|arg| HEADLESS.contains(&arg.as_str())) {
         rune::run(app_spec());
         return;
     }
     rune::run_windows_with(RunOptions { accessory: false }, |_displays| {
-        let mut app = App::new(crate::app_spec()).windowless();
-        let state = Mini { main: Some(app.handle()), ..Mini::demo() };
-        let spec = OverlaySpec::new("Shhh mini", SIZE, view)
+        let mut app = App::new(AppSpec::new("Shhh", (1.0, 1.0), || (), |_, _| el())).windowless();
+        let state = Mini::demo();
+        let spec = OverlaySpec::new("Shhh", SIZE, view)
             .options(OverlayOptions {
                 placement: Some(OverlayPlacement::Edge {
                     edge: ScreenEdge::Bottom,
@@ -1647,11 +1603,16 @@ pub fn run() {
                 input: OverlayInput::Regions,
                 ..OverlayOptions::default()
             })
+            .setup(|s, waker| {
+                if let Some(bridge) = &s.bridge {
+                    bridge.set_waker(waker);
+                }
+            })
             .poll(poll);
         let mini = app.overlay(spec, state);
         mini.show();
         mini.request_keys();
-        vec![WindowSpec::from_app("main", app)]
+        vec![WindowSpec::from_app("shhh", app)]
     });
 }
 

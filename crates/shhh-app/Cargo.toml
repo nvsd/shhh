@@ -10,6 +10,13 @@ default-run = "shhh"
 name = "shhh"
 path = "src/main.rs"
 
+[features]
+hot = ["rune/hot"]
+
+[package.metadata.rune.dev]
+bin = "shhh"
+patch = ["src/ui/**/*.rs", "src/mini.rs", "src/main.rs"]
+
 [dependencies]
 shhh-core.workspace = true
 shhh-index.workspace = true

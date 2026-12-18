@@ -6,7 +6,6 @@ use rune_kit_core::syntax::SyntaxTheme;
 use rune_kit_core::{Kit, Markdown, MarkdownStyle};
 
 use super::theme::{Theme, ty};
-use crate::State;
 
 /// Rune's kit with Shhh's surfaces and inks, so everything derived from it (syntax colours,
 /// table rules) follows the theme.
@@ -69,10 +68,10 @@ pub fn style(t: &Theme) -> MarkdownStyle {
 }
 
 /// An AI answer as rich text. Links open in the browser.
-pub fn markdown(src: &str, key: String, t: &Theme) -> El {
+pub fn markdown<S: 'static>(src: &str, key: String, t: &Theme) -> El {
     Markdown::new(src)
         .key(key)
-        .on_link_tx(|_: &mut State, url: &str, tx: &mut rune::Tx| {
+        .on_link_tx(|_: &mut S, url: &str, tx: &mut rune::Tx| {
             let _ = tx.open_url(url);
         })
         .render(&style(t))

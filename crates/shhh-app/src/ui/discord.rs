@@ -5,7 +5,6 @@ use rune::tok::TextStyle;
 use rune::{El, Link, Span, Tx, col, el, rich, row, text};
 
 use super::theme::{Theme, ty};
-use crate::State;
 use crate::discord_md::{self as md, Block, Run};
 use crate::model::{Card, Msg};
 
@@ -23,7 +22,7 @@ struct Ctx<'a> {
 }
 
 /// The body of one Discord message: every block, top to bottom.
-pub fn body(m: &Msg, s_revealed: bool, t: &Theme) -> El {
+pub fn body<S: 'static>(m: &Msg, s_revealed: bool, t: &Theme) -> El {
     let cx = Ctx { t, id: &m.id, revealed: s_revealed };
     let blocks = md::parse(&m.text);
     let mut c = col().gap(6.0).shrink().min_w(0.0);
@@ -33,28 +32,28 @@ pub fn body(m: &Msg, s_revealed: bool, t: &Theme) -> El {
         return c.child(text(words).font(JUMBO).color(t.ink).selectable(true));
     }
     for (i, b) in blocks.iter().enumerate() {
-        c = c.child(block(b, &cx, ty::MSG).key(format!("b{i}")));
+        c = c.child(block::<S>(b, &cx, ty::MSG).key(format!("b{i}")));
     }
     c
 }
 
-fn block(b: &Block, cx: &Ctx, base: TextStyle) -> El {
+fn block<S: 'static>(b: &Block, cx: &Ctx, base: TextStyle) -> El {
     let t = cx.t;
     match b {
-        Block::Para(runs) => line(runs, cx, base, t.ink),
+        Block::Para(runs) => line::<S>(runs, cx, base, t.ink),
         Block::Heading(level, runs) => {
             let f = match level {
                 1 => H1,
                 2 => H2,
                 _ => H3,
             };
-            el().w_full().pt(if *level == 1 { 6.0 } else { 2.0 }).child(line(runs, cx, f, t.ink))
+            el().w_full().pt(if *level == 1 { 6.0 } else { 2.0 }).child(line::<S>(runs, cx, f, t.ink))
         }
-        Block::Sub(runs) => line(runs, cx, ty::META, t.ink3),
+        Block::Sub(runs) => line::<S>(runs, cx, ty::META, t.ink3),
         Block::Quote(inner) => {
             let mut c = col().grow(1.0).shrink().min_w(0.0).gap(4.0);
             for (i, b) in inner.iter().enumerate() {
-                c = c.child(block(b, cx, base).key(format!("q{i}")));
+                c = c.child(block::<S>(b, cx, base).key(format!("q{i}")));
             }
             row().w_full()
                 .gap(12.0)
@@ -85,7 +84,7 @@ fn block(b: &Block, cx: &Ctx, base: TextStyle) -> El {
                         .w_full()
                         .gap(8.0)
                         .child(el().w(if *ordered { 20.0 } else { 12.0 }).child(text(mark).font(base).color(t.ink3)))
-                        .child(line(item, cx, base, t.ink).grow(1.0).shrink()),
+                        .child(line::<S>(item, cx, base, t.ink).grow(1.0).shrink()),
                 );
             }
             c
@@ -94,7 +93,7 @@ fn block(b: &Block, cx: &Ctx, base: TextStyle) -> El {
 }
 
 /// One stretch of styled runs as wrapping rich text, with its links pressable.
-fn line(runs: &[Run], cx: &Ctx, font: TextStyle, color: rune::Color) -> El {
+fn line<S: 'static>(runs: &[Run], cx: &Ctx, font: TextStyle, color: rune::Color) -> El {
     let t = cx.t;
     let mut content = String::new();
     let mut spans = Vec::new();
@@ -160,10 +159,8 @@ fn line(runs: &[Run], cx: &Ctx, font: TextStyle, color: rune::Color) -> El {
         e = e.link(l);
     }
     if any {
-        e = e.on_link(|s: &mut State, id: &str, tx: &mut Tx| {
-            if let Some(m) = id.strip_prefix("spoiler:") {
-                s.spoilers.insert(m.to_owned());
-            } else {
+        e = e.on_link(|_: &mut S, id: &str, tx: &mut Tx| {
+            if !id.starts_with("spoiler:") {
                 let _ = tx.open_url(id);
             }
         });
@@ -172,7 +169,7 @@ fn line(runs: &[Run], cx: &Ctx, font: TextStyle, color: rune::Color) -> El {
 }
 
 /// A link preview or bot card: a coloured edge, the site, the title as a link, the text, fields.
-pub fn card(c: &Card, key: String, t: &Theme) -> El {
+pub fn card<S: 'static>(c: &Card, key: String, t: &Theme) -> El {
     let edge = c.color.filter(|c| *c != 0).and_then(|c| rune::hex(&format!("#{c:06x}"))).unwrap_or(t.line2);
     let cx = Ctx { t, id: "", revealed: true };
     let mut inner = col().w_full().min_w(0.0).gap(4.0).px(12.0).py(10.0);
@@ -183,7 +180,7 @@ pub fn card(c: &Card, key: String, t: &Theme) -> El {
         let mut title = text(c.title.clone()).font(ty::UI_600).color(if c.url.is_empty() { t.ink } else { t.sig }).wrap();
         if !c.url.is_empty() {
             let url = c.url.clone();
-            title = title.role("link").cursor(rune::Cursor::Pointer).on_press(move |_: &mut State, tx: &mut Tx| {
+            title = title.role("link").cursor(rune::Cursor::Pointer).on_press(move |_: &mut S, tx: &mut Tx| {
                 let _ = tx.open_url(&url);
             });
         }
@@ -191,7 +188,7 @@ pub fn card(c: &Card, key: String, t: &Theme) -> El {
     }
     if !c.description.is_empty() {
         for (i, b) in md::parse(&c.description).iter().enumerate() {
-            inner = inner.child(block(b, &cx, ty::SM).key(format!("d{i}")));
+            inner = inner.child(block::<S>(b, &cx, ty::SM).key(format!("d{i}")));
         }
     }
     if !c.fields.is_empty() {
@@ -201,7 +198,7 @@ pub fn card(c: &Card, key: String, t: &Theme) -> El {
                 col().key(format!("f{i}"))
                     .gap(0.0)
                     .child(text(name.clone()).font(ty::META_600).color(t.ink2))
-                    .child(line(&md::inline(value), &cx, ty::SM, t.ink)),
+                    .child(line::<S>(&md::inline(value), &cx, ty::SM, t.ink)),
             );
         }
         inner = inner.child(f);

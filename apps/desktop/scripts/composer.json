@@ -1,0 +1,8 @@
+{
+  "events": [
+    { "t": 0.5, "type": "move", "key": "later" },
+    { "t": 0.8, "type": "tap", "key": "later" },
+    { "t": 1.8, "type": "move", "key": "dest" },
+    { "t": 2.1, "type": "tap", "key": "dest" }
+  ]
+}

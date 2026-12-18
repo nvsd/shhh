@@ -8,7 +8,8 @@ use rune::{
 };
 use shhh_core::Channel;
 
-use super::{BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To};
+use super::sign_in::{self, SignIn};
+use super::{BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 use crate::ui::icons::Brand;
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
@@ -19,27 +20,27 @@ const FADE_OUT: Curve = Curve::tween(0.08, Easing::EASE_OUT);
 
 // ── Look ────────────────────────────────────────────────────────────────────────────────────
 
-const TITLE: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0);
-const BODY: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
-const META: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0).features("'tnum' 1");
+pub(super) const TITLE: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0);
+pub(super) const BODY: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
+pub(super) const META: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0).features("'tnum' 1");
 const INPUT: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
 
 /// The island is black in light and dark mode alike: it has to match the camera housing.
 const BLACK: Color = Color::BLACK;
-const INK: Color = Color::WHITE;
-fn ink2() -> Color {
+pub(super) const INK: Color = Color::WHITE;
+pub(super) fn ink2() -> Color {
     oklcha(1.0, 0.0, 0.0, 0.62)
 }
-fn ink3() -> Color {
+pub(super) fn ink3() -> Color {
     oklcha(1.0, 0.0, 0.0, 0.4)
 }
-fn well() -> Color {
+pub(super) fn well() -> Color {
     oklch(0.24, 0.0, 0.0)
 }
-fn hover() -> Color {
+pub(super) fn hover() -> Color {
     oklcha(1.0, 0.0, 0.0, 0.08)
 }
-fn accent() -> Color {
+pub(super) fn accent() -> Color {
     oklch(0.72, 0.17, 152.0)
 }
 fn live() -> Color {
@@ -48,23 +49,38 @@ fn live() -> Color {
 
 // ── View ────────────────────────────────────────────────────────────────────────────────────
 
+/// The width the island drops down to when a message arrives.
+const ARRIVAL_W: f32 = 420.0;
+/// The most chat lines shown under a sign-in.
+const UNDER_SIGN_IN: usize = 2;
+
+/// How many rows the inbox drawer shows: alerts first, then messages.
+fn inbox_rows(s: &Notch) -> usize {
+    (s.alerts.len() + s.inbox.len()).clamp(1, MAX_ROWS)
+}
+
 /// The island's size in each state.
 fn island_size(s: &Notch) -> (f32, f32) {
     let (nw, nh) = s.notch;
     match s.island {
         Island::Rest => (nw, nh),
-        Island::Peek => (nw + 2.0 * PEEK_WING, nh),
+        Island::Peek { .. } => (nw + 2.0 * PEEK_WING, nh),
         Island::Listening => (nw + 2.0 * LISTEN_WING, nh + 4.0),
+        Island::Arrival { .. } => (ARRIVAL_W, nh + ROW + 8.0),
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
-            // An empty drawer still shows one line saying so.
+            let listing = compose::menu(&s.input.text).is_some();
+            // An empty drawer or list still shows one line saying so.
             let rows = match drawer {
+                _ if listing => s.options().len().clamp(1, MAX_ROWS),
                 None => 0,
-                Some(Drawer::Inbox) => s.inbox.len().clamp(1, MAX_ROWS),
+                Some(Drawer::Inbox) => inbox_rows(s),
                 Some(Drawer::Agents) => s.agents.len().clamp(1, MAX_ROWS),
+                Some(Drawer::Chat) if s.sign_in != SignIn::Idle => s.chat.len().min(UNDER_SIGN_IN),
                 Some(Drawer::Chat) => s.chat.len().clamp(1, 4),
             };
-            let drawer_h = if rows == 0 { 0.0 } else { rows as f32 * ROW + 8.0 };
+            let card = if listing || drawer != Some(Drawer::Chat) { 0.0 } else { s.sign_in.height() + GAP };
+            let drawer_h = if rows == 0 && card == 0.0 { 0.0 } else { rows as f32 * ROW + 8.0 + card };
             (OPEN_W, base + drawer_h)
         }
     }
@@ -105,7 +121,8 @@ fn island(s: &Notch) -> El {
     let open = matches!(s.island, Island::Open { .. });
     let radius = match s.island {
         Island::Rest => 10.0,
-        Island::Peek | Island::Listening => 16.0,
+        Island::Peek { .. } | Island::Listening => 16.0,
+        Island::Arrival { .. } => 24.0,
         Island::Open { .. } => 28.0,
     };
     let growing = !matches!(s.island, Island::Rest);
@@ -122,7 +139,8 @@ fn island(s: &Notch) -> El {
         .frame_motion(if growing { GROW } else { SHRINK })
         .hit()
         .on_hover_change(|s: &mut Notch, inside: bool, tx: &mut Tx| {
-            let event = if inside { Event::Enter } else { Event::Leave { now: tx.clock() } };
+            let now = tx.clock();
+            let event = if inside { Event::Enter { now } } else { Event::Leave { now } };
             s.on(event, tx);
         })
         .child(wings(s));
@@ -137,7 +155,8 @@ fn wings(s: &Notch) -> El {
     let (nw, nh) = s.notch;
     let (left, right) = match s.island {
         Island::Rest => (el(), el()),
-        Island::Peek => (mark(ink2()), count(s.inbox.len())),
+        Island::Peek { .. } => (mark(ink2()), count(s.alerts.len() + s.inbox.len())),
+        Island::Arrival { .. } => (mark(INK), text("now").font(META).color(ink3())),
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
             waveform(),
@@ -208,9 +227,12 @@ fn agents_glance(s: &Notch) -> El {
 
 /// Everything under the camera: composer, tabs, drawer. Only drawn while open.
 fn body(s: &Notch) -> El {
-    let Island::Open { drawer, .. } = s.island else {
-        return col().key("body").w_full().opacity(0.0).inert();
+    let drawer = match s.island {
+        Island::Open { drawer, .. } => drawer,
+        Island::Arrival { .. } => return arrival(s),
+        _ => return col().key("body").w_full().opacity(0.0).inert(),
     };
+    let listing = compose::menu(&s.input.text).is_some();
     col()
         .key("body")
         .w_full()
@@ -222,6 +244,7 @@ fn body(s: &Notch) -> El {
         .child(composer(s))
         .child(tabs(s, drawer))
         .child(match drawer {
+            _ if listing => compose::list(s),
             None => el().key("drawer"),
             Some(Drawer::Inbox) => inbox(s),
             Some(Drawer::Agents) => agents(s),
@@ -229,10 +252,23 @@ fn body(s: &Notch) -> El {
         })
 }
 
+/// The newest message, dropped down out of the notch. Clicking it replies.
+fn arrival(s: &Notch) -> El {
+    let Some(r) = s.inbox.first() else { return col().key("body").w_full() };
+    col()
+        .key("body")
+        .w_full()
+        .px(14.0)
+        .opacity(1.0)
+        .opacity_motion(FADE_IN)
+        .child(line("arrival".into(), icon(r.brand.mark(), 16.0), &r.title, &r.body, el()))
+}
+
 fn composer(s: &Notch) -> El {
-    let placeholder = match &s.to {
-        To::Shhh => "Ask Shhh, or tell it who to message".to_owned(),
-        To::Person { name, .. } => format!("Reply to {name}"),
+    let placeholder = match (&s.to, s.sign_in.secret_label()) {
+        (_, Some(label)) => label.to_owned(),
+        (To::Shhh, None) => "Ask Shhh, type / for commands or @ for people".to_owned(),
+        (To::Person { name, .. }, None) => format!("Reply to {name}"),
     };
     let input = text_input(&s.input, INPUT)
         .key("input")
@@ -246,7 +282,8 @@ fn composer(s: &Notch) -> El {
         .h(32.0)
         .on_edit(|s: &mut Notch| &mut s.input)
         .on_input_key(|s: &mut Notch, ev: &KeyEvent, tx: &mut Tx| s.key(ev, tx))
-        .on_submit(|s: &mut Notch, tx: &mut Tx| s.send(tx));
+        .on_submit(|s: &mut Notch, tx: &mut Tx| s.submit(tx));
+    let input = if s.sign_in.secret_label().is_some() { input.secure() } else { input };
     let mic = el()
         .key("mic")
         .role("button")
@@ -320,6 +357,12 @@ fn drawer_list(key: &'static str) -> El {
     col().key(key).w_full().pb(8.0)
 }
 
+/// A drawer list that scrolls once it holds more than [`MAX_ROWS`] rows.
+pub(super) fn scrolling_list(key: &'static str, rows: usize) -> El {
+    let list = drawer_list(key);
+    if rows > MAX_ROWS { list.h(MAX_ROWS as f32 * ROW + 8.0).scroll(rune::ScrollSpec::default()) } else { list }
+}
+
 fn line(key: String, lead: El, title: &str, body: &str, meta: El) -> El {
     row()
         .key(key)
@@ -347,16 +390,29 @@ fn empty(list: El, says: &str) -> El {
 }
 
 fn inbox(s: &Notch) -> El {
-    let list = drawer_list("inbox");
-    if s.inbox.is_empty() {
+    let mut list = scrolling_list("inbox", s.alerts.len() + s.inbox.len());
+    if s.inbox.is_empty() && s.alerts.is_empty() {
         return empty(list, "Nothing is waiting for you.");
     }
-    let replying = match &s.to {
-        To::Person { name, .. } => Some(name.as_str()),
-        To::Shhh => None,
-    };
-    s.inbox.iter().take(MAX_ROWS).enumerate().fold(list, |list, (i, r)| {
-        let on = replying == Some(r.title.as_str());
+    for (i, a) in s.alerts.iter().enumerate() {
+        let fix = row()
+            .h(24.0)
+            .px(10.0)
+            .radius(12.0)
+            .center()
+            .fill(live())
+            .child(text("Sign in again").font(META).color(INK));
+        list = list.child(
+            line(format!("alert-{i}"), icon(a.brand.mark(), 16.0), &a.name, &a.why, fix)
+                .role("button")
+                .label(format!("Sign {} in again", a.name))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut Notch, tx: &mut Tx| s.fix_alert(i, tx)),
+        );
+    }
+
+    s.inbox.iter().enumerate().fold(list, |list, (i, r)| {
+        let on = s.to.is_reply_to(r);
         let item = line(
             format!("inbox-{i}"),
             icon(r.brand.mark(), 16.0),
@@ -373,11 +429,11 @@ fn inbox(s: &Notch) -> El {
 }
 
 fn agents(s: &Notch) -> El {
-    let list = drawer_list("agents");
+    let list = scrolling_list("agents", s.agents.len());
     if s.agents.is_empty() {
         return empty(list, "No coding agents are running.");
     }
-    s.agents.iter().take(MAX_ROWS).enumerate().fold(list, |list, (i, a)| {
+    s.agents.iter().enumerate().fold(list, |list, (i, a)| {
         let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.busy { accent() } else { oklch(0.8, 0.15, 85.0) });
         let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
         list.child(line(
@@ -392,10 +448,16 @@ fn agents(s: &Notch) -> El {
 
 fn chat(s: &Notch) -> El {
     let mut list = drawer_list("chat");
-    if s.chat.is_empty() {
+    let shown = if s.sign_in == SignIn::Idle {
+        4
+    } else {
+        list = list.child(sign_in::card(s, INK, ink2(), well())).child(el().h(GAP));
+        UNDER_SIGN_IN
+    };
+    if s.chat.is_empty() && s.sign_in == SignIn::Idle {
         return empty(list, if s.can_listen() { "Type or tap the mic. Shhh answers here." } else { "Type and Shhh answers here." });
     }
-    let start = s.chat.len().saturating_sub(4);
+    let start = s.chat.len().saturating_sub(shown);
     for (i, said) in s.chat.iter().enumerate().skip(start) {
         let bubble = el()
             .max_w(OPEN_W - 120.0)
@@ -404,7 +466,7 @@ fn chat(s: &Notch) -> El {
             .py(8.0)
             .radius(16.0)
             .fill(if said.mine { INK } else { well() })
-            .child(text(said.text.clone()).font(BODY).color(if said.mine { BLACK } else { INK }).wrap().shrink());
+            .child(text(said.text.clone()).font(BODY).color(if said.mine { BLACK } else { INK }).wrap().max_lines(2).shrink());
         let mut r = row().key(format!("said-{i}")).w_full().h(ROW).center_y();
         r = if said.mine { r.child(spacer()).child(bubble) } else { r.child(bubble).child(spacer()) };
         list = list.child(r);

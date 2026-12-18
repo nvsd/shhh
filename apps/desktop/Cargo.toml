@@ -22,7 +22,7 @@ shhh-core.workspace = true
 shhh-index.workspace = true
 # `tooling` keeps Rune's headless flags (`--snap`, `--list-scenes`, …) in release builds too:
 # without it only debug builds read them, and a release `shhh --list-scenes` opens a window.
-rune = { workspace = true, default-features = true, features = ["tooling"] }
+rune = { workspace = true, default-features = true, features = ["tooling", "keys-overlay"] }
 # Same revision as `rune`: brings the window forward when a second launch knocks.
 # Same revision as `rune`: Markdown (with syntax-coloured code) for AI answers.
 rune-kit-core = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "38d2a1c42317e3e76b0876f4fe3628ed14268bd6", features = ["markdown"] }

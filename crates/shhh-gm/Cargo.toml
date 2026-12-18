@@ -9,6 +9,8 @@ build = "build.rs"
 [dependencies]
 shhh-core.workspace = true
 shhh-sync.workspace = true
+shhh-plugin.workspace = true
+shhh-store.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 serde.workspace = true

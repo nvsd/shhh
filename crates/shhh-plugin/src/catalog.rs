@@ -48,15 +48,7 @@ pub fn official() -> Vec<Manifest> {
             builtin("discord"),
             inbox("Discord", "discord"),
         ),
-        plugin(
-            "google-messages",
-            "Google Messages",
-            "Read and send texts through Google Messages, including Google Fi.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("google-messages"),
-            inbox("Google Messages", "texts"),
-        ),
+        bundled(include_str!("../../shhh-gm/plugin.json")),
         plugin(
             "gmail",
             "Gmail",
@@ -135,6 +127,12 @@ fn plugin(
         runtime,
         contributes,
     }
+}
+
+/// An official plugin whose manifest ships beside its connector as `plugin.json`.
+fn bundled(json: &str) -> Manifest {
+    // Checked in the repo and parsed on first run; a bad one is caught there.
+    Manifest::from_json(json).expect("bundled plugin.json")
 }
 
 fn id(text: &str) -> PluginId {

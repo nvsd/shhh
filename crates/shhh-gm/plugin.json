@@ -1,0 +1,73 @@
+{
+  "contract": "1.0",
+  "id": "google-messages",
+  "name": "Google Messages",
+  "version": "0.1.0",
+  "description": "Read and send texts through Google Messages, including Google Fi.",
+  "category": "communications",
+  "publisher": "official",
+  "stage": "preview",
+  "runtime": { "kind": "builtin", "connector": "google-messages" },
+  "contributes": {
+    "drawers": [{ "id": "inbox", "title": "Google Messages" }],
+    "commands": [
+      { "id": "open", "title": "Open Google Messages", "slash": "texts", "opens": "inbox" }
+    ],
+    "tools": [
+      {
+        "name": "list_texts",
+        "description": "List the newest text conversations in Google Messages (and Google Fi), with who they're with, unread counts and the last message.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "unread_only": { "type": "boolean", "description": "Only conversations with unread texts." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many conversations, newest first. Default 10." }
+          }
+        }
+      },
+      {
+        "name": "read_texts",
+        "description": "Read the latest texts in one Google Messages conversation.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": { "type": "string", "description": "The conversation's id from list_texts, or the person's or group's name." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many texts, oldest first. Default 20." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "search_texts",
+        "description": "Search every Google Messages text for words or a phrase.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string", "description": "What to look for." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many matches. Default 10." }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "name": "send_text",
+        "description": "Send a text through Google Messages to an existing conversation or a new phone number.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "to": { "type": "string", "description": "A conversation id from list_texts, the person's or group's name, or a phone number." },
+            "text": { "type": "string", "description": "The message to send." }
+          },
+          "required": ["to", "text"]
+        }
+      }
+    ],
+    "voice": [
+      { "phrases": ["open my texts", "check my texts", "open google messages"], "run": { "command": "open" } },
+      { "phrases": ["read my texts", "any new texts", "who texted me"], "run": { "tool": "list_texts" } },
+      { "phrases": ["what did {person} text me", "read my texts from {person}"], "run": { "tool": "read_texts" } },
+      { "phrases": ["find the text about {query}", "search my texts for {query}"], "run": { "tool": "search_texts" } },
+      { "phrases": ["text {person} {text}", "send a text to {person} saying {text}"], "run": { "tool": "send_text" } }
+    ]
+  }
+}

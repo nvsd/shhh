@@ -4757,6 +4757,8 @@ dependencies = [
  "serde",
  "serde_json",
  "shhh-core",
+ "shhh-plugin",
+ "shhh-store",
  "shhh-sync",
  "tokio",
  "tracing",

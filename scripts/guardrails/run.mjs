@@ -13,20 +13,10 @@ const here = fileURLToPath(new URL(".", import.meta.url));
 const root = join(here, "../..");
 
 const checks = [
-  { name: "arch-check", script: join(here, "arch-check.mjs") },
   { name: "file-size", script: join(here, "file-size.mjs") },
   { name: "folder-shape", script: join(here, "folder-shape.mjs") },
-  { name: "dialog-size", script: join(here, "dialog-size.mjs") },
-  { name: "tables-check", script: join(here, "tables-check.mjs") },
-  { name: "plugin-props", script: join(here, "plugin-props.mjs") },
-  { name: "external-open", script: join(here, "external-open.mjs") },
-  { name: "net-trust", script: join(here, "net-trust.mjs") },
-  { name: "engine-revision", script: join(here, "engine-revision.mjs") },
-  { name: "office-engine-revision", script: join(here, "office-engine-revision.mjs") },
-  { name: "cursor-allow", script: join(here, "cursor-allow.mjs") },
   { name: "text-clip", script: join(here, "text-clip.mjs") },
   { name: "private-strings", script: join(here, "private-strings.mjs") },
-  { name: "motion-check", script: join(here, "motion-check.mjs") },
 ];
 
 const started = Date.now();

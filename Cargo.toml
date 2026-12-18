@@ -13,6 +13,16 @@ members = [
     "crates/shhh-ai",
     "crates/shhh-web",
     "crates/shhh-auth",
+    "crates/authenticode",
+    "crates/browser-policy",
+    "crates/harness-log",
+    "crates/net-trust",
+    "crates/otlp-lite",
+    "crates/rune-drive",
+    "crates/tar-zst",
+    "crates/update-delta",
+    "crates/ureq-web",
+    "crates/win-install",
 ]
 
 [workspace.package]

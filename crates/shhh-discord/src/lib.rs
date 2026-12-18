@@ -87,6 +87,11 @@ impl ConnectorFactory for DiscordFactory {
     fn login(&self, _variant: Option<&str>) -> Box<dyn Login> {
         Box::new(DiscordLogin::new(self.endpoints.clone()))
     }
+
+    /// Sends go out only while the person is there to see them, never later.
+    fn queues_sends(&self) -> bool {
+        false
+    }
 }
 
 // ---- sign-in -------------------------------------------------------------------------------

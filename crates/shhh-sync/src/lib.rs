@@ -53,6 +53,13 @@ pub trait ConnectorFactory: Send + Sync {
     fn needs_secret_for(&self, _account: &AccountId) -> bool {
         self.needs_secret()
     }
+
+    /// Whether a message may wait in the outbox for the account to connect. Networks whose
+    /// connector never retries a send ([`Connector::retries_sends`]) say no: their sends fail
+    /// right away when the account isn't connected, rather than going out later by surprise.
+    fn queues_sends(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Default, Clone)]
@@ -118,6 +125,8 @@ struct Running {
 
 struct Inner {
     jobs: mpsc::UnboundedSender<Job>,
+    /// Asks the writer to finish what's queued and close the database ([`EngineHandle::close`]).
+    stop: mpsc::Sender<oneshot::Sender<()>>,
     events: mpsc::Sender<Envelope>,
     reader: Mutex<Store>,
     changes: broadcast::Sender<Arc<Changes>>,
@@ -159,10 +168,12 @@ impl Engine {
         .await?;
 
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
+        let (stop_tx, stop_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
         let (events_tx, events_rx) = mpsc::channel::<Envelope>(4096);
         let (changes_tx, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
             jobs: jobs_tx,
+            stop: stop_tx,
             events: events_tx,
             reader: Mutex::new(reader),
             changes: changes_tx,
@@ -179,7 +190,7 @@ impl Engine {
         let weak = Arc::downgrade(&handle.inner);
         std::thread::Builder::new()
             .name("shhh-writer".into())
-            .spawn(move || writer_loop(rt, writer, jobs_rx, events_rx, weak))
+            .spawn(move || writer_loop(rt, writer, jobs_rx, events_rx, stop_rx, weak))
             .map_err(|e| EngineError::Secrets(e.to_string()))?;
 
         let outbox = tokio::spawn(outbox_loop(Arc::downgrade(&handle.inner)));
@@ -228,11 +239,14 @@ fn writer_loop(
     mut store: Store,
     mut jobs: mpsc::UnboundedReceiver<Job>,
     mut events: mpsc::Receiver<Envelope>,
+    mut stop: mpsc::Receiver<oneshot::Sender<()>>,
     inner: std::sync::Weak<Inner>,
 ) {
     enum Next {
         Job(Job),
         Events(Vec<Envelope>),
+        /// Nothing is queued and the engine is closing: close the database, then say so.
+        Stop(oneshot::Sender<()>),
         Done,
     }
     const MAX_BATCH: usize = 1000;
@@ -258,10 +272,17 @@ fn writer_loop(
                         Next::Events(batch)
                     }
                 },
+                // Last, so everything already queued is written first.
+                Some(done) = stop.recv() => Next::Stop(done),
             }
         });
         let changes = match next {
             Next::Done => return,
+            Next::Stop(done) => {
+                drop(store);
+                let _ = done.send(());
+                return;
+            }
             Next::Job(job) => {
                 let c = job(&mut store);
                 // A job may have set the state itself (add, sign out, restart): forget ours.
@@ -796,6 +817,17 @@ impl EngineHandle {
         Ok(())
     }
 
+    /// Stops every connector and background task, lets the writer finish what's already queued,
+    /// and closes the database. Call it before a short-lived process (`shhh-cli`) exits, so the
+    /// process never ends in the middle of a write.
+    pub async fn close(&self) {
+        self.shutdown();
+        let (done, finished) = oneshot::channel();
+        if self.inner.stop.send(done).await.is_ok() {
+            let _ = finished.await;
+        }
+    }
+
     /// Stops every connector and background task. The writer stops when the last handle goes.
     pub fn shutdown(&self) {
         for (_, r) in self.inner.running.write().unwrap().drain() {
@@ -971,10 +1003,38 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
         };
         for item in items {
             let Some(connector) = engine.connector(&item.account) else {
-                // Not connected yet: back in the queue until the account comes up.
+                // Not connected. Wait in the queue for the account to come up, unless it can't by
+                // itself (signed out) or its network never sends late (Discord).
+                let queues = item
+                    .account
+                    .channel()
+                    .and_then(|c| engine.inner.registry.get(c))
+                    .is_none_or(|f| f.queues_sends());
+                let id = item.account.clone();
+                let signed_out = engine
+                    .query(move |s| s.account(&id).ok().flatten())
+                    .await
+                    .is_some_and(|a| matches!(a.state, AccountState::NeedsSignIn(_)));
                 let local = item.local_id.clone();
+                let thread = item.thread.clone();
+                let wait = queues && !signed_out;
+                if !wait {
+                    tracing::warn!(account = %item.account, thread = %thread, local_id = %local, signed_out, "send failed: account not connected");
+                }
                 let _ = engine
-                    .write(move |s| (s.mark_send_failed(&local, "", true), Changes::default()))
+                    .write(move |s| {
+                        let mut ch = Changes::default();
+                        if wait {
+                            return (s.mark_send_failed(&local, "", true), ch);
+                        }
+                        let why = if signed_out {
+                            "Sign in to this account again, then resend."
+                        } else {
+                            "The account wasn't connected. Resend once it is."
+                        };
+                        ch.threads.insert(thread);
+                        (s.mark_send_failed(&local, why, false), ch)
+                    })
                     .await;
                 continue;
             };

@@ -1,0 +1,280 @@
+//! The island on your accounts: turns the backend's snapshots into inbox rows, agent sessions
+//! and the conversation with Shhh, and sends what you type.
+
+use std::collections::HashMap;
+
+use rune::Waker;
+use shhh_core::model::AccountState;
+use shhh_core::{AccountId, Channel, LoginStep, ThreadId};
+
+use super::compose::Person;
+use super::{Agent, Alert, CHAT_CAP, Row, Said, To};
+use crate::live::{Bridge, Cmd, Update};
+use crate::model::{Activity, AccountView, Convo, Msg};
+
+/// The most inbox rows or agent sessions kept from a snapshot.
+const KEEP: usize = 20;
+/// The most people the `@` list draws from.
+const PEOPLE: usize = 40;
+
+/// Which unread conversations the inbox has shown, so a newer message can drop the island.
+enum Seen {
+    /// No snapshot yet: the first one fills the inbox without any arrivals.
+    Nothing,
+    /// Each unread conversation in the last snapshot, with its last activity.
+    Unread(HashMap<ThreadId, u64>),
+}
+
+/// Your conversation with Shhh: an AI chat on the first AI account.
+enum Chat {
+    /// Nothing sent yet: the first message starts a chat.
+    Fresh,
+    /// The chat is being made; what you send meanwhile waits for it.
+    Starting { queued: Vec<String> },
+    /// The chat exists and its messages fill the Shhh drawer.
+    Open(ThreadId),
+}
+
+pub struct Feed {
+    bridge: Bridge,
+    /// The AI account new chats start on, once one is signed in.
+    ai: Option<AccountId>,
+    chat: Chat,
+    seen: Seen,
+}
+
+/// What came in since the last poll.
+#[derive(Default)]
+pub struct Got {
+    pub changed: bool,
+    /// Another launch of Shhh asked to be shown.
+    pub show: bool,
+    /// Lines from Shhh itself (errors) for the Shhh drawer.
+    pub notes: Vec<String>,
+    /// Something new is waiting in the inbox.
+    pub arrived: bool,
+    /// The sign-in's next steps.
+    pub login: Vec<LoginStep>,
+    /// An AI draft for a reply to this conversation.
+    pub draft: Option<(ThreadId, String)>,
+    pub inbox: Option<Vec<Row>>,
+    pub people: Option<Vec<Person>>,
+    pub alerts: Option<Vec<Alert>>,
+    pub agents: Option<Vec<Agent>>,
+    pub chat: Option<Vec<Said>>,
+}
+
+impl Feed {
+    pub fn start() -> Feed {
+        Feed { bridge: Bridge::start(), ai: None, chat: Chat::Fresh, seen: Seen::Nothing }
+    }
+
+    pub fn cmd(&self, cmd: Cmd) {
+        self.bridge.send(cmd);
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        self.bridge.set_waker(waker);
+    }
+
+    /// Sends `text`. Returns a line for the Shhh drawer when it couldn't go anywhere.
+    pub fn send(&mut self, to: &To, text: String) -> Option<&'static str> {
+        match to {
+            To::Person { thread: Some(thread), .. } => {
+                self.bridge.send(Cmd::Send(thread.clone(), text, Vec::new()));
+                self.bridge.send(Cmd::Read(thread.clone()));
+                None
+            }
+            To::Person { thread: None, .. } => Some("That conversation isn't on this Mac any more."),
+            To::Shhh => {
+                let Some(ai) = self.ai.clone() else {
+                    return Some("Add an AI account first: run `shhh-cli add claude` (or openai, gemini).");
+                };
+                match &mut self.chat {
+                    Chat::Fresh => {
+                        self.bridge.send(Cmd::NewChat(ai, text));
+                        self.chat = Chat::Starting { queued: Vec::new() };
+                    }
+                    Chat::Starting { queued } => queued.push(text),
+                    Chat::Open(thread) => self.bridge.send(Cmd::Send(thread.clone(), text, Vec::new())),
+                }
+                None
+            }
+        }
+    }
+
+    pub fn drain(&mut self) -> Got {
+        let mut got = Got::default();
+        for update in self.bridge.drain() {
+            match update {
+                Update::Data { accounts, convos } => {
+                    self.ai = first_ai(&accounts);
+                    let rows = inbox(&convos);
+                    got.arrived |= self.arrived(&rows, &convos);
+                    got.inbox = Some(rows);
+                    got.agents = Some(agents(&convos));
+                    got.people = Some(people(&convos));
+                    got.alerts = Some(alerts(&accounts));
+                    got.changed = true;
+                }
+                Update::Started(thread) => {
+                    if let Chat::Starting { queued } = std::mem::replace(&mut self.chat, Chat::Open(thread.clone())) {
+                        for text in queued {
+                            self.bridge.send(Cmd::Send(thread.clone(), text, Vec::new()));
+                        }
+                    }
+                    self.bridge.send(Cmd::Open(thread, true));
+                }
+                Update::Moved { from, to } => {
+                    if matches!(&self.chat, Chat::Open(t) if *t == from) {
+                        self.chat = Chat::Open(to);
+                    }
+                }
+                Update::Messages { thread, msgs } => {
+                    if matches!(&self.chat, Chat::Open(t) if *t == thread) {
+                        got.chat = Some(said(&msgs));
+                        got.changed = true;
+                    }
+                }
+                Update::Show => got.show = true,
+                Update::Login(step) => got.login.push(step),
+                Update::Draft { thread, result } => match result {
+                    Ok(draft) => got.draft = Some((thread, draft)),
+                    Err(e) => got.notes.push(plain(&e)),
+                },
+                Update::CatchUp(result) => got.notes.push(result.unwrap_or_else(|e| plain(&e))),
+                Update::Error(e) => got.notes.push(e),
+                _ => {}
+            }
+        }
+        got
+    }
+}
+
+impl Feed {
+    /// Whether an unread conversation is new, or has news, since the last snapshot.
+    fn arrived(&mut self, rows: &[Row], convos: &[Convo]) -> bool {
+        let unread: HashMap<ThreadId, u64> = convos
+            .iter()
+            .filter(|c| rows.iter().any(|r| r.thread.as_ref() == Some(&c.id)))
+            .map(|c| (c.id.clone(), c.last_activity))
+            .collect();
+        let new = match &self.seen {
+            Seen::Nothing => false,
+            Seen::Unread(before) => unread.iter().any(|(id, at)| before.get(id).is_none_or(|b| at > b)),
+        };
+        self.seen = Seen::Unread(unread);
+        new
+    }
+}
+
+fn plain(raw: &str) -> String {
+    crate::plain::plain(None, raw, crate::plain::Context::App)
+}
+
+/// Accounts that need you to sign in again.
+fn alerts(accounts: &[AccountView]) -> Vec<Alert> {
+    accounts
+        .iter()
+        .filter_map(|a| {
+            let AccountState::NeedsSignIn(why) = &a.state else { return None };
+            let spec = crate::connectors::by_account(&a.id);
+            let name = if a.label.is_empty() { spec.map_or("An account", |s| s.name).to_owned() } else { a.label.clone() };
+            Some(Alert {
+                brand: crate::ui::icons::Brand::of(a.channel, a.id.as_str()),
+                why: crate::plain::plain(spec.map(|s| s.name), why, crate::plain::Context::Account),
+                name,
+                spec,
+            })
+        })
+        .collect()
+}
+
+/// Everyone you've talked to lately, for the `@` list.
+fn people(convos: &[Convo]) -> Vec<Person> {
+    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived && c.agent.is_none()).collect();
+    list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+    list.into_iter()
+        .take(PEOPLE)
+        .map(|c| Person {
+            brand: c.brand(),
+            name: c.title.clone(),
+            sub: if c.subtitle.is_empty() { c.brand().name().to_owned() } else { c.subtitle.clone() },
+            thread: Some(c.id.clone()),
+        })
+        .collect()
+}
+
+fn first_ai(accounts: &[AccountView]) -> Option<AccountId> {
+    accounts
+        .iter()
+        .find(|a| a.channel == Channel::Ai && crate::model::chat_name(&a.id).is_some())
+        .map(|a| a.id.clone())
+}
+
+fn newest_first(convos: &[Convo], keep: impl Fn(&Convo) -> bool) -> Vec<&Convo> {
+    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived && keep(c)).collect();
+    list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+    list.truncate(KEEP);
+    list
+}
+
+/// Unread conversations whose last word wasn't yours, newest first.
+fn inbox(convos: &[Convo]) -> Vec<Row> {
+    let now = shhh_core::now_unix();
+    newest_first(convos, |c| {
+        c.unread > 0 && !c.muted && !c.preview_from_me && c.channel != Channel::Ai && c.agent.is_none()
+    })
+    .into_iter()
+    .map(|c| {
+        let text = if c.preview.trim().is_empty() { c.subject.as_str() } else { c.preview.as_str() };
+        let body = if c.preview_who.is_empty() { text.to_owned() } else { format!("{}: {text}", c.preview_who) };
+        Row {
+            brand: c.brand(),
+            title: c.title.clone(),
+            body,
+            time: crate::ui::time::age(c.last_activity, now),
+            thread: Some(c.id.clone()),
+        }
+    })
+    .collect()
+}
+
+/// Coding agents' sessions (Claude Code, Codex), newest first.
+fn agents(convos: &[Convo]) -> Vec<Agent> {
+    newest_first(convos, |c| c.agent.is_some())
+        .into_iter()
+        .filter_map(|c| {
+            let activity = c.agent?;
+            let task = c.subtitle.strip_suffix(activity.label()).map_or(c.subtitle.as_str(), |t| t.trim_end_matches(" · "));
+            Some(Agent {
+                brand: c.brand(),
+                name: c.title.clone(),
+                task: task.to_owned(),
+                status: status(activity).to_owned(),
+                busy: activity == Activity::Working,
+            })
+        })
+        .collect()
+}
+
+fn status(activity: Activity) -> &'static str {
+    match activity {
+        Activity::Working => "Working",
+        Activity::Waiting => "Waiting for you",
+        Activity::Idle => "Idle",
+    }
+}
+
+/// The chat's newest messages with text, as lines in the Shhh drawer.
+fn said(msgs: &[Msg]) -> Vec<Said> {
+    let mut lines: Vec<Said> = msgs
+        .iter()
+        .rev()
+        .filter(|m| !m.text.trim().is_empty())
+        .take(CHAT_CAP)
+        .map(|m| Said { mine: m.from_me, text: m.text.trim().to_owned() })
+        .collect();
+    lines.reverse();
+    lines
+}

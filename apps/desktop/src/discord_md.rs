@@ -1,4 +1,4 @@
-//! Discord's message markup, parsed into blocks of styled runs. Rune-free: `ui::discord` draws it.
+//! Discord's message markup, parsed into blocks of styled runs. Rune-free.
 //!
 //! Covers what people actually type: **bold**, *italic*, __underline__, ~~strike~~, ||spoilers||,
 //! `code`, fenced code blocks, > quotes and >>> quotes, # headings, -# subtext, lists, masked

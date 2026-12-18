@@ -1,10 +1,10 @@
-//! Shhh: a floating composer and drawers over every way you communicate, backed by the
-//! local sync engine and Seven Years UI components in `ui`.
+//! Shhh: a composer and drawers that grow out of the MacBook notch (`notch`), over every way
+//! you communicate, backed by the local sync engine.
 //!
 //! `cargo run -p shhh-app` opens Shhh on your real accounts (the backend in `live`).
 //! `cargo run -p shhh-app -- --demo` opens it on sample data instead.
-//! `cargo run -p shhh-app -- --snap target/mini.png --scene message --theme dark` renders one
-//! state headless; `--list-scenes` names the scenes.
+//! `cargo run -p shhh-app -- --snap target/notch.png --scene inbox` renders one state
+//! headless; `--list-scenes` names the scenes.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,6 @@ pub mod discord_md;
 pub mod live;
 pub mod logs;
 pub mod mcp;
-pub mod mini;
 pub mod model;
 pub mod notch;
 pub mod ops;

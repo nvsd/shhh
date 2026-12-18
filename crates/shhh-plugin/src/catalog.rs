@@ -4,7 +4,8 @@
 //! launch commands from the ACP registry (<https://agentclientprotocol.com/get-started/registry>)
 //! and Antigravity's own docs (<https://antigravity.google/docs/cli/acp>). Discord, Google
 //! Messages and Gmail are the Rust connectors already in this workspace (`shhh-discord`,
-//! `shhh-gm`, `shhh-gmail`).
+//! `shhh-gm`, `shhh-gmail`). A connector that ships its own `plugin.json` is read from there
+//! ([`bundled`]), so the catalog and the connector share one manifest.
 
 use crate::contract::ContractVersion;
 use crate::contribute::{Command, Contributions, Drawer, Target, VoiceIntent};
@@ -39,25 +40,9 @@ pub fn official() -> Vec<Manifest> {
             Contributions::default(),
         ),
         // Communications
-        plugin(
-            "discord",
-            "Discord",
-            "Read and send Discord DMs and group DMs.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("discord"),
-            inbox("Discord", "discord"),
-        ),
+        bundled(include_str!("../../shhh-discord/plugin.json")),
         bundled(include_str!("../../shhh-gm/plugin.json")),
-        plugin(
-            "gmail",
-            "Gmail",
-            "Read, search and reply to mail in any number of Gmail accounts.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("gmail"),
-            inbox("Gmail", "gmail"),
-        ),
+        bundled(include_str!("../../shhh-gmail/plugin.json")),
         // Coding
         plugin(
             "antigravity",
@@ -143,32 +128,6 @@ fn voice(phrases: &[&str], run: Target) -> VoiceIntent {
     VoiceIntent {
         phrases: phrases.iter().map(|&p| p.into()).collect(),
         run,
-    }
-}
-
-/// A messaging plugin: its inbox drawer, a command and `/` word that open it, and the voice
-/// phrases that do the same. Sending goes through the connector's tools, which it lists at
-/// runtime.
-fn inbox(name: &str, word: &str) -> Contributions {
-    let slash: String = word.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    Contributions {
-        drawers: Box::new([Drawer {
-            id: id("inbox"),
-            title: name.into(),
-            icon: None,
-        }]),
-        commands: Box::new([Command {
-            id: id("open"),
-            title: format!("Open {name}").into(),
-            keys: None,
-            slash: Some(slash.into()),
-            opens: Some(id("inbox")),
-        }]),
-        tools: Box::new([]),
-        voice: Box::new([voice(
-            &[&format!("open {word}"), &format!("check my {word}")],
-            Target::Command(id("open")),
-        )]),
     }
 }
 

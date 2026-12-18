@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 shhh-core.workspace = true
+shhh-plugin.workspace = true
 shhh-sync.workspace = true
 ammonia = "4"
 html5ever = "0.40"

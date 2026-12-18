@@ -13,7 +13,7 @@
 //! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
 //! shhh-cli sandbox say <thread> <text…>
-//! shhh-cli tool <plugin> <tool> [json]   run a built-in plugin's tool
+//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (gmail, google-messages)
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
 //! ```
 //!
@@ -38,7 +38,7 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  tool <plugin> <tool> [json input]   run a built-in plugin's tool (google-messages)
+  tool <plugin> <tool> [json]   run a built-in plugin's tool (gmail, google-messages)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -168,7 +168,6 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
     match cmd {
         "mcp" => return mcp::serve(Ops::new(o.engine.clone())).await,
         "sync" => return sync(o, args.first().and_then(|s| s.parse().ok()), json).await,
-        "tool" => return tool(o, &args).await,
         _ => {}
     }
     let mark = take_flag(&mut args, "--mark-read");
@@ -202,6 +201,7 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
         }
         "summarise" | "summarize" => o.summarise(&arg(0, "thread")?, None).await?,
         "chat" => o.chat(&arg(0, "AI")?, &rest(1), Duration::from_secs(120)).await?,
+        "tool" => tool(o, &arg(0, "plugin")?, &arg(1, "tool")?, args.get(2).map(String::as_str)).await?,
         "sandbox" if args.first().map(String::as_str) == Some("say") => o.sandbox_say(&arg(1, "thread")?, &rest(2), None).await?,
         _ => return Err(USAGE.into()),
     };
@@ -213,23 +213,18 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
     Ok(())
 }
 
-/// Runs one tool of a built-in plugin, the way the assistant would, and prints its answer.
-async fn tool(o: &Ops, args: &[String]) -> Result<(), String> {
-    let [plugin, name, input @ ..] = args else {
-        return Err("tool: which plugin and tool?".into());
+/// Runs one tool of a built-in plugin, the way the assistant would call it.
+async fn tool(o: &Ops, plugin: &str, name: &str, input: Option<&str>) -> Result<Value, String> {
+    let input: Value = match input {
+        Some(text) => serde_json::from_str(text).map_err(|e| format!("tool input: {e}"))?,
+        None => json!({}),
     };
-    let input = input.join(" ");
-    let input: Value = if input.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&input).map_err(|e| format!("tool: input isn't JSON: {e}"))?
-    };
-    let out = match plugin.as_str() {
+    let raw = match plugin {
+        "gmail" => shhh_gmail::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
-        _ => return Err(format!("tool: no built-in plugin {plugin:?} has tools")),
+        _ => return Err(format!("no built-in plugin {plugin:?} has tools here")),
     };
-    println!("{}", out.get());
-    Ok(())
+    serde_json::from_str(raw.get()).map_err(|e| e.to_string())
 }
 
 async fn add(o: &Ops, network: &str, json: bool) -> Result<(), String> {

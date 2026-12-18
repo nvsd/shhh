@@ -1542,7 +1542,7 @@ pub fn app_spec() -> AppSpec<Mini> {
 }
 
 /// Rune's own headless flags: with one of these, `--mini` renders instead of floating.
-const HEADLESS: [&str; 12] = [
+pub(crate) const HEADLESS: [&str; 12] = [
     "--snap", "--tree", "--trace", "--script", "--frames", "--strip", "--video", "--duration",
     "--until-idle", "--first-pixels", "--list-scenes", "--list-windows",
 ];

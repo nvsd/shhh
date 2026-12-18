@@ -18,6 +18,7 @@ pub mod logs;
 pub mod mcp;
 pub mod mini;
 pub mod model;
+pub mod notch;
 pub mod ops;
 pub mod plain;
 pub mod presence;

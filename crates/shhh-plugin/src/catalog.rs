@@ -6,11 +6,12 @@
 //! Messages and Gmail are the Rust connectors already in this workspace (`shhh-discord`,
 //! `shhh-gm`, `shhh-gmail`).
 
-use crate::manifest::{Category, Manifest, Permission, PluginId, Publisher, Runtime, Stage};
+use crate::contract::ContractVersion;
+use crate::contribute::{Command, Contributions, Drawer, Target, VoiceIntent};
+use crate::manifest::{Category, Manifest, PluginId, Publisher, Runtime, Stage};
 
 /// Every official plugin, in the order the catalog shows them.
 pub fn official() -> Vec<Manifest> {
-    use Permission::*;
     vec![
         // Control
         plugin(
@@ -20,7 +21,13 @@ pub fn official() -> Vec<Manifest> {
             Category::Control,
             Stage::Preview,
             mcp("npx", &["-y", "chrome-devtools-mcp@latest"]),
-            &[Browser, Network],
+            Contributions {
+                voice: Box::new([voice(
+                    &["open {url} in chrome", "go to {url}"],
+                    Target::Tool("navigate_page".into()),
+                )]),
+                ..Contributions::default()
+            },
         ),
         plugin(
             "computer",
@@ -29,7 +36,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Control,
             Stage::Planned,
             builtin("computer"),
-            &[Screen, Accessibility, Files],
+            Contributions::default(),
         ),
         // Communications
         plugin(
@@ -39,7 +46,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Communications,
             Stage::Preview,
             builtin("discord"),
-            &[Messages, Network],
+            inbox("Discord", "discord"),
         ),
         plugin(
             "google-messages",
@@ -48,7 +55,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Communications,
             Stage::Preview,
             builtin("google-messages"),
-            &[Messages, Network],
+            inbox("Google Messages", "texts"),
         ),
         plugin(
             "gmail",
@@ -57,7 +64,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Communications,
             Stage::Preview,
             builtin("gmail"),
-            &[Messages, Network],
+            inbox("Gmail", "gmail"),
         ),
         // Coding
         plugin(
@@ -67,7 +74,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Coding,
             Stage::Preview,
             acp("agy", &["acp"]),
-            &[Files, Network],
+            agent("Antigravity"),
         ),
         plugin(
             "codex",
@@ -76,7 +83,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Coding,
             Stage::Preview,
             acp("npx", &["-y", "@agentclientprotocol/codex-acp"]),
-            &[Files, Network],
+            agent("Codex"),
         ),
         plugin(
             "claude-code",
@@ -85,7 +92,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Coding,
             Stage::Preview,
             acp("npx", &["-y", "@agentclientprotocol/claude-agent-acp"]),
-            &[Files, Network],
+            agent("Claude Code"),
         ),
         plugin(
             "opencode",
@@ -94,7 +101,7 @@ pub fn official() -> Vec<Manifest> {
             Category::Coding,
             Stage::Preview,
             acp("opencode", &["acp"]),
-            &[Files, Network],
+            agent("OpenCode"),
         ),
     ]
 }
@@ -113,9 +120,10 @@ fn plugin(
     category: Category,
     stage: Stage,
     runtime: Runtime,
-    permissions: &[Permission],
+    contributes: Contributions,
 ) -> Manifest {
     Manifest {
+        contract: ContractVersion::CURRENT,
         // Official ids are literals above; a bad one is a typo caught on first run.
         id: PluginId::new(id).expect("official plugin id"),
         name: name.into(),
@@ -125,7 +133,76 @@ fn plugin(
         publisher: Publisher::Official,
         stage,
         runtime,
-        permissions: permissions.into(),
+        contributes,
+    }
+}
+
+fn id(text: &str) -> PluginId {
+    PluginId::new(text).expect("official contribution id")
+}
+
+fn voice(phrases: &[&str], run: Target) -> VoiceIntent {
+    VoiceIntent {
+        phrases: phrases.iter().map(|&p| p.into()).collect(),
+        run,
+    }
+}
+
+/// A messaging plugin: its inbox drawer, a command and `/` word that open it, and the voice
+/// phrases that do the same. Sending goes through the connector's tools, which it lists at
+/// runtime.
+fn inbox(name: &str, word: &str) -> Contributions {
+    let slash: String = word.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    Contributions {
+        drawers: Box::new([Drawer {
+            id: id("inbox"),
+            title: name.into(),
+            icon: None,
+        }]),
+        commands: Box::new([Command {
+            id: id("open"),
+            title: format!("Open {name}").into(),
+            keys: None,
+            slash: Some(slash.into()),
+            opens: Some(id("inbox")),
+        }]),
+        tools: Box::new([]),
+        voice: Box::new([voice(
+            &[&format!("open {word}"), &format!("check my {word}")],
+            Target::Command(id("open")),
+        )]),
+    }
+}
+
+/// A coding agent: a session drawer, a command that starts one, and voice phrases that hand
+/// the rest of what was said to the agent as a prompt.
+fn agent(name: &str) -> Contributions {
+    let lower = name.to_ascii_lowercase();
+    let slash: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    Contributions {
+        drawers: Box::new([Drawer {
+            id: id("session"),
+            title: name.into(),
+            icon: None,
+        }]),
+        commands: Box::new([Command {
+            id: id("new"),
+            title: format!("New {name} session").into(),
+            keys: None,
+            slash: Some(slash.into()),
+            opens: Some(id("session")),
+        }]),
+        tools: Box::new([]),
+        voice: Box::new([voice(
+            &[
+                &format!("ask {lower} to {{task}}"),
+                &format!("have {lower} {{task}}"),
+            ],
+            Target::Agent,
+        )]),
     }
 }
 

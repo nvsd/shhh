@@ -4,6 +4,7 @@ members = [
     "apps/desktop",
     "crates/shhh-core",
     "crates/shhh-plugin",
+    "crates/shhh-plugin-script",
     "crates/shhh-store",
     "crates/shhh-index",
     "crates/shhh-vault",
@@ -107,6 +108,7 @@ url = "2"
 # Shhh workspace crates and dependencies
 shhh-core = { path = "crates/shhh-core" }
 shhh-plugin = { path = "crates/shhh-plugin" }
+shhh-plugin-script = { path = "crates/shhh-plugin-script" }
 shhh-store = { path = "crates/shhh-store", default-features = false }
 shhh-index = { path = "crates/shhh-index" }
 shhh-vault = { path = "crates/shhh-vault" }

@@ -25,8 +25,11 @@ use tokio::sync::Mutex;
 
 pub const ACCOUNT_WHO: &str = "antigravity-remote";
 const REMOTE_URL: &str = "https://antigravity.google.com/remote";
-/// Public Google web client API key embedded in `antigravity.google.com`'s `boq-jetski` bundle.
-const BOQ_API_KEY: &str = "AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU";
+/// Overrides the web API key that the page scripts otherwise read from `antigravity.google.com`.
+const API_KEY_ENV: &str = "SHHH_ANTIGRAVITY_API_KEY";
+const API_KEY_MISSING: &str = "Antigravity Remote couldn't find the Antigravity web API key on \
+     antigravity.google.com. Set SHHH_ANTIGRAVITY_API_KEY to the key the page uses, then reconnect.";
+const SESSION_EXPIRED: &str = "Antigravity Remote session expired — sign in again";
 const POLL_INTERVAL: Duration = Duration::from_secs(6);
 const MAX_THREADS: usize = 40;
 const INITIAL_STEP_WINDOW: usize = 120;
@@ -57,11 +60,14 @@ impl Login for AntigravityRemoteLogin {
                 LoginStep::WebSignIn {
                     url: REMOTE_URL.into(),
                     cookies: Vec::new(),
-                    extract_js: Some(SIGN_IN_JS.to_owned()),
+                    extract_js: Some(sign_in_js()),
                     local_storage: Vec::new(),
                     visible: true,
                 }
             }
+            Some(LoginInput::Cookies(map)) if flag(&map, "api_key_missing") => LoginStep::Failed {
+                reason: API_KEY_MISSING.into(),
+            },
             Some(LoginInput::Cookies(map)) => {
                 let profile = map
                     .get("__shhh_profile")
@@ -159,12 +165,8 @@ impl AntigravityRemoteConnector {
     }
 
     async fn resolve_instance(&self, reload: bool) -> Result<String, ConnectorError> {
-        let map = self.run_js(LIST_INSTANCES_JS, reload).await?;
-        if map.get("needs_sign_in").map(String::as_str) == Some("1") {
-            return Err(ConnectorError::NeedsSignIn(
-                "Antigravity Remote session expired — sign in again".into(),
-            ));
-        }
+        let map = self.run_js(&list_instances_js(), reload).await?;
+        page_status(&map)?;
         if let Some(err) = map.get("error").filter(|s| !s.is_empty()) {
             return Err(ConnectorError::Transient(err.clone()));
         }
@@ -189,12 +191,7 @@ impl AntigravityRemoteConnector {
         let synced_snapshot: HashMap<String, (usize, String)> = self.synced.lock().await.clone();
         let js = build_poll_js(&instance_id, &synced_snapshot);
         let map = self.run_js(&js, false).await?;
-
-        if map.get("needs_sign_in").map(String::as_str) == Some("1") {
-            return Err(ConnectorError::NeedsSignIn(
-                "Antigravity Remote session expired — sign in again".into(),
-            ));
-        }
+        page_status(&map)?;
         if let Some(err) = map.get("error").filter(|s| !s.is_empty()) {
             // If instance went offline or changed, re-resolve on next pass.
             if err.contains("404") || err.contains("NOT_FOUND") || err.contains("UNAVAILABLE") {
@@ -331,11 +328,7 @@ impl Connector for AntigravityRemoteConnector {
 
         let js = build_send_js(&instance_id, &cascade_id, &text);
         let map = self.run_js(&js, false).await?;
-        if map.get("needs_sign_in").map(String::as_str) == Some("1") {
-            return Err(ConnectorError::NeedsSignIn(
-                "Antigravity Remote session expired — sign in again".into(),
-            ));
-        }
+        page_status(&map)?;
         if let Some(err) = map.get("error").filter(|s| !s.is_empty()) {
             return Err(ConnectorError::Transient(format!("Antigravity Remote send failed: {err}")));
         }
@@ -435,9 +428,89 @@ fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     u64::try_from(secs).ok()
 }
 
-/// JS helper snippet shared by all RPC scripts running inside `antigravity.google.com`.
-const RPC_PRELUDE: &str = r#"
-const API_KEY = "AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU";
+fn flag(map: &BTreeMap<String, String>, key: &str) -> bool {
+    map.get(key).map(String::as_str) == Some("1")
+}
+
+/// Maps the page scripts' `api_key_missing` and `needs_sign_in` signals to errors.
+fn page_status(map: &BTreeMap<String, String>) -> Result<(), ConnectorError> {
+    if flag(map, "api_key_missing") {
+        return Err(ConnectorError::Fatal(API_KEY_MISSING.into()));
+    }
+    if flag(map, "needs_sign_in") {
+        return Err(ConnectorError::NeedsSignIn(SESSION_EXPIRED.into()));
+    }
+    Ok(())
+}
+
+/// The `SHHH_ANTIGRAVITY_API_KEY` override, if set.
+#[allow(clippy::disallowed_methods)] // the connector's only process-env read
+fn api_key_override() -> Option<String> {
+    std::env::var(API_KEY_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// JS prelude shared by every script that runs inside `antigravity.google.com`.
+///
+/// It sets `API_KEY`, the one value every RPC sends as `X-Goog-Api-Key`: the
+/// `SHHH_ANTIGRAVITY_API_KEY` override, else the key the page itself loaded. When
+/// neither is found the script returns `{ api_key_missing: "1" }`.
+fn rpc_prelude() -> String {
+    let override_json =
+        serde_json::to_string(&api_key_override()).unwrap_or_else(|_| "null".into());
+    format!("const API_KEY_OVERRIDE = {override_json};\n{API_KEY_JS}{RPC_JS}")
+}
+
+/// Resolves `API_KEY` at runtime. The page's `boq-jetski` bundle assigns the
+/// key to an object in its `default_*` module namespace; failing that, look in
+/// `WIZ_global_data`, then refetch the page's own `boq-` bundles (gstatic allows
+/// this origin) and read the key out of the source. The result is cached on `window`.
+const API_KEY_JS: &str = r#"
+async function resolveApiKey() {
+  if (API_KEY_OVERRIDE) return API_KEY_OVERRIDE;
+  if (window.__shhhAgyApiKey) return window.__shhhAgyApiKey;
+  const isKey = v => typeof v === "string" && /^AIza[0-9A-Za-z_-]{35}$/.test(v);
+  let key = "";
+  for (const name of Object.keys(window)) {
+    if (key) break;
+    if (!name.startsWith("default_")) continue;
+    let ns = null;
+    try { ns = window[name]; } catch {}
+    if (!ns || typeof ns !== "object") continue;
+    for (const v of Object.values(ns)) {
+      try {
+        if (v && isKey(v.API_KEY)) { key = v.API_KEY; break; }
+      } catch {}
+    }
+  }
+  if (!key) {
+    const wiz = window.WIZ_global_data || {};
+    for (const v of Object.values(wiz)) {
+      if (isKey(v)) { key = v; break; }
+    }
+  }
+  if (!key) {
+    const srcs = Array.from(document.scripts, s => s.src).filter(s => /\/_\/mss\/boq-/.test(s));
+    for (const src of srcs) {
+      try {
+        const res = await fetch(src, { credentials: "omit" });
+        if (!res.ok) continue;
+        const m = (await res.text()).match(/(?:API_KEY\s*=|apiKey\s*:)\s*["'](AIza[0-9A-Za-z_-]{35})["']/);
+        if (m) { key = m[1]; break; }
+      } catch {}
+    }
+  }
+  if (key) window.__shhhAgyApiKey = key;
+  return key;
+}
+const API_KEY = await resolveApiKey();
+if (!API_KEY) return { api_key_missing: "1" };
+"#;
+
+/// RPC helpers shared by every script that runs inside `antigravity.google.com`.
+const RPC_JS: &str = r#"
 async function sapisidAuth() {
   const m = document.cookie.match(/(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)/);
   if (!m) return null;
@@ -502,86 +575,59 @@ function pickInstance(listText) {
 }
 "#;
 
-const SIGN_IN_JS: &str = r#"(async () => {
-  if (location.hostname !== "antigravity.google.com") {
-    return await new Promise(() => {});
-  }
+fn sign_in_js() -> String {
+    let prelude = rpc_prelude();
+    format!(
+        r#"(async () => {{
+  if (location.hostname !== "antigravity.google.com") {{
+    return await new Promise(() => {{}});
+  }}
   await new Promise(r => setTimeout(r, 1500));
-  const wiz = window.WIZ_global_data || {};
+  const wiz = window.WIZ_global_data || {{}};
   const email = String(wiz.oPEP7c || wiz.S06Grb || "");
-  if (!email) {
-    return await new Promise(() => {});
-  }
-  const API_KEY = "AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU";
+  if (!email) {{
+    return await new Promise(() => {{}});
+  }}
+  {prelude}
   let instance_id = "";
   let instance_name = "";
-  try {
-    const m = document.cookie.match(/(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)/);
-    if (m) {
-      const ts = Math.floor(Date.now() / 1000);
-      const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${ts} ${m[1]} https://antigravity.google.com`));
-      const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
-      const res = await fetch("https://antigravity.google.com/$rpc/devtools_jetski_boq_api_proto.ApiService/ListInstances", {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json+protobuf",
-          "X-Goog-Api-Key": API_KEY,
-          "X-Goog-AuthUser": "0",
-          "Authorization": `SAPISIDHASH ${ts}_${hex}`
-        },
-        body: "[]"
-      });
-      if (res.status === 200) {
-        const arr = JSON.parse(await res.text());
-        const items = (arr && arr[0]) || [];
-        const online = items.filter(it => it && it[2] === 1);
-        const chosen = online[0] || items[0];
-        if (chosen) {
-          instance_id = String(chosen[0] || "");
-          instance_name = String((chosen[1] && chosen[1][0]) || "");
-        }
-      }
-    }
-  } catch {}
-  return { email, instance_id, instance_name };
-})()"#;
+  try {{
+    const r = await boqRpc("ListInstances", []);
+    const chosen = r.status === 200 ? pickInstance(r.text) : null;
+    if (chosen) {{
+      instance_id = chosen.id;
+      instance_name = chosen.name;
+    }}
+  }} catch {{}}
+  return {{ email, instance_id, instance_name }};
+}})()"#
+    )
+}
 
-const LIST_INSTANCES_JS: &str = r#"(async () => {
-  if (location.hostname !== "antigravity.google.com") {
-    return { needs_sign_in: "1" };
-  }
-  const API_KEY = "AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU";
-  const m = document.cookie.match(/(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)/);
-  if (!m) return { needs_sign_in: "1" };
-  const ts = Math.floor(Date.now() / 1000);
-  const buf = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${ts} ${m[1]} https://antigravity.google.com`));
-  const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
-  const res = await fetch("https://antigravity.google.com/$rpc/devtools_jetski_boq_api_proto.ApiService/ListInstances", {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json+protobuf",
-      "X-Goog-Api-Key": API_KEY,
-      "X-Goog-AuthUser": "0",
-      "Authorization": `SAPISIDHASH ${ts}_${hex}`
-    },
-    body: "[]"
-  });
-  if (res.status === 401 || res.status === 403) return { needs_sign_in: "1" };
-  const txt = await res.text();
-  if (res.status !== 200) return { error: `ListInstances HTTP ${res.status}: ${txt.slice(0, 200)}` };
-  try {
-    const arr = JSON.parse(txt);
+fn list_instances_js() -> String {
+    let prelude = rpc_prelude();
+    format!(
+        r#"(async () => {{
+  if (location.hostname !== "antigravity.google.com") {{
+    return {{ needs_sign_in: "1" }};
+  }}
+  {prelude}
+  const res = await boqRpc("ListInstances", []);
+  if (res.status === 401 || res.status === 403) return {{ needs_sign_in: "1" }};
+  if (res.status !== 200) return {{ error: `ListInstances HTTP ${{res.status}}: ${{res.text.slice(0, 200)}}` }};
+  try {{
+    const arr = JSON.parse(res.text);
     const items = (arr && arr[0]) || [];
     const online = items.filter(it => it && it[2] === 1);
     const chosen = online[0] || items[0];
-    if (!chosen) return { error: "no Antigravity instances" };
-    return { instance_id: String(chosen[0] || ""), instance_name: String((chosen[1] && chosen[1][0]) || "") };
-  } catch (e) {
-    return { error: String(e) };
-  }
-})()"#;
+    if (!chosen) return {{ error: "no Antigravity instances" }};
+    return {{ instance_id: String(chosen[0] || ""), instance_name: String((chosen[1] && chosen[1][0]) || "") }};
+  }} catch (e) {{
+    return {{ error: String(e) }};
+  }}
+}})()"#
+    )
+}
 
 fn build_poll_js(instance_id: &str, synced: &HashMap<String, (usize, String)>) -> String {
     let inst_json = serde_json::to_string(instance_id).unwrap_or_else(|_| "\"\"".into());
@@ -591,12 +637,13 @@ fn build_poll_js(instance_id: &str, synced: &HashMap<String, (usize, String)>) -
         .collect();
     let synced_json = serde_json::to_string(&synced_map).unwrap_or_else(|_| "{}".into());
 
+    let prelude = rpc_prelude();
     format!(
         r#"(async () => {{
   if (location.hostname !== "antigravity.google.com") {{
     return {{ needs_sign_in: "1" }};
   }}
-  {RPC_PRELUDE}
+  {prelude}
   const INSTANCE_ID = {inst_json};
   const SYNCED = {synced_json};
   const MAX_THREADS = {MAX_THREADS};
@@ -695,12 +742,13 @@ fn build_send_js(instance_id: &str, cascade_id: &str, text: &str) -> String {
     let cid_json = serde_json::to_string(cascade_id).unwrap_or_else(|_| "\"\"".into());
     let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
 
+    let prelude = rpc_prelude();
     format!(
         r#"(async () => {{
   if (location.hostname !== "antigravity.google.com") {{
     return {{ needs_sign_in: "1" }};
   }}
-  {RPC_PRELUDE}
+  {prelude}
   const INSTANCE_ID = {inst_json};
   let cascadeId = {cid_json};
   const text = {text_json};

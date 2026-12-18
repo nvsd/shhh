@@ -9,8 +9,6 @@
 //!   changes IDLE doesn't see (sent from another device, read elsewhere).
 //! * **Send**: plain-text replies in-thread through `messages.send`, reply-all, with our own
 //!   Message-ID so the echo replaces the pending message.
-//! * **Plugin**: Gmail is an official Shhh plugin; its manifest is `plugin.json` beside this
-//!   crate, and [`plugin::call`] runs the tools it declares.
 
 #![forbid(unsafe_code)]
 

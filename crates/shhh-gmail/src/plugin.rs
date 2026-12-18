@@ -9,9 +9,11 @@
 //! engine. [`call`] runs the declared tools against that same engine, so a tool call and a tap in
 //! the composer take the same path (the outbox, the store, the network).
 
-use serde::Deserialize;
-use serde_json::{Value, json};
-use shhh_core::model::AccountId;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_json::value::RawValue;
 use shhh_core::{Channel, ThreadId};
 use shhh_plugin::Manifest;
 use shhh_sync::{EngineHandle, InboxQuery};
@@ -31,13 +33,58 @@ pub fn manifest() -> Manifest {
     Manifest::from_json(MANIFEST).expect("shhh-gmail plugin.json")
 }
 
-/// One of the tools `plugin.json` declares, with its input.
+/// Why a tool call failed, in words for the model. Boxed so `Result<Box<RawValue>, ToolError>`
+/// stays 16 bytes.
+#[derive(Debug)]
+pub struct ToolError(Box<ToolErrorText>);
+
+#[derive(Debug)]
+struct ToolErrorText {
+    text: Box<str>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Result<Box<RawValue>, ToolError>>() == 16);
+
+impl ToolError {
+    #[cold]
+    #[inline(never)]
+    fn new(text: impl fmt::Display) -> Self {
+        ToolError(Box::new(ToolErrorText { text: text.to_string().into() }))
+    }
+}
+
+impl fmt::Display for ToolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.text)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+type Out = Result<Box<RawValue>, ToolError>;
+
+/// The tools `plugin.json` declares. Names match its `tools[].name`.
+#[derive(Clone, Copy)]
 enum Tool {
-    ListThreads(ListThreads),
-    ReadThread(ReadThread),
-    Reply(Reply),
-    SendEmail(SendEmail),
-    MarkRead(ThreadOnly),
+    ListThreads,
+    ReadThread,
+    Reply,
+    SendEmail,
+    MarkRead,
+}
+
+impl Tool {
+    fn from_name(name: &str) -> Option<Tool> {
+        Some(match name {
+            "list_threads" => Tool::ListThreads,
+            "read_thread" => Tool::ReadThread,
+            "reply" => Tool::Reply,
+            "send_email" => Tool::SendEmail,
+            "mark_read" => Tool::MarkRead,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,44 +120,60 @@ struct ThreadOnly {
     thread: String,
 }
 
-impl Tool {
-    fn parse(name: &str, input: Value) -> Result<Tool, String> {
-        fn arg<T: for<'de> Deserialize<'de>>(name: &str, input: Value) -> Result<T, String> {
-            serde_json::from_value(input).map_err(|e| format!("{name}: {e}"))
-        }
-        Ok(match name {
-            "list_threads" => Tool::ListThreads(arg(name, input)?),
-            "read_thread" => Tool::ReadThread(arg(name, input)?),
-            "reply" => Tool::Reply(arg(name, input)?),
-            "send_email" => Tool::SendEmail(arg(name, input)?),
-            "mark_read" => Tool::MarkRead(arg(name, input)?),
-            _ => return Err(format!("Gmail has no tool named {name:?}")),
-        })
-    }
+#[derive(Serialize)]
+struct ThreadRow<'a> {
+    thread: &'a str,
+    subject: &'a str,
+    from: &'a str,
+    preview: &'a str,
+    unread: u32,
+    last_activity: u64,
+}
+
+#[derive(Serialize)]
+struct MessageRow<'a> {
+    from: &'a str,
+    sent_at: u64,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct Queued<'a> {
+    queued: &'a str,
+    thread: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Read<'a> {
+    read: &'a str,
 }
 
 /// Runs one of Gmail's tools. `input` is the call's JSON arguments, shaped by the tool's schema
 /// in `plugin.json`; the result is JSON for the model.
-pub async fn call(engine: &EngineHandle, tool: &str, input: Value) -> Result<Value, String> {
-    match Tool::parse(tool, input)? {
-        Tool::ListThreads(a) => list_threads(engine, a).await,
-        Tool::ReadThread(a) => read_thread(engine, a).await,
-        Tool::Reply(a) => {
-            let thread = gmail_thread(&a.thread)?;
-            nonempty(&a.body)?;
-            let id = engine.send(&thread, &a.body, None).await.map_err(|e| e.to_string())?;
-            Ok(json!({ "queued": id.0, "thread": thread.0 }))
-        }
-        Tool::SendEmail(a) => send_email(engine, a).await,
-        Tool::MarkRead(a) => {
-            let thread = gmail_thread(&a.thread)?;
-            engine.mark_read(&thread).await.map_err(|e| e.to_string())?;
-            Ok(json!({ "read": thread.0 }))
-        }
+pub async fn call(engine: &EngineHandle, tool: &str, input: &Value) -> Out {
+    let Some(which) = Tool::from_name(tool) else {
+        return Err(ToolError::new(format_args!("Gmail has no tool named {tool:?}")));
+    };
+    match which {
+        Tool::ListThreads => list_threads(engine, args(tool, input)?).await,
+        Tool::ReadThread => read_thread(engine, args(tool, input)?).await,
+        Tool::Reply => reply(engine, args(tool, input)?).await,
+        Tool::SendEmail => send_email(engine, args(tool, input)?).await,
+        Tool::MarkRead => mark_read(engine, args(tool, input)?).await,
     }
 }
 
-async fn list_threads(engine: &EngineHandle, a: ListThreads) -> Result<Value, String> {
+fn args<'de, T: Deserialize<'de>>(tool: &str, input: &'de Value) -> Result<T, ToolError> {
+    T::deserialize(input).map_err(|e| ToolError::new(format_args!("{tool}: {e}")))
+}
+
+fn out(value: &impl Serialize) -> Out {
+    serde_json::value::to_raw_value(value).map_err(ToolError::new)
+}
+
+async fn list_threads(engine: &EngineHandle, a: ListThreads) -> Out {
     let q = InboxQuery {
         unread_only: a.unread_only,
         archived: Some(false),
@@ -120,82 +183,88 @@ async fn list_threads(engine: &EngineHandle, a: ListThreads) -> Result<Value, St
         limit: limit(a.limit),
         offset: 0,
     };
-    let threads = engine
-        .query(move |s| s.inbox(&q))
-        .await
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = threads
+    let threads = engine.query(move |s| s.inbox(&q)).await.map_err(ToolError::new)?;
+    let rows: Vec<ThreadRow<'_>> = threads
         .iter()
-        .map(|t| {
-            json!({
-                "thread": t.id.0,
-                "subject": t.title,
-                "from": t.sender,
-                "preview": t.preview,
-                "unread": t.unread,
-                "last_activity": t.last_activity,
-            })
+        .map(|t| ThreadRow {
+            thread: t.id.as_str(),
+            subject: &t.title,
+            from: &t.sender,
+            preview: &t.preview,
+            unread: t.unread,
+            last_activity: t.last_activity,
         })
         .collect();
-    Ok(Value::Array(rows))
+    out(&rows)
 }
 
-async fn read_thread(engine: &EngineHandle, a: ReadThread) -> Result<Value, String> {
+async fn read_thread(engine: &EngineHandle, a: ReadThread) -> Out {
     let thread = gmail_thread(&a.thread)?;
     let n = limit(a.limit);
     let messages = engine
         .query(move |s| s.messages(&thread, None, n))
         .await
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<Value> = messages
+        .map_err(ToolError::new)?;
+    let rows: Vec<MessageRow<'_>> = messages
         .iter()
-        .map(|m| {
-            json!({
-                "from": if m.from_me { "me" } else { m.sender_name.as_str() },
-                "sent_at": m.sent_at,
-                "text": m.text,
-            })
+        .map(|m| MessageRow {
+            from: if m.from_me { "me" } else { &m.sender_name },
+            sent_at: m.sent_at,
+            text: &m.text,
         })
         .collect();
-    Ok(Value::Array(rows))
+    out(&rows)
 }
 
-async fn send_email(engine: &EngineHandle, a: SendEmail) -> Result<Value, String> {
+async fn reply(engine: &EngineHandle, a: Reply) -> Out {
+    let thread = gmail_thread(&a.thread)?;
     nonempty(&a.body)?;
-    let to: Vec<String> = a.to.iter().map(|t| t.trim().to_owned()).filter(|t| t.contains('@')).collect();
+    let id = engine.send(&thread, &a.body, None).await.map_err(ToolError::new)?;
+    out(&Queued { queued: &id.0, thread: thread.as_str(), from: None })
+}
+
+async fn send_email(engine: &EngineHandle, a: SendEmail) -> Out {
+    nonempty(&a.body)?;
+    let to: Vec<String> = a
+        .to
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| t.contains('@'))
+        .map(str::to_owned)
+        .collect();
     if to.is_empty() {
-        return Err("send_email needs at least one email address in \"to\"".into());
+        return Err(ToolError::new("send_email needs at least one email address in \"to\""));
     }
-    let accounts = engine.accounts().await.map_err(|e| e.to_string())?;
+    let accounts = engine.accounts().await.map_err(ToolError::new)?;
     let mut gmail = accounts.iter().filter(|acc| acc.channel == Channel::Email);
-    let account = match a.from.as_deref().map(str::trim) {
-        Some(from) if !from.is_empty() => gmail.find(|acc| acc.handle.eq_ignore_ascii_case(from) || acc.id.who().eq_ignore_ascii_case(from)),
-        _ => gmail.next(),
+    let from = a.from.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    let account = match from {
+        Some(f) => gmail.find(|acc| acc.handle.eq_ignore_ascii_case(f) || acc.id.who().eq_ignore_ascii_case(f)),
+        None => gmail.next(),
     }
-    .ok_or("No Gmail account is signed in that matches")?;
-    let thread = engine
-        .start_conversation(&account.id, &to)
-        .await
-        .map_err(|e| e.to_string())?;
-    let id = engine.send(&thread, &a.body, None).await.map_err(|e| e.to_string())?;
-    Ok(json!({ "queued": id.0, "thread": thread.0, "from": account.handle }))
+    .ok_or_else(|| ToolError::new("No signed-in Gmail account matches"))?;
+    let thread = engine.start_conversation(&account.id, &to).await.map_err(ToolError::new)?;
+    let id = engine.send(&thread, &a.body, None).await.map_err(ToolError::new)?;
+    out(&Queued { queued: &id.0, thread: thread.as_str(), from: Some(&account.handle) })
+}
+
+async fn mark_read(engine: &EngineHandle, a: ThreadOnly) -> Out {
+    let thread = gmail_thread(&a.thread)?;
+    engine.mark_read(&thread).await.map_err(ToolError::new)?;
+    out(&Read { read: thread.as_str() })
 }
 
 /// A thread id from the model, checked to belong to a Gmail account.
-fn gmail_thread(id: &str) -> Result<ThreadId, String> {
+fn gmail_thread(id: &str) -> Result<ThreadId, ToolError> {
     let thread = ThreadId(id.trim().to_owned());
     match thread.split() {
-        Some((account, _)) if is_gmail(&account) => Ok(thread),
-        _ => Err(format!("{id:?} is not a Gmail thread id; get one from list_threads")),
+        Some((account, _)) if account.channel() == Some(Channel::Email) => Ok(thread),
+        _ => Err(ToolError::new(format_args!("{id:?} is not a Gmail thread id; get one from list_threads"))),
     }
 }
 
-fn is_gmail(account: &AccountId) -> bool {
-    account.channel() == Some(Channel::Email)
-}
-
-fn nonempty(body: &str) -> Result<(), String> {
-    if body.trim().is_empty() { Err("the message is empty".into()) } else { Ok(()) }
+fn nonempty(body: &str) -> Result<(), ToolError> {
+    if body.trim().is_empty() { Err(ToolError::new("the message is empty")) } else { Ok(()) }
 }
 
 fn limit(asked: Option<u32>) -> u32 {

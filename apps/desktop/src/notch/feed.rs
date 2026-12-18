@@ -121,7 +121,7 @@ fn first_ai(accounts: &[AccountView]) -> Option<AccountId> {
         .map(|a| a.id.clone())
 }
 
-fn newest_first<'a>(convos: &'a [Convo], keep: impl Fn(&Convo) -> bool) -> Vec<&'a Convo> {
+fn newest_first(convos: &[Convo], keep: impl Fn(&Convo) -> bool) -> Vec<&Convo> {
     let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived && keep(c)).collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
     list.truncate(KEEP);

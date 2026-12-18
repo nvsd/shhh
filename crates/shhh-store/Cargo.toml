@@ -1,0 +1,19 @@
+[package]
+name = "shhh-store"
+description = "Shhh's local database: SQLite (SQLCipher) with FTS5 search, migrations, and the event applier."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sqlcipher"]
+# Encrypt the database at rest with a key from the keychain. Off builds plain SQLite (faster to
+# compile, for quick iteration).
+sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
+[dependencies]
+shhh-core.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

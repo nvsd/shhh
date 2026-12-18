@@ -1,0 +1,19 @@
+[package]
+name = "shhh-vault"
+description = "Shhh's zero-knowledge encrypted R2 vault: FastCDC chunking, keyed BLAKE3 packfiles, XChaCha20-Poly1305 AEAD, per-channel personal zstd dictionaries, and Negentropy range-based sync."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = "1"
+chacha20poly1305 = "0.10"
+fastcdc = "3"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,76 +1,24 @@
 [workspace]
 resolver = "3"
 members = [
-    "apps/desktop",
-    "apps/desktop-library",
-    "apps/desktop-thin",
-    "apps/installer",
-    "apps/web",
-    "features/annotations",
-    "features/composer-input",
-    "features/connect",
-    "features/dictation",
-    "features/egg",
-    "features/files",
-    "features/find",
-    "features/history",
-    "features/inbox",
-    "features/mcp",
-    "features/mentions",
-    "features/narrow",
-    "features/notifications",
-    "features/office",
-    "features/open-in",
-    "features/panels",
-    "features/projects",
-    "features/restore",
-    "features/review",
-    "features/session-menu",
-    "features/settings",
-    "features/subagents",
-    "features/switcher",
-    "features/terminal-surface",
-    "features/timeline-extras",
-    "features/tips",
-    "features/updater",
-    "features/workspace-tools",
-    "crates/authenticode",
-    "crates/browser-extensions",
-    "crates/browser-pane",
-    "crates/browser-policy",
-    "crates/harness-log",
-    "crates/hex-client",
-    "crates/net-trust",
-    "crates/office-protocol",
-    "crates/opencode-code-view",
-    "crates/opencode-i18n",
-    "crates/opencode-kernel",
-    "crates/opencode-kit",
-    "crates/opencode-pickers",
-    "crates/opencode-platform",
-    "crates/opencode-plugin-runtime",
-    "crates/opencode-plugin-spec",
-    "crates/opencode-runtime",
-    "crates/opencode-search",
-    "crates/opencode-servers",
-    "crates/opencode-storage",
-    "crates/opencode-ui",
-    "crates/otlp-lite",
-    "crates/project-icon",
-    "crates/rune-drive",
-    "crates/rune-parts",
-    "crates/session-view",
-    "crates/tar-zst",
-    "crates/terminal",
-    "crates/update-delta",
-    "crates/ureq-web",
-    "crates/win-install",
+    "crates/shhh-core",
+    "crates/shhh-store",
+    "crates/shhh-index",
+    "crates/shhh-vault",
+    "crates/shhh-sync",
+    "crates/shhh-gmail",
+    "crates/shhh-discord",
+    "crates/shhh-gm",
+    "crates/shhh-ai",
+    "crates/shhh-app",
+    "crates/shhh-web",
+    "crates/shhh-auth",
 ]
-exclude = ["apps/browser-engine", "apps/office-engine", "crates/office-preview", "tools/terminal-wasm"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
+version = "0.1.0"
 
 [workspace.dependencies]
 # Explicit cross-target Rune features (omitting `embedded-fonts` since the app registers its own faces;
@@ -144,6 +92,28 @@ rustc-hash = "2"
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 ureq = { version = "3.4", default-features = false }
 url = "2"
+
+# Shhh workspace crates and dependencies
+shhh-core = { path = "crates/shhh-core" }
+shhh-store = { path = "crates/shhh-store", default-features = false }
+shhh-index = { path = "crates/shhh-index" }
+shhh-vault = { path = "crates/shhh-vault" }
+shhh-sync = { path = "crates/shhh-sync", default-features = false }
+shhh-gmail = { path = "crates/shhh-gmail" }
+shhh-discord = { path = "crates/shhh-discord" }
+shhh-gm = { path = "crates/shhh-gm" }
+shhh-ai = { path = "crates/shhh-ai" }
+shhh-auth = { path = "crates/shhh-auth" }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal", "io-std"] }
+tracing = "0.1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
+rusqlite = { version = "0.37" }
 
 [patch.crates-io]
 # mimalloc with small pages committed on demand too and Linux THP disabled per-VMA via MADV_NOHUGEPAGE

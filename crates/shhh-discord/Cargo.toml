@@ -1,0 +1,23 @@
+[package]
+name = "shhh-discord"
+description = "Discord for Shhh: QR sign-in with the phone app, a gateway client for DMs, and sends."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shhh-core.workspace = true
+shhh-sync.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+futures.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["cookies"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+flate2 = "1"
+rsa = { version = "0.9", features = ["sha2"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }

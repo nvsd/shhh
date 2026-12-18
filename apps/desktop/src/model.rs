@@ -505,7 +505,7 @@ impl Convo {
             return None;
         }
         if shhh_ai::agents::Agent::from_account(&self.account).is_some()
-            || self.account.who() == "claude-projects"
+            || self.account.who().split(':').next() == Some(shhh_ai::claude_projects::ACCOUNT_WHO)
         {
             Some(first)
         } else {

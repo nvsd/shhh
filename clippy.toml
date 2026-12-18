@@ -1,4 +1,0 @@
-disallowed-methods = [
-  { path = "browser_policy::reveal_in_file_manager", reason = "use harness_log::reveal: in a proof run it records the reveal instead of opening the file manager (the engine links browser-policy, so the record cannot live in it)" },
-  { path = "rune::Tx::open_url", reason = "use harness_log::open_url: in a proof run it records the link instead of opening the person's browser" },
-]

@@ -72,7 +72,7 @@ impl VaultKey {
 /// Pads `plaintext` as `[u32_le_len || plaintext || zero_pad]` up to the next 256-byte bucket.
 fn pad_bucket(plaintext: &[u8]) -> Vec<u8> {
     let raw_len = 4 + plaintext.len();
-    let bucket = ((raw_len + 255) / 256) * 256;
+    let bucket = raw_len.div_ceil(256) * 256;
     let mut out = Vec::with_capacity(bucket);
     out.extend_from_slice(&(plaintext.len() as u32).to_le_bytes());
     out.extend_from_slice(plaintext);

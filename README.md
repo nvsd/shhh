@@ -42,6 +42,13 @@ cargo run -p shhh-app --bin shhh
 
 Backend details: [docs/backend.md](docs/backend.md).
 
+## Writing a plugin
+
+`scripts/new-plugin.sh <id>` scaffolds one: `plugin.json` written against the current plugin
+contract, plus a working drawer, command, tool and voice phrase for script plugins. Pass
+`--runtime acp` or `--runtime mcp` with `--command` and `--arg` to wrap an existing agent or tool
+server, and `--help` for the rest.
+
 ## Checks
 
 Before opening a pull request, run `scripts/guardrails.sh` and `scripts/clippy.sh`.

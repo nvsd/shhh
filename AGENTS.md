@@ -32,6 +32,12 @@ category and a runtime:
 - `builtin`: a Rust connector in this workspace (official plugins only).
 - `acp`: a coding agent over the [Agent Client Protocol](https://agentclientprotocol.com).
 - `mcp`: a tool server over the [Model Context Protocol](https://modelcontextprotocol.io).
+- `script`: JavaScript (or TypeScript/JSX) in Rune's Psychoscript VM (`crates/shhh-plugin-script`).
+
+Start a new plugin with `scripts/new-plugin.sh <id>` (`--runtime script|acp|mcp`, `--category`,
+`--help`; `pwsh scripts/new-plugin.ps1` on Windows). It writes `plugin.json` against the current
+contract (`ContractVersion::CURRENT`) and, for script plugins, an entry module that implements
+every drawer, command and tool it declares, into `./local-plugins/<id>` (git-ignored).
 
 Add an official plugin to `crates/shhh-plugin/src/catalog.rs`. Prefer ACP or MCP over a new
 built-in connector when a good agent or server already exists.

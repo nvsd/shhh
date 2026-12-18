@@ -15,3 +15,4 @@ perf/node_modules/
 # Shhh local dev state
 .shhh-dev/
 .env.google
+/local-plugins/

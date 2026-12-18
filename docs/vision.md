@@ -23,8 +23,8 @@ The nucleus is the part every install has. It holds:
   needs to show: a thread, a diff, a page, a list.
 - **Transcription.** Push to talk or always listening, turned into text in the composer.
 - **Conversational voice.** Two-way speech: you talk, it answers out loud, you interrupt.
-- **The harness.** Finds plugins, asks for macOS permissions when a plugin first needs them,
-  starts and restarts plugins, and routes what you say to the right one.
+- **The harness.** Finds plugins, starts and restarts them, adds what they contribute to the
+  composer, and routes what you say to the right one.
 
 ## Plugins
 
@@ -34,15 +34,27 @@ Everything else is a plugin, and every plugin, official or community, ships the 
 - **Category:** Coding, Communications, Control, Productivity, Shopping, or Other. The composer
   groups drawers by category and voice routing narrows by it first.
 - **Publisher:** official or community.
-- **Runtime:** how the nucleus talks to it.
+- **Contract:** the plugin contract version it was written against (`"1.0"`). Minor versions
+  only add, so a plugin for 1.0 runs on every 1.x Shhh, and fields Shhh doesn't know yet are
+  ignored. Only a new major version may remove anything.
+- **Runtime:** how the nucleus runs it.
   - `builtin`: a Rust connector compiled into Shhh (official only).
   - `acp`: a coding agent subprocess speaking ACP over stdin/stdout.
   - `mcp`: a tool server subprocess speaking MCP over stdin/stdout.
 
+  - `script`: JavaScript in Rune's confined Psychoscript VM, the engine OpenCode Desktop runs
+    its plugins on (`crates/shhh-plugin-script`). This is how a community plugin draws a
+    drawer without shipping native code; `crates/shhh-plugin-script/sample/counter` is one.
+
   ACP and MCP plugins are plain subprocesses, so community plugins can be written in any
   language.
-- **Permissions:** files, network, screen, accessibility, browser, messages, microphone. Most
-  map onto a macOS privacy prompt.
+- **Contributes:** what it adds, declared the same way whatever the runtime: **drawers**,
+  **commands** (palette, key binding, `/` word), **tools** the assistant can call, and
+  **voice** intents (phrases that run a command, a tool, or hand the words to an agent). MCP
+  plugins also add the tools their server lists, and ACP plugins add their agent.
+  `shhh_plugin::Registry` holds what turned-on plugins add and withdraws it all when one stops.
+
+There is no plugin permission system: a plugin the user turns on can do what its runtime can.
 
 Each turned-on plugin runs through one explicit state machine (`shhh_plugin::lifecycle`): off,
 starting, running, backing off, stopping, failed.

@@ -32,7 +32,8 @@ cargo run -p shhh-app --bin shhh
 | Path | What it holds |
 | --- | --- |
 | `apps/desktop` | The app (`shhh-app`): the window, the composer, and `shhh-cli`. |
-| `crates/shhh-plugin` | The plugin system: manifest, categories, official catalog, lifecycle. |
+| `crates/shhh-plugin` | The plugin system: manifest, contract version, contributions, registry, official catalog, lifecycle. |
+| `crates/shhh-plugin-script` | Runs `script` plugins (JavaScript in Rune's Psychoscript VM) and a sample plugin. |
 | `crates/shhh-core` | The model and the `Connector` / `Login` traits built-in plugins implement. |
 | `crates/shhh-store`, `shhh-sync`, `shhh-index`, `shhh-vault` | Local database, sync engine, search, encrypted backup. |
 | `crates/shhh-discord`, `shhh-gm`, `shhh-gmail`, `shhh-ai` | Built-in connectors. |

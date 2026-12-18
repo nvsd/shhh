@@ -222,7 +222,7 @@ async fn send(engine: &EngineHandle, input: &Value) -> Out<Value> {
         None => MessageStatus::Pending,
     };
     match status {
-        MessageStatus::Failed(why) => Err(ToolError::new(format!("Discord didn't take it: {why}"))),
+        MessageStatus::Failed(why) => Err(ToolError::new(format!("Not sent on Discord: {why}"))),
         s => Ok(json!({ "conversation": id.as_str(), "status": s.key() })),
     }
 }

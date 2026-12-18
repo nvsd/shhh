@@ -13,7 +13,7 @@
 //! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
 //! shhh-cli sandbox say <thread> <text…>
-//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (gmail, google-messages)
+//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (discord, gmail, google-messages)
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
 //! ```
 //!
@@ -38,7 +38,7 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  tool <plugin> <tool> [json]   run a built-in plugin's tool (gmail, google-messages)
+  tool <plugin> <tool> [json]   run a built-in plugin's tool (discord, gmail, google-messages)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -159,7 +159,8 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     }
     let ops = Ops::new(engine.clone());
     let result = command(&ops, &cmd, args, json).await;
-    engine.shutdown();
+    // Let queued writes land and close the database before the process exits.
+    engine.close().await;
     result
 }
 
@@ -220,6 +221,10 @@ async fn tool(o: &Ops, plugin: &str, name: &str, input: Option<&str>) -> Result<
         None => json!({}),
     };
     let raw = match plugin {
+        "discord" => {
+            let out = shhh_discord::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?;
+            return Ok(*out);
+        }
         "gmail" => shhh_gmail::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         _ => return Err(format!("no built-in plugin {plugin:?} has tools here")),

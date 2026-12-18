@@ -2,12 +2,7 @@
 # Runs `cargo clippy --no-deps --all-targets -- -D warnings` across the workspace
 # and every actively used non-default feature set that compiles distinct code:
 #   - workspace (default features)
-#   - opencode-desktop (--no-default-features --features knobs)  [dev-fast / no office or stories]
-#   - opencode-desktop (--features alloc-sites)                  [heap-dump measuring build]
-#   - session-view (--features open-bench)                       [open_bench example]
-#   - browser-pane (--no-default-features)                       [no-engine fallback branches]
-#   - browser-pane (--features faults)                           [harness fault injection + engine]
-#   - win-install (--features resources)                         [build-script Windows resources]
+#   - shhh-app (--features hot)                     [hot reload build]
 # Extra cargo arguments (such as --target, -p, --locked) pass through; passing -p
 # scopes both the default run and the matching feature-set checks to those packages.
 # Usage: scripts/clippy.sh [cargo args...] [-- rustc/clippy args...]
@@ -32,7 +27,7 @@ while [ "$#" -gt 0 ]; do
   fi
   case "$1" in
     -h|--help)
-      sed -n '2,13s/^# \{0,1\}//p' "$ROOT/scripts/clippy.sh"
+      sed -n '2,8s/^# \{0,1\}//p' "$ROOT/scripts/clippy.sh"
       exit 0
       ;;
     --)

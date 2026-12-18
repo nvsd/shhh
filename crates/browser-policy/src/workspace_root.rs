@@ -172,17 +172,22 @@ pub fn resolve_local_home(raw_home: &str) -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        static HOME_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Option<String>)>>> =
-            std::sync::OnceLock::new();
+        /// The last raw `$HOME` input and what it resolved to.
+        type HomeEntry = Option<(String, Option<String>)>;
+        static HOME_CACHE: std::sync::OnceLock<std::sync::Mutex<HomeEntry>> = std::sync::OnceLock::new();
         let lock = HOME_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(guard) = lock.lock()
-            && let Some((cached_raw, cached_val)) = guard.as_ref()
-            && cached_raw == raw_home
         {
-            return cached_val.clone();
+            let guard = lock.lock();
+            if let Ok(guard) = guard.as_ref()
+                && let Some((cached_raw, cached_val)) = guard.as_ref()
+                && cached_raw == raw_home
+            {
+                return cached_val.clone();
+            }
         }
         let resolved = local_fs::resolve_local_root(raw_home).ok().map(|v| v.path);
-        if let Ok(mut guard) = lock.lock() {
+        let guard = lock.lock();
+        if let Ok(mut guard) = guard {
             *guard = Some((raw_home.to_owned(), resolved.clone()));
         }
         resolved

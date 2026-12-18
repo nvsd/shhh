@@ -1,0 +1,17 @@
+{
+  "contract": "1.0",
+  "id": "sample-counter",
+  "name": "Counter",
+  "version": "0.1.0",
+  "description": "A sample script plugin: a drawer with a counter, a command that resets it, a tool that reads it, and a voice phrase.",
+  "category": "other",
+  "publisher": "community",
+  "stage": "preview",
+  "runtime": { "kind": "script", "entry": "init.js" },
+  "contributes": {
+    "drawers": [{ "id": "counter", "title": "Counter" }],
+    "commands": [{ "id": "reset", "title": "Reset the counter", "slash": "reset" }],
+    "tools": [{ "name": "count", "description": "How many times the counter was pressed." }],
+    "voice": [{ "phrases": ["reset the counter"], "run": { "command": "reset" } }]
+  }
+}

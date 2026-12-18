@@ -37,10 +37,10 @@ if ($Mode -eq 'UnpackEngines') {
   foreach ($a in 'x64', 'arm64') {
     $in = Join-Path $env:RUNNER_TEMP "in\build-engines-windows-$a"
     if ($env:BROWSER_CEF -eq 'true') {
-      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'OpenCode Browser Engine' -InputArchive "$in\unsigned-browser-cef-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\cef-$a" -AllowPE @('libcef.dll','dxcompiler.dll') -AllowData $cefData -AllowLocales
+      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'Shhh Browser Engine' -InputArchive "$in\unsigned-browser-cef-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\cef-$a" -AllowPE @('libcef.dll','dxcompiler.dll') -AllowData $cefData -AllowLocales
     }
     if ($env:BROWSER_ENGINE -eq 'true') {
-      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'OpenCode Browser Engine' -InputArchive "$in\unsigned-browser-wrapper-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\wrapper-$a" -AllowPE @('opencode-browser-engine.exe','chrome_elf.dll','opencode-browser-engine.dll') -RequireMinStackExe 'opencode-browser-engine.exe'
+      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'Shhh Browser Engine' -InputArchive "$in\unsigned-browser-wrapper-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\wrapper-$a" -AllowPE @('shhh-browser-engine.exe','chrome_elf.dll','shhh-browser-engine.dll') -RequireMinStackExe 'shhh-browser-engine.exe'
       if ($env:BROWSER_CEF -ne 'true') {
         $cefTar = "$env:RUNNER_TEMP\live-cef-$a.tar.zst"; $cDir = "$env:RUNNER_TEMP\combined\$a"
         $bash = if (Test-Path 'C:\Program Files\Git\bin\bash.exe') { 'C:\Program Files\Git\bin\bash.exe' } else { 'bash' }
@@ -53,7 +53,7 @@ if ($Mode -eq 'UnpackEngines') {
       }
     }
     if ($env:OFFICE_ENGINE -eq 'true') {
-      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'OpenCode Office Engine' -InputArchive "$in\unsigned-office-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\office-$a" -AllowPE @('opencode-office-engine.exe')
+      & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot 'Shhh Office Engine' -InputArchive "$in\unsigned-office-windows-$a.zip" -StageDir "$env:RUNNER_TEMP\work\office-$a" -AllowPE @('shhh-office-engine.exe')
     }
   }
   return
@@ -62,75 +62,40 @@ if ($Mode -eq 'PackEngines') {
   $out = Join-Path $env:RUNNER_TEMP 'out'
   foreach ($a in 'x64', 'arm64') {
     if ($env:BROWSER_CEF -eq 'true') {
-      & $PSCommandPath -Mode Pack -BundleRoot 'OpenCode Browser Engine' -StageDir "$env:RUNNER_TEMP\work\cef-$a" -OutTarZst "$out\OpenCode-Browser-CEF-$env:CEF_VERSION-windows-$a.tar.zst"
+      & $PSCommandPath -Mode Pack -BundleRoot 'Shhh Browser Engine' -StageDir "$env:RUNNER_TEMP\work\cef-$a" -OutTarZst "$out\Shhh-Browser-CEF-$env:CEF_VERSION-windows-$a.tar.zst"
     }
     if ($env:BROWSER_ENGINE -eq 'true') {
-      & $PSCommandPath -Mode Pack -BundleRoot 'OpenCode Browser Engine' -StageDir "$env:RUNNER_TEMP\work\wrapper-$a" -OutTarZst "$out\OpenCode-Browser-Engine-Wrapper-$env:BROWSER_VERSION-windows-$a.tar.zst"
+      & $PSCommandPath -Mode Pack -BundleRoot 'Shhh Browser Engine' -StageDir "$env:RUNNER_TEMP\work\wrapper-$a" -OutTarZst "$out\Shhh-Browser-Engine-Wrapper-$env:BROWSER_VERSION-windows-$a.tar.zst"
       $cDir = "$env:RUNNER_TEMP\combined\$a"
       if ($env:BROWSER_CEF -eq 'true') {
         if (Test-Path -LiteralPath $cDir) { Remove-Item -Recurse -Force -LiteralPath $cDir }
         Copy-Item -Recurse -Force "$env:RUNNER_TEMP\work\cef-$a" $cDir
       }
-      & $PSCommandPath -Mode Pack -BundleRoot 'OpenCode Browser Engine' -StageDir $cDir -OverlayFrom "$env:RUNNER_TEMP\work\wrapper-$a\OpenCode Browser Engine" -OutTarZst "$out\OpenCode-Browser-Engine-$env:BROWSER_VERSION-windows-$a.tar.zst"
+      & $PSCommandPath -Mode Pack -BundleRoot 'Shhh Browser Engine' -StageDir $cDir -OverlayFrom "$env:RUNNER_TEMP\work\wrapper-$a\Shhh Browser Engine" -OutTarZst "$out\Shhh-Browser-Engine-$env:BROWSER_VERSION-windows-$a.tar.zst"
     }
     if ($env:OFFICE_ENGINE -eq 'true') {
-      & $PSCommandPath -Mode Pack -BundleRoot 'OpenCode Office Engine' -StageDir "$env:RUNNER_TEMP\work\office-$a" -OutTarZst "$out\OpenCode-Office-Engine-$env:OFFICE_VERSION-windows-$a.tar.zst"
+      & $PSCommandPath -Mode Pack -BundleRoot 'Shhh Office Engine' -StageDir "$env:RUNNER_TEMP\work\office-$a" -OutTarZst "$out\Shhh-Office-Engine-$env:OFFICE_VERSION-windows-$a.tar.zst"
     }
   }
   return
 }
 
 if ($Mode -eq 'UnpackDesktop') {
-  $cliVer = $env:OPENCODE_VERSION
-  if ($cliVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') { throw "Invalid OPENCODE_VERSION: '$cliVer'" }
   $data = @('notification-icon.png','LICENSE','THIRD_PARTY_NOTICES.md')
-  $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
   foreach ($a in 'x64', 'arm64') {
     $stage = Join-Path $env:RUNNER_TEMP "work\desktop-$a"
     & $PSCommandPath -Mode Unpack -Arch $a -BundleRoot '.' `
       -InputArchive (Join-Path $env:RUNNER_TEMP "in\build-desktop-windows-$a\unsigned-desktop-windows-$a.zip") `
-      -StageDir $stage -AllowPE @('opencode-desktop.exe','opencode-desktop.dll') `
-      -RequireMinStackExe 'opencode-desktop.exe' -AllowData $data -AllowI18n
-    $cliTarget = if ($a -eq 'x64') { 'x64-baseline' } else { 'arm64' }
-    $tgz = Join-Path $env:RUNNER_TEMP "in\build-npm-windows\opencode-cli-windows-$cliTarget-$cliVer.tgz"
-    if (-not (Test-Path -LiteralPath $tgz -PathType Leaf)) { throw "Missing CLI tarball: $tgz" }
-    $entries = @(& $tarExe -tzf $tgz | Where-Object { $_ })
-    if ($LASTEXITCODE -ne 0 -or $entries.Count -eq 0) { throw "Failed to list CLI tarball: $tgz" }
-    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $found = $false
-    foreach ($e in $entries) {
-      $n = $e.TrimEnd('/')
-      if ($e.StartsWith('/') -or $e.Contains('\') -or $e.Contains(':') -or ($n.Split('/') -contains '..') -or -not $seen.Add($n)) {
-        throw "Unsafe or duplicate tar entry in ${tgz}: $e"
-      }
-      if ($n -ceq 'package/bin/opencode.exe') { $found = $true }
-    }
-    if (-not $found) { throw "Missing package/bin/opencode.exe in $tgz" }
-    $psi = [Diagnostics.ProcessStartInfo]::new($tarExe)
-    $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-    foreach ($arg in '--fast-read', '-xzOf', $tgz, 'package/bin/opencode.exe') { [void]$psi.ArgumentList.Add($arg) }
-    $proc = [Diagnostics.Process]::Start($psi); $ms = [IO.MemoryStream]::new()
-    try {
-      $errTask = $proc.StandardError.ReadToEndAsync(); $proc.StandardOutput.BaseStream.CopyTo($ms); $proc.WaitForExit()
-      if ($proc.ExitCode -ne 0) { throw "Failed to stream opencode.exe from ${tgz}: $($errTask.GetAwaiter().GetResult())" }
-      $b = $ms.ToArray()
-    } finally { $ms.Dispose(); $proc.Dispose() }
-    $off = if ($b.Length -ge 0x100) { [BitConverter]::ToInt32($b, 0x3C) } else { -1 }
-    $expectedMachine = if ($a -eq 'arm64') { [uint16]0xAA64 } else { [uint16]0x8664 }
-    if ($off -lt 0 -or ($off + 104) -gt $b.Length -or [BitConverter]::ToUInt32($b, $off) -ne 0x00004550 -or
-        [BitConverter]::ToUInt16($b, $off + 4) -ne $expectedMachine -or [BitConverter]::ToUInt16($b, $off + 24) -ne 0x20B) {
-      throw "Invalid or wrong-arch injected CLI PE for $a in $tgz"
-    }
-    [IO.File]::WriteAllBytes((Join-Path $stage 'opencode-cli.exe'), $b)
-    [IO.File]::WriteAllText((Join-Path $stage 'opencode-cli.version'), "$cliVer`n", [Text.UTF8Encoding]::new($false))
+      -StageDir $stage -AllowPE @('shhh.exe','shhh.dll') `
+      -RequireMinStackExe 'shhh.exe' -AllowData $data -AllowI18n
   }
   return
 }
 if ($Mode -eq 'PackDesktop') {
   foreach ($a in 'x64', 'arm64') {
     & $PSCommandPath -Mode Pack -BundleRoot '.' -StageDir (Join-Path $env:RUNNER_TEMP "work\desktop-$a") `
-      -OutTarZst "$env:RUNNER_TEMP\out-zst-$a\opencode-desktop-win-$a.tar.zst" `
-      -OutZip "$env:RUNNER_TEMP\out-zip\opencode-desktop-win-$a.zip"
+      -OutTarZst "$env:RUNNER_TEMP\out-zst-$a\shhh-win-$a.tar.zst" `
+      -OutZip "$env:RUNNER_TEMP\out-zip\shhh-win-$a.zip"
   }
   return
 }
@@ -139,7 +104,7 @@ if ($Mode -eq 'StageSetup') {
   if (Test-Path -LiteralPath $work) { Remove-Item -Recurse -Force -LiteralPath $work }
   New-Item -ItemType Directory -Force -Path $work | Out-Null
   foreach ($a in 'x64', 'arm64') {
-    $src = Join-Path $env:RUNNER_TEMP "in\pack-desktop-windows-$a\opencode-desktop-win-$a.exe"
+    $src = Join-Path $env:RUNNER_TEMP "in\pack-desktop-windows-$a\shhh-win-$a.exe"
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing setup executable: $src" }
     $b = [IO.File]::ReadAllBytes($src)
     if ($b.Length -lt 0x100) { throw "Truncated setup PE: $src" }
@@ -149,7 +114,7 @@ if ($Mode -eq 'StageSetup') {
     $machine = [BitConverter]::ToUInt16($b, $off + 4)
     $optMagic = [BitConverter]::ToUInt16($b, $off + 24)
     if ($machine -ne $expectedMachine -or $optMagic -ne 0x20B) { throw "Setup PE arch/magic mismatch for $a (machine=0x$($machine.ToString('x4')) magic=0x$($optMagic.ToString('x')))" }
-    Copy-Item -LiteralPath $src -Destination (Join-Path $work "opencode-desktop-win-$a.exe") -Force
+    Copy-Item -LiteralPath $src -Destination (Join-Path $work "shhh-win-$a.exe") -Force
   }
   Write-Output 'ok - staged Windows desktop setups (x64, arm64)'
   return
@@ -160,9 +125,9 @@ if ($Mode -eq 'PackSetup') {
   & $PSCommandPath -Mode Pack -BundleRoot '.' -StageDir $work
   New-Item -ItemType Directory -Force -Path $out | Out-Null
   foreach ($a in 'x64', 'arm64') {
-    $src = Join-Path $work "opencode-desktop-win-$a.exe"
+    $src = Join-Path $work "shhh-win-$a.exe"
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing signed setup: $src" }
-    Copy-Item -LiteralPath $src -Destination (Join-Path $out "opencode-desktop-win-$a.exe") -Force
+    Copy-Item -LiteralPath $src -Destination (Join-Path $out "shhh-win-$a.exe") -Force
   }
   Write-Output 'ok - verified and packed Windows desktop setups (x64, arm64)'
   return
@@ -250,7 +215,7 @@ if ($OverlayFrom) {
   }
 }
 
-if ($env:OPENCODE_DRY_RUN -ne 'true') {
+if ($env:SHHH_DRY_RUN -ne 'true') {
   $pes = @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Name -match '\.(exe|dll)$' })
   if ($pes.Count -eq 0) { throw "No PE files found under $root to verify." }
   $thumbs = @{}
@@ -260,7 +225,7 @@ if ($env:OPENCODE_DRY_RUN -ne 'true') {
     if ($null -eq $sig.TimeStamperCertificate) { throw "Missing RFC 3161 timestamp on $($pe.FullName)" }
     $cn = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     if ($cn -notin @($Publisher, 'Anomaly Innovations, Inc')) { throw "Unexpected signer CN '$cn' on $($pe.FullName)" }
-    if ($pe.Name -in @('opencode-browser-engine.exe', 'chrome_elf.dll', 'opencode-browser-engine.dll')) {
+    if ($pe.Name -in @('shhh-browser-engine.exe', 'chrome_elf.dll', 'shhh-browser-engine.dll')) {
       $thumbs[$pe.Name] = $sig.SignerCertificate.Thumbprint
     }
   }
@@ -282,7 +247,7 @@ if ($OutTarZst) {
   $ordered = @($priority | Where-Object { $rels -contains $_ }) + @($rels | Where-Object { $priority -notcontains $_ } | Sort-Object)
   [string[]]$entries = @(if ($BundleRoot -eq '.') { $ordered } else { $ordered | ForEach-Object { "$BundleRoot/$_" } })
   if ($entries.Count -eq 0) { throw "No files found under $root to pack" }
-  $zstLevel = if ($env:OPENCODE_CHANNEL -eq 'latest') { 19 } else { 3 }
+  $zstLevel = if ($env:SHHH_CHANNEL -eq 'latest') { 19 } else { 3 }
   & $tarExe --format ustar --zstd --options "zstd:compression-level=$zstLevel,zstd:threads=0" -cf $OutTarZst -C $StageDir @entries
   if ($LASTEXITCODE -ne 0) { throw "tar failed creating $OutTarZst" }
   Write-Output "ok - packed $OutTarZst ($(Get-Item -LiteralPath $OutTarZst | ForEach-Object Length) bytes)"
@@ -291,7 +256,7 @@ if ($OutZip) {
   $parent = Split-Path -Parent $OutZip
   if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
   if (Test-Path -LiteralPath $OutZip) { Remove-Item -Force -LiteralPath $OutZip }
-  $zipLevel = if ($env:OPENCODE_CHANNEL -eq 'latest') { [IO.Compression.CompressionLevel]::Optimal } else { [IO.Compression.CompressionLevel]::Fastest }
+  $zipLevel = if ($env:SHHH_CHANNEL -eq 'latest') { [IO.Compression.CompressionLevel]::Optimal } else { [IO.Compression.CompressionLevel]::Fastest }
   [IO.Compression.ZipFile]::CreateFromDirectory($StageDir, $OutZip, $zipLevel, $false)
   Write-Output "ok - packed $OutZip ($(Get-Item -LiteralPath $OutZip | ForEach-Object Length) bytes)"
 }

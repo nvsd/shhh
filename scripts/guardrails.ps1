@@ -3,14 +3,12 @@
   Runs all cheap repository guardrails before pushing.
 
 .DESCRIPTION
-  Runs arch-check, file-size, folder-shape, dialog-size, and tables-check using
-  Bun (preferred) or Node.js >= 18, and exits non-zero if any check fails or if
-  neither runtime is installed.
+  Runs the checks in scripts/guardrails/run.mjs (file-size, folder-shape,
+  text-clip, private-strings, google-api-key) using Bun (preferred) or
+  Node.js >= 18, and exits non-zero if any check fails or if neither runtime is
+  installed.
 
-  Slow compile/lint checks remain separate:
-    - scripts/clippy.sh
-    - cargo check -p session-view --examples
-    - pwsh scripts/web.ps1 -Check
+  The slow compile/lint check stays separate: scripts/clippy.sh
 
 .EXAMPLE
   pwsh scripts/guardrails.ps1

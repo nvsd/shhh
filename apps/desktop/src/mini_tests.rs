@@ -80,11 +80,11 @@ fn slash_opens_commands_that_filter_and_run() {
     type_in(&mut rt, "/");
     assert!(rt.state.menu_open());
     assert!(rt.find("opt-hold").is_some());
-    assert!(rt.find("opt-open").is_some());
+    assert!(rt.find("opt-draft").is_some());
 
     type_in(&mut rt, "ho");
     assert!(rt.find("opt-hold").is_some());
-    assert!(rt.find("opt-open").is_none(), "the list narrows to what matches");
+    assert!(rt.find("opt-draft").is_none(), "the list narrows to what matches");
 
     press(&mut rt, Key::Enter);
     assert!(rt.state.hold);

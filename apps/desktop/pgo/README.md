@@ -23,19 +23,19 @@ trained on (commit, Rune rev, rustc, processes, functions that ran).
   `Cargo.lock`. On a confirmed mismatch or unverifiable pin (missing/malformed stamp or lockfile, or
   multiple lock pins), an implicit checked-in profile warns with both revisions and automatically
   falls back to `mode=off` (skipping `-Cprofile-use` and `-Cllvm-args=-no-pgo-warn-mismatch`) so
-  releases never ship an orphaned profile. Pass `-StaleProfileOk` (`OPENCODE_RUNE_STALE_PROFILE_OK=1`,
+  releases never ship an orphaned profile. Pass `-StaleProfileOk` (`SHHH_STALE_PROFILE_OK=1`,
   which reaches it through `package.ps1`) or an explicit `-PgoProfile` candidate to force use (for
   example, the `old` A/B baseline).
 - **Commit age at matching pins is separate:** a profile 58 commits old gave 4-9 % less CPU per
   frame than a build without one; retrained on the same code, 23-30 %. When the Rune pin matches,
   20 or more app commits (or an unknown/non-ancestor training commit in a shallow clone) does **not**
-  disable PGO in release CI (`GITHUB_ACTIONS=true` with `OPENCODE_RUNE_BUILD_CHANNEL` set)—it emits
+  disable PGO in release CI (`GITHUB_ACTIONS=true` with `SHHH_BUILD_CHANNEL` set)—it emits
   a refresh warning and keeps `mode=use`. Outside release CI, `release.ps1` still refuses on age
-  alone unless told `-StaleProfileOk` (`OPENCODE_RUNE_STALE_PROFILE_OK=1`).
+  alone unless told `-StaleProfileOk` (`SHHH_STALE_PROFILE_OK=1`).
 - **The instrumented build needs no big machine of your own:** it is whole-program (about 16 GB of
   memory for the one LTO module), and PR CI builds it. Open a draft pull request from a branch named
   `pgo-train/<anything>`: `release.ps1` then builds the Windows x64 exe with `-Cprofile-generate`
-  instead of with the profile, and the run's `build-opencode-rune-pr-windows-x64` artifact is the
+  instead of with the profile, and the run's `build-shhh-pr-windows-x64` artifact is the
   training exe (same runner, toolchain and release profile as the build that ships, so its symbol
   names are the shipped ones). Run the training against it, merge the `.profraw` files with the
   toolchain's `llvm-profdata merge --sparse`, commit the two files from a branch of `dev`, and close
@@ -68,8 +68,8 @@ no profile of a fat build names, so it uses none. Before adding `-Cprofile-use`,
 compares the full 40-char `rune` SHA in the stamp against `Cargo.lock`: on a confirmed mismatch or
 unverifiable pin, an implicit checked-in profile warns with both revisions and automatically falls
 back to `mode=off` (keeping `startup-order.txt` link ordering active) unless overridden with
-`OPENCODE_RUNE_STALE_PROFILE_OK=1` or `OPENCODE_RUNE_PGO_PROFILE`. At matching Rune pins, commit
-age or shallow history emits a refresh warning only and keeps `mode=use`. `OPENCODE_RUNE_PGO_USE=0`
+`SHHH_STALE_PROFILE_OK=1` or `SHHH_PGO_PROFILE`. At matching Rune pins, commit
+age or shallow history emits a refresh warning only and keeps `mode=use`. `SHHH_PGO_USE=0`
 (or a pull request from a branch with "no-profile" in its name) explicitly builds without it, to
 time what it is worth.
 
@@ -87,7 +87,7 @@ time what it is worth.
 - **After a pin bump, re-key it with the Windows one.** Name the names-draft
   `pgo-train/order-train-<sha>`: that one pull request builds both training exes (`release.ps1` looks
   for `pgo-train/` at the start, `build-app.sh` for "order-train" anywhere). Take
-  `Contents/MacOS/opencode-desktop` out of the `build-opencode-rune-pr-macos-arm64` artifact's zip and
+  `Contents/MacOS/shhh` out of the `build-shhh-pr-macos-arm64` artifact's zip and
   run `node scripts/pgo-rekey.mjs --counts apps/desktop/pgo/aarch64-apple-darwin.profdata --names <that exe>`
   `--out apps/desktop/pgo/aarch64-apple-darwin.profdata --stamp apps/desktop/pgo/aarch64-apple-darwin.txt`
   `--commit <sha> --rune <rev> --min-kept 90`. The tool reads the names and control-flow hashes from
@@ -126,14 +126,14 @@ pages and few others. Without it the same functions lie spread over the whole of
   zstd, the terminal) are not in it.
 - **Make it again** when that share drops, or with a profile refresh (`pgo-train-macos.sh` above does all of this and the profile in one run):
   1. Open a draft pull request from a branch with `order-train` in its name (or build with
-     `OPENCODE_RUNE_PGO_TRAIN=1`). `build-app.sh` then builds Apple silicon with
+     `SHHH_PGO_TRAIN=1`). `build-app.sh` then builds Apple silicon with
      `-Cprofile-generate -Cllvm-args=-pgo-temporal-instrumentation`; the run's
-     `build-opencode-rune-pr-macos-arm64` artifact is the training exe. Never install that build.
+     `build-shhh-pr-macos-arm64` artifact is the training exe. Never install that build.
   2. Launch it a few times to its content, each with `LLVM_PROFILE_FILE=<dir>/launch-%p.profraw`,
      and quit it (the profile is written at exit).
   3. `apps/desktop/scripts/startup-order.sh <dir>/launch-*.profraw`, with the `llvm-profdata` of the
      toolchain that built the exe (`rustup component add llvm-tools`; Xcode's cannot read the file).
      Commit `startup-order.txt` from a branch of `dev` and close the draft.
-- **Make `startup-order-linux.txt` again** on Linux x86_64: build with `RUSTFLAGS="-Cprofile-generate -Cllvm-args=-pgo-temporal-instrumentation"` (`OPENCODE_RUNE_LINK_ORDER=0`), run launches across Wayland/X11 and Vulkan/CPU with `LLVM_PROFILE_FILE=<dir>/launch-%p.profraw` and `--launch-trace-quit 2000`, then run `OPENCODE_RUNE_ORDER_OUT=apps/desktop/pgo/startup-order-linux.txt apps/desktop/scripts/startup-order.sh <dir>/*.profraw`.
-- `OPENCODE_RUNE_LINK_ORDER=0` links without it. A failure to make the order never fails a link.
+- **Make `startup-order-linux.txt` again** on Linux x86_64: build with `RUSTFLAGS="-Cprofile-generate -Cllvm-args=-pgo-temporal-instrumentation"` (`SHHH_LINK_ORDER=0`), run launches across Wayland/X11 and Vulkan/CPU with `LLVM_PROFILE_FILE=<dir>/launch-%p.profraw` and `--launch-trace-quit 2000`, then run `SHHH_ORDER_OUT=apps/desktop/pgo/startup-order-linux.txt apps/desktop/scripts/startup-order.sh <dir>/*.profraw`.
+- `SHHH_LINK_ORDER=0` links without it. A failure to make the order never fails a link.
 - The same raw profiles, merged with `--sparse`, are a fresh `aarch64-apple-darwin.profdata`.

@@ -1,5 +1,5 @@
 //! Download filename sanitization, bidi stripping, executable-type detection, and URL allow-list
-//! shared identically by `browser-pane` (app) and `opencode-browser-engine` (sidecar).
+//! shared identically by a browser pane (app) and the browser engine (sidecar).
 
 /// Maximum character count for a sanitized download filename (preserving the trailing extension).
 pub const MAX_DOWNLOAD_NAME_CHARS: usize = 120;

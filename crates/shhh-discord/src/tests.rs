@@ -236,7 +236,7 @@ async fn gateway_streams_dms_and_sends_with_a_nonce() {
 
     let (sink, mut rx) = EventSink::channel(AccountId::new(Channel::Discord, "1"), 256);
     let endpoints = Endpoints { api, gateway: format!("ws://{gw_addr}"), remote_auth: String::new() };
-    let conn = Arc::new(DiscordConnector::new(DiscordSecret { token: "tok".into(), user_id: "1".into() }, sink, endpoints));
+    let conn = Arc::new(DiscordConnector::new(DiscordSecret { token: "tok".into(), user_id: "1".into(), profile: None }, sink, endpoints));
     let runner = tokio::spawn(conn.clone().run(None));
 
     let mut events = Vec::new();

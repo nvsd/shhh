@@ -3,7 +3,7 @@
 
     c-names.py <folder for the copies> <the linker's arguments...>     prints the arguments, one a line
 
-link-order.sh runs it for a link of libopencode_layer_*.dylib (build-app.sh, OPENCODE_RUNE_LAYERS).
+link-order.sh runs it for a link of libshhh_layer_*.dylib (build-app.sh, SHHH_LAYERS).
 Some C libraries are compiled with hidden names (zstd: -fvisibility=hidden), which is right for
 one exe and wrong here: Rust's generic wrappers around them are compiled into the crate that uses
 them, which may be in a higher library, and a hidden name cannot be bound from another file. For

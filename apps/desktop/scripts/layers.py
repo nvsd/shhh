@@ -3,7 +3,7 @@
 
     layers.py <target triple> [--meta <cargo metadata json>] [--check]
 
-build-app.sh runs it when OPENCODE_RUNE_LAYERS=1. It reads apps/desktop/layers/layers.txt (one
+build-app.sh runs it when SHHH_LAYERS=1. It reads apps/desktop/layers/layers.txt (one
 library per line, lowest first) and the build's crate graph (`cargo metadata`), and writes, under
 apps/desktop/layers/gen/ (never checked in):
 
@@ -84,7 +84,7 @@ def main():
             return "rune"
         return "third"
 
-    app = next(i for i, p in packages.items() if p["name"] == "opencode-desktop")
+    app = next(i for i, p in packages.items() if p["name"] == "shhh")
     graph = closure([app])
     tokens = {
         "@rune": [i for i in graph if family(i) == "rune"],
@@ -181,23 +181,23 @@ def main():
             lines.append(spec(i, keys[i]))
             source.append("extern crate %s;" % keys[i].replace("-", "_"))
         if previous:
-            lines.insert(0, 'opencode-layer-%s = { path = "../%s" }' % (previous, previous))
-            source.insert(0, "extern crate opencode_layer_%s;" % previous)
+            lines.insert(0, 'shhh-layer-%s = { path = "../%s" }' % (previous, previous))
+            source.insert(0, "extern crate shhh_layer_%s;" % previous)
         with open(os.path.join(folder, "Cargo.toml"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(MARK + '[package]\nname = "opencode-layer-%s"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n[lib]\ncrate-type = ["dylib"]\ntest = false\ndoctest = false\n\n[dependencies]\n%s\n' % (layer["name"], "\n".join(lines)))
+            f.write(MARK + '[package]\nname = "shhh-layer-%s"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n[lib]\ncrate-type = ["dylib"]\ntest = false\ndoctest = false\n\n[dependencies]\n%s\n' % (layer["name"], "\n".join(lines)))
         with open(os.path.join(folder, "src", "lib.rs"), "w", encoding="utf-8", newline="\n") as f:
             f.write("// " + MARK[2:] + "#![allow(unused_extern_crates)]\n" + "\n".join(source) + "\n" + (base if layer["name"] == "base" else ""))
         previous = layer["name"]
     with open(os.path.join(GEN, "names.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("".join(layer["name"] + "\n" for layer in layers))
     with open(os.path.join(GEN, "all.rs"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join("extern crate opencode_layer_%s;\n" % layer["name"] for layer in layers))
+        f.write("".join("extern crate shhh_layer_%s;\n" % layer["name"] for layer in layers))
 
     manifest = os.path.join(ROOT, "apps", "desktop", "Cargo.toml")
     with open(manifest, encoding="utf-8") as f:
         text = f.read().split(MARK)[0].rstrip("\n") + "\n"
     with open(manifest, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text + "\n" + MARK + "".join('[dependencies.opencode-layer-%s]\npath = "layers/gen/%s"\n' % (layer["name"], layer["name"]) for layer in layers))
+        f.write(text + "\n" + MARK + "".join('[dependencies.shhh-layer-%s]\npath = "layers/gen/%s"\n' % (layer["name"], layer["name"]) for layer in layers))
 
     # Cargo adds the new crates to the lock; every crate they name is already there, at the same version.
     lock = os.path.join(ROOT, "Cargo.lock")
@@ -211,11 +211,11 @@ def main():
         return {e.strip() for e in text.split("[[package]]") if e.strip()}
 
     def without_layers(entry):
-        return "\n".join(line for line in entry.split("\n") if "opencode-layer-" not in line)
+        return "\n".join(line for line in entry.split("\n") if "shhh-layer-" not in line)
 
     old, new = entries(before), entries(after)
     lost = {without_layers(e) for e in old} - {without_layers(e) for e in new}
-    extra = [e for e in new - old if 'name = "opencode-layer-' not in e and without_layers(e) not in {without_layers(o) for o in old}]
+    extra = [e for e in new - old if 'name = "shhh-layer-' not in e and without_layers(e) not in {without_layers(o) for o in old}]
     if lost or extra:
         fail("Cargo.lock changed beyond the layer crates:\n%s" % "\n---\n".join(sorted(lost | set(extra)))[:3000])
     print("layers.py: %d libraries: %s" % (len(layers), " ".join(layer["name"] for layer in layers)), file=sys.stderr)

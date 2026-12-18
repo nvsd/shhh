@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-OpenCode (Rune) incorporates the third-party software, fonts, dictionaries, and libraries listed below. Original copyright notices and license texts are reproduced verbatim for attribution and redistribution compliance.
+Shhh incorporates the third-party software, fonts, dictionaries, and libraries listed below. Original copyright notices and license texts are reproduced verbatim for attribution and redistribution compliance.
 
 ---
 
@@ -1092,7 +1092,6 @@ The icon designs are originally by [Lukas Bischoff](http://www.twitter.com/artil
 * Code licensed under [MIT License](http://opensource.org/licenses/mit-license.html)
 * Documentation licensed under [CC BY 3.0](http://creativecommons.org/licenses/by/3.0)
 
-[showing lines 195-1237 of 1237; full output saved to C:\Users\Lukem\.local\share\opencode\shell\d5439d74c0af00e3dde76e2f14f9cf0590a309ef\sh_2199c851c0014f3keYfjlabpl5.out]
 ```
 
 ---
@@ -1472,10 +1471,6 @@ The complete license, source credits, and verbatim component notices ship in `ap
 
 ## 5. Native & Vendored Engines
 
-- **mimalloc** (`https://github.com/microsoft/mimalloc`, mimalloc 3.3, vendored via `vendor/libmimalloc-sys` 0.1.49) — MIT License
-  - `Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen` (`vendor/libmimalloc-sys/c_src/mimalloc/v3/LICENSE`)
-  - Rust bindings (`libmimalloc-sys`): `Copyright 2019 Octavian Oncescu` (MIT, `vendor/libmimalloc-sys/LICENSE.txt`)
-  - **Local modification:** `vendor/libmimalloc-sys.patch` patches `build.rs`, `c_src/mimalloc/v3/include/mimalloc/types.h`, `c_src/mimalloc/v3/src/arena.c`, and `c_src/mimalloc/v3/src/prim/unix/prim.c` so small (64 KiB) pages commit on demand in 16 KiB steps and Linux mimalloc mappings default `MI_DEFAULT_ALLOW_THP=0` with per-VMA `MADV_NOHUGEPAGE` (without inheriting `PR_SET_THP_DISABLE` into child processes).
 - **Ghostty / `libghostty-vt`** (`https://github.com/ghostty-org/ghostty`, `v1.4.0`, commit `83fb95624b`, statically linked by `crates/terminal`) — MIT License
   - `Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors`
 - **Chromium Embedded Framework (CEF)** (`https://github.com/chromiumembedded/cef`, used by the on-demand `apps/browser-engine` sidecar) — BSD-3-Clause License
@@ -1529,7 +1524,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## 6. MPL-2.0 Rust Dependencies
 
-The following 14 crates in `Cargo.lock` are licensed under the **Mozilla Public License, Version 2.0** (`https://mozilla.org/MPL/2.0/`). OpenCode (Rune) uses these crates unmodified; their complete source code is publicly available at the upstream repositories below and on crates.io (`https://crates.io/crates/<name>/<version>`). In accordance with MPL-2.0 Section 3.2(a), any covered source code remains available under the terms of the MPL-2.0.
+The following 14 crates in `Cargo.lock` are licensed under the **Mozilla Public License, Version 2.0** (`https://mozilla.org/MPL/2.0/`). Shhh uses these crates unmodified; their complete source code is publicly available at the upstream repositories below and on crates.io (`https://crates.io/crates/<name>/<version>`). In accordance with MPL-2.0 Section 3.2(a), any covered source code remains available under the terms of the MPL-2.0.
 
 | Crate | Version | Source |
 | --- | --- | --- |

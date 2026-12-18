@@ -1,5 +1,5 @@
-//! OpenCode (Rune) Windows install registration, legacy Rune adoption, and `opencode://`
-//! hand-back layered over `rune_update::win_install`.
+//! Shhh's Windows install registration and `shhh://` hand-back, layered over
+//! `rune_update::win_install`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,10 +10,8 @@ use rune_update::tx::windows as tx_win;
 use rune_update::win_install as ru;
 use windows_registry::CURRENT_USER;
 
-use crate::product::LEGACY_RUNE_ID;
-use crate::{DEV_ID, DLL, EXE, LOCAL_ID, OPENCODE_SCHEME, Product, STABLE_ID};
+use crate::{DEV_ID, DLL, EXE, Product, SCHEME, STABLE_ID};
 
-mod electron;
 mod location;
 
 pub use location::InstallLocation;
@@ -30,10 +28,10 @@ pub use tx_win::is_dir_hold_error;
 
 fn default_receipt_spec() -> ru::ProductSpec {
     Product::from_build(
-        option_env!("OPENCODE_RUNE_WINDOW_TITLE"),
-        option_env!("OPENCODE_RUNE_BUNDLE_ID"),
-        option_env!("OPENCODE_RUNE_BUILD_CHANNEL"),
-        option_env!("OPENCODE_RUNE_URL_SCHEME"),
+        option_env!("SHHH_WINDOW_TITLE"),
+        option_env!("SHHH_BUNDLE_ID"),
+        option_env!("SHHH_BUILD_CHANNEL"),
+        option_env!("SHHH_URL_SCHEME"),
         "",
     )
     .to_spec()
@@ -112,32 +110,18 @@ pub fn other_installs(p: &Product) -> Vec<String> {
         return Vec::new();
     };
     names
-        .filter(|name| name != p.id() && in_opencode_family(name))
+        .filter(|name| name != p.id() && in_shhh_family(name))
         .collect()
 }
 
-pub(super) fn in_opencode_family(name: &str) -> bool {
+/// Whether an uninstall entry is one of Shhh's channels (`app.shhh.desktop` and
+/// `app.shhh.desktop.*`).
+pub(super) fn in_shhh_family(name: &str) -> bool {
     name == STABLE_ID
         || name
-            .strip_prefix("ai.opencode.desktop.")
+            .strip_prefix(STABLE_ID)
+            .and_then(|rest| rest.strip_prefix('.'))
             .is_some_and(|rest| !rest.is_empty())
-        || name
-            .strip_prefix(LEGACY_RUNE_ID)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-}
-
-pub(super) fn entry_at(root: &Path) -> bool {
-    let Ok(key) = CURRENT_USER.open(ru::UNINSTALL_KEY) else {
-        return false;
-    };
-    let Ok(names) = key.keys() else {
-        return false;
-    };
-    names.filter(|name| in_opencode_family(name)).any(|name| {
-        key.open(&name)
-            .and_then(|entry| entry.get_string("InstallLocation"))
-            .is_ok_and(|location| same_path(Path::new(&location), root))
-    })
 }
 
 pub fn installed_root(p: &Product) -> Option<PathBuf> {
@@ -145,117 +129,35 @@ pub fn installed_root(p: &Product) -> Option<PathBuf> {
 }
 
 pub fn registered_product_for_root(p: &Product, root: &Path) -> Option<Product> {
-    if installed_root(p)
+    installed_root(p)
         .as_deref()
         .is_some_and(|r| same_path(r, root))
-    {
-        return Some(p.clone());
-    }
-    if p.id() == DEV_ID
-        && ru::registry::entry_root(LEGACY_RUNE_ID)
-            .as_deref()
-            .is_some_and(|r| same_path(r, root))
-    {
-        return Some(legacy_rune_product(p.version()));
-    }
-    None
+        .then(|| p.clone())
 }
 
-fn legacy_rune_product(version: &str) -> Product {
-    Product::from_build(
-        Some("OpenCode (Rune)"),
-        Some(LEGACY_RUNE_ID),
-        Some("dev"),
-        Some("opencode-rune"),
-        version,
-    )
-}
-
-fn hand_back_legacy_scheme(p: &Product) -> Option<String> {
-    if p.scheme().eq_ignore_ascii_case(OPENCODE_SCHEME) {
+/// A build with its own scheme (local, beta) hands `shhh://` back to the installed stable or dev
+/// app if it had taken it.
+fn hand_back_shared_scheme_if_own(p: &Product) -> Option<String> {
+    if p.scheme().eq_ignore_ascii_case(SCHEME) {
         return None;
     }
-    hand_back_opencode()
+    hand_back_shared_scheme()
 }
 
 pub fn register(p: &Product, root: &Path, desktop_shortcut: bool) -> Result<Vec<String>, String> {
     let spec = p.to_spec();
     ru::register(&spec, root, desktop_shortcut)?;
-    let done: Vec<String> = hand_back_legacy_scheme(p).into_iter().collect();
+    let done: Vec<String> = hand_back_shared_scheme_if_own(p).into_iter().collect();
     if !done.is_empty() {
         ru::folders::associations_changed();
     }
     Ok(done)
 }
 
-enum RefreshOwner {
-    RegisteredHere,
-    AdoptLegacyRune,
-    CoexistWithLegacyRune,
-    Unregistered,
-}
-
-fn classify_refresh_owner(p: &Product, root: &Path) -> RefreshOwner {
-    let dev_root = installed_root(p);
-    if dev_root.as_deref().is_some_and(|r| same_path(r, root)) {
-        return RefreshOwner::RegisteredHere;
-    }
-    if p.id() == DEV_ID
-        && ru::registry::entry_root(LEGACY_RUNE_ID).is_some_and(|r| same_path(&r, root))
-    {
-        let other_live_rune_dev = dev_root
-            .as_deref()
-            .is_some_and(|r| r.is_absolute() && r.join(EXE).is_file());
-        let live_electron_dev = electron::ChannelSpec::for_id(DEV_ID).is_some_and(|spec| {
-            electron::find_electron_root(spec, default_root(p).as_deref(), None)
-                .is_some_and(|r| !same_path(&r, root) || r.join(spec.exe).is_file())
-        });
-        return if other_live_rune_dev || live_electron_dev {
-            RefreshOwner::CoexistWithLegacyRune
-        } else {
-            RefreshOwner::AdoptLegacyRune
-        };
-    }
-    RefreshOwner::Unregistered
-}
-
-pub(super) fn retire_legacy_rune(p: &Product, root: &Path) -> Vec<String> {
-    let mut done = Vec::new();
-    let legacy = legacy_rune_product("");
-    let exe = root.join(EXE);
-    if exe.is_file()
-        && let Some(dir) = ru::folders::taskbar_pins()
-        && let Ok(entries) = std::fs::read_dir(&dir)
-    {
-        let clsid = p.toast_activator();
-        let workdir = ru::folders::profile().unwrap_or_else(|| root.to_path_buf());
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-                && ru::shortcut::target_of(&path).is_some_and(|t| same_path(&t, &exe))
-                && let Err(e) = ru::shortcut::create(
-                    &path,
-                    &exe,
-                    p.id(),
-                    Some(clsid.as_str()),
-                    p.name(),
-                    &workdir,
-                )
-            {
-                done.push(format!("legacy migration warning: {e}"));
-            }
-        }
-    }
-    done.extend(ru::unregister(&legacy.to_spec(), root));
-    done
-}
-
 fn refresh_registered(p: &Product, root: &Path) -> Result<Vec<String>, String> {
     let refreshed = ru::refresh(&p.to_spec(), root)?;
     let done: Vec<String> = if refreshed {
-        hand_back_legacy_scheme(p).into_iter().collect()
+        hand_back_shared_scheme_if_own(p).into_iter().collect()
     } else {
         Vec::new()
     };
@@ -266,24 +168,13 @@ fn refresh_registered(p: &Product, root: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn refresh(p: &Product, root: &Path) -> Result<Vec<String>, String> {
-    match classify_refresh_owner(p, root) {
-        RefreshOwner::RegisteredHere => refresh_registered(p, root),
-        RefreshOwner::AdoptLegacyRune => {
-            let exe = root.join(EXE);
-            let legacy = legacy_rune_product(p.version());
-            let had_desktop_link = ru::folders::desktop()
-                .map(|dir| dir.join(link_name(&legacy)))
-                .is_some_and(|link| {
-                    ru::shortcut::target_of(&link).is_some_and(|t| same_path(&t, &exe))
-                });
-            let mut done = register(p, root, had_desktop_link)?;
-            done.extend(retire_legacy_rune(p, root));
-            Ok(done)
-        }
-        RefreshOwner::CoexistWithLegacyRune => {
-            refresh_registered(&legacy_rune_product(p.version()), root)
-        }
-        RefreshOwner::Unregistered => Ok(Vec::new()),
+    if installed_root(p)
+        .as_deref()
+        .is_some_and(|r| same_path(r, root))
+    {
+        refresh_registered(p, root)
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -298,22 +189,14 @@ pub fn repair_scheme(p: &Product, root: &Path) -> Option<String> {
 pub fn unregister(p: &Product, root: &Path) -> Vec<String> {
     let mut done = ru::unregister(&p.to_spec(), root);
     let scheme_path = format!(r"Software\Classes\{}", p.scheme());
-    if p.scheme().eq_ignore_ascii_case(OPENCODE_SCHEME)
+    if p.scheme().eq_ignore_ascii_case(SCHEME)
         && done.iter().any(|line| line.contains(&scheme_path))
     {
-        done.extend(restore_opencode_if_missing());
+        done.extend(restore_shared_scheme_if_missing());
     }
-    done.extend(hand_back_legacy_scheme(p));
+    done.extend(hand_back_shared_scheme_if_own(p));
     ru::folders::associations_changed();
     done
-}
-
-pub(super) fn link_name(p: &Product) -> String {
-    if p.id() == LOCAL_ID {
-        format!("{} (Local).lnk", p.name())
-    } else {
-        format!("{}.lnk", p.name())
-    }
 }
 
 fn live_registered_exe(id: &str) -> Option<PathBuf> {
@@ -323,37 +206,22 @@ fn live_registered_exe(id: &str) -> Option<PathBuf> {
         .filter(|exe| exe.is_file())
 }
 
-fn write_opencode_fallback() -> Option<(PathBuf, bool)> {
-    let path = format!(r"Software\Classes\{OPENCODE_SCHEME}");
-    if let Some(exe) = live_registered_exe(STABLE_ID) {
-        let ok =
-            ru::registry::write_scheme(OPENCODE_SCHEME, crate::default_name(Some("stable")), &exe)
-                .is_ok();
-        return Some((exe, ok));
-    }
-    if let Some(exe) = live_registered_exe(DEV_ID) {
-        let ok =
-            ru::registry::write_scheme(OPENCODE_SCHEME, crate::default_name(Some("dev")), &exe)
-                .is_ok();
-        return Some((exe, ok));
-    }
-    let official = opencode_desktop()?;
-    let key = CURRENT_USER.create(&path).ok()?;
-    let ok = key.set_string("", format!("URL:{OPENCODE_SCHEME}")).is_ok()
-        && key.set_string("URL Protocol", "").is_ok()
-        && key
-            .create(r"shell\open\command")
-            .and_then(|k| k.set_string("", format!("\"{}\" \"%1\"", official.display())))
-            .is_ok();
-    Some((official, ok))
+/// Points `shhh://` at the installed stable app, else the dev app. `None` when neither is
+/// installed.
+fn write_shared_scheme_fallback() -> Option<(PathBuf, bool)> {
+    let (exe, channel) = live_registered_exe(STABLE_ID)
+        .map(|exe| (exe, "stable"))
+        .or_else(|| live_registered_exe(DEV_ID).map(|exe| (exe, "dev")))?;
+    let ok = ru::registry::write_scheme(SCHEME, crate::default_name(Some(channel)), &exe).is_ok();
+    Some((exe, ok))
 }
 
-fn restore_opencode_if_missing() -> Option<String> {
-    if ru::registry::scheme_command(OPENCODE_SCHEME).is_some() {
+fn restore_shared_scheme_if_missing() -> Option<String> {
+    if ru::registry::scheme_command(SCHEME).is_some() {
         return None;
     }
-    let path = format!(r"Software\Classes\{OPENCODE_SCHEME}");
-    let (target, written) = write_opencode_fallback()?;
+    let path = format!(r"Software\Classes\{SCHEME}");
+    let (target, written) = write_shared_scheme_fallback()?;
     Some(if written {
         format!("handed HKCU\\{path} back to {}", target.display())
     } else {
@@ -361,8 +229,8 @@ fn restore_opencode_if_missing() -> Option<String> {
     })
 }
 
-fn hand_back_opencode() -> Option<String> {
-    let path = format!(r"Software\Classes\{OPENCODE_SCHEME}");
+fn hand_back_shared_scheme() -> Option<String> {
+    let path = format!(r"Software\Classes\{SCHEME}");
     let command = CURRENT_USER
         .open(format!(r"{path}\shell\open\command"))
         .ok()?
@@ -397,7 +265,7 @@ fn hand_back_opencode() -> Option<String> {
         }
     }
     CURRENT_USER.remove_tree(&path).ok()?;
-    let Some((target, written)) = write_opencode_fallback() else {
+    let Some((target, written)) = write_shared_scheme_fallback() else {
         return Some(format!(
             "removed HKCU\\{path} (it started {})",
             program.display()
@@ -415,31 +283,4 @@ fn hand_back_opencode() -> Option<String> {
             target.display()
         )
     })
-}
-
-fn opencode_desktop() -> Option<PathBuf> {
-    let uninstall = CURRENT_USER.open(ru::UNINSTALL_KEY).ok()?;
-    let rank = |exe: &Path| {
-        let name = exe.file_name()?.to_str()?;
-        ["opencode.exe", "opencode beta.exe", "opencode dev.exe"]
-            .iter()
-            .position(|known| name.eq_ignore_ascii_case(known))
-    };
-    uninstall
-        .keys()
-        .ok()?
-        .filter_map(|name| uninstall.open(&name).ok()?.get_string("DisplayIcon").ok())
-        .map(|icon| {
-            PathBuf::from(
-                icon.trim()
-                    .trim_matches('"')
-                    .rsplit_once(',')
-                    .map_or(icon.trim(), |(path, _)| path)
-                    .trim_matches('"'),
-            )
-        })
-        .filter(|exe| exe.is_file())
-        .filter_map(|exe| Some((rank(&exe)?, exe)))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, exe)| exe)
 }

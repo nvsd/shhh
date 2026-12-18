@@ -1,6 +1,6 @@
 //! Authoritative OS-level local path verification and safe file-manager reveal shared across
 //! `browser-policy`, `features/open-in`, `features/files`, `crates/session-view`,
-//! `crates/opencode-plugin-runtime`, `apps/desktop`, and `apps/browser-engine`.
+//! the desktop app and the browser engine.
 //!
 //! Every caller that touches a user- or model-influenced local path (`reveal`, `open_in`,
 //! `location_card`, `images/menu`, local video playback, workspace `file://` confinement) MUST
@@ -183,9 +183,7 @@ pub(crate) fn resolve_local_media_root(raw: &str) -> Result<VerifiedLocalPath, L
 /// [`crate::resolve_local_workspace_root_status`] and pass that pinned physical root here; this
 /// function never resolves aliases on its own.
 pub fn verify_within_root(target_lex: &str, root: &str, require_existing_leaf: bool) -> Option<String> {
-    if safe_local_reveal_path(root).is_none() {
-        return None;
-    }
+    safe_local_reveal_path(root)?;
     #[cfg(windows)]
     {
         windows::verify_within_root(target_lex, root, require_existing_leaf)

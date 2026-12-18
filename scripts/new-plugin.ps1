@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  5-second scaffolder for OpenCode (Rune) PsychoScript plugins (.ts, .tsx, or .js).
+  Scaffolds a Shhh plugin (plugin.json plus, for script plugins, its entry module).
 
 .DESCRIPTION
   Thin PowerShell wrapper around scripts/new-plugin.mjs using Bun (preferred) or Node.js >= 18.
 
 .EXAMPLE
-  pwsh scripts/new-plugin.ps1 hello-demo
-  pwsh scripts/new-plugin.ps1 hello-demo --tsx --dir .\my-plugins
-  pwsh scripts/new-plugin.ps1 hello-demo --ts --dir .\my-plugins
+  pwsh scripts/new-plugin.ps1 ada-weather --category productivity
+  pwsh scripts/new-plugin.ps1 ada-notes --lang tsx --dir .\my-plugins
+  pwsh scripts/new-plugin.ps1 ada-agent --runtime acp --category coding --command my-agent --arg acp
 #>
 $ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot 'new-plugin.mjs'

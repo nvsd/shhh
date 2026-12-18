@@ -152,10 +152,11 @@ impl DiscordLogin {
     }
 
     async fn finish(&self, token: String, id: String, username: String, global_name: String, profile: Option<String>) -> LoginStep {
-        let (id, username, label) = if !id.is_empty() && !username.is_empty() {
-            let label = if global_name.is_empty() { username.clone() } else { global_name };
-            (id, username, label)
+        let known = !id.is_empty() && !username.is_empty();
+        let (id, username, label) = if known && !global_name.is_empty() {
+            (id, username, global_name)
         } else {
+            // The QR ticket carries the username but not the display name, so ask for it.
             let mut rest = Rest::with_base(&self.endpoints.api, Some(token.clone()));
             rest.refresh_build_number().await;
             match rest.get("/users/@me").await {
@@ -164,6 +165,7 @@ impl DiscordLogin {
                     let label = u["global_name"].as_str().filter(|s| !s.is_empty()).unwrap_or(&username).to_owned();
                     (u["id"].as_str().unwrap_or(&id).to_owned(), username, label)
                 }
+                Err(_) if known => (id, username.clone(), username),
                 Err(e) => return LoginStep::Failed { reason: format!("Discord didn't accept the sign-in: {e}") },
             }
         };
@@ -885,7 +887,7 @@ impl DiscordConnector {
                 self.sink.emit(Event::Thread(th)).await?;
             }
         }
-        to_fetch.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        to_fetch.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
         let limit_channels = if initial { CATCH_UP_CHANNELS } else { 10 };
         for (i, (last, channel, prev)) in to_fetch.into_iter().take(limit_channels).enumerate() {
             if i > 0 {

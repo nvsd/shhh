@@ -1,725 +1,362 @@
 #!/usr/bin/env node
-// 5-second zero-dependency scaffolder for OpenCode (Rune) PsychoScript plugins.
-// Runs on Bun or Node.js >= 18.
+// Scaffolds a Shhh plugin: a folder with a `plugin.json` written against the current plugin
+// contract (crates/shhh-plugin), and for script plugins an entry module that implements every
+// drawer, command and tool the manifest declares. Zero dependencies; runs on Bun or Node >= 18.
 //
 // Usage:
-//   bun scripts/new-plugin.mjs <name> [--ts|--tsx|--js] [--dir <parent-dir>] [--force]
+//   scripts/new-plugin.sh <id> [options]
+//
+// See `usage()` below, or run with --help.
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DTS_SOURCE = join(REPO_ROOT, "plugins", "opencode.d.ts");
-const TYPES_SOURCE = join(REPO_ROOT, "plugins", "types");
-const SCHEMA_SOURCE = join(REPO_ROOT, "plugins", "plugin.schema.json");
-const CONTRACT_JSON = join(REPO_ROOT, "crates", "opencode-plugin-spec", "contract.json");
-const BUILTINS_DIR = join(REPO_ROOT, "plugins");
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CONTRACT_RS = join(ROOT, "crates", "shhh-plugin", "src", "contract.rs");
+const CATALOG_RS = join(ROOT, "crates", "shhh-plugin", "src", "catalog.rs");
 
-function readContractVersion() {
-  if (!existsSync(CONTRACT_JSON)) {
-    throw new Error(`missing contract specification at ${CONTRACT_JSON}`);
-  }
-  const spec = JSON.parse(readFileSync(CONTRACT_JSON, "utf8"));
-  if (!spec || typeof spec.contract !== "string" || !spec.contract.trim()) {
-    throw new Error(`invalid "contract" version in ${CONTRACT_JSON}`);
-  }
-  return spec.contract.trim();
-}
-
-function listBuiltinIds() {
-  const ids = new Set();
-  if (!existsSync(BUILTINS_DIR)) {
-    return ids;
-  }
-  for (const entry of readdirSync(BUILTINS_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const manifestPath = join(BUILTINS_DIR, entry.name, "plugin.toml");
-    if (!existsSync(manifestPath)) {
-      continue;
-    }
-    const raw = readFileSync(manifestPath, "utf8");
-    const m = raw.match(/^\s*id\s*=\s*"([^"]+)"/m);
-    ids.add(m ? m[1] : entry.name);
-  }
-  return ids;
-}
+const RUNTIMES = ["script", "acp", "mcp"];
+const CATEGORIES = ["coding", "communications", "control", "productivity", "shopping", "other"];
+const LANGS = ["js", "ts", "tsx"];
 
 function usage() {
   return [
     "Usage:",
-    "  bun scripts/new-plugin.mjs <name> [--ts|--tsx|--js] [--dir <parent-dir>] [--force]",
+    "  scripts/new-plugin.sh <id> [options]",
+    "",
+    "<id> is the plugin id: lowercase letters, digits and '-', starting with a letter. Prefix",
+    "community plugins with your name (ada-weather).",
     "",
     "Options:",
-    "  --ts                 Generate a TypeScript plugin (init.ts, default)",
-    "  --tsx                Generate a zero-build TypeScript + JSX plugin (init.tsx)",
-    "  --js                 Generate a JavaScript plugin (init.js)",
-    "  --dir <parent-dir>   Parent directory to create <name>/ in (default: ./local-plugins)",
-    "  --force              Overwrite an existing plugin directory or shadow a built-in plugin id",
-    "  -h, --help           Show this help message",
+    `  --runtime <kind>     ${RUNTIMES.join(" | ")} (default: script)`,
+    `  --category <name>    ${CATEGORIES.join(" | ")} (default: other)`,
+    "  --name <text>        Display name (default: from the id)",
+    "  --description <text> One line on what it does",
+    `  --lang <lang>        Script plugins: ${LANGS.join(" | ")} (default: js)`,
+    "  --command <cmd>      ACP/MCP plugins: the program to start (default: a placeholder)",
+    "  --arg <arg>          ACP/MCP plugins: an argument to it; repeat for more",
+    "  --dir <parent>       Where to create <id>/ (default: ./local-plugins)",
+    "  --force              Replace an existing folder, or reuse an official plugin's id",
+    "  -h, --help           Show this help",
     "",
     "Examples:",
-    "  bun scripts/new-plugin.mjs hello-demo",
-    "  bun scripts/new-plugin.mjs hello-demo --tsx --dir ./my-plugins",
-    "  bun scripts/new-plugin.mjs hello-demo --ts --dir ./my-plugins",
-    "  bun scripts/new-plugin.mjs quick-note --js",
+    "  scripts/new-plugin.sh ada-weather --category productivity",
+    "  scripts/new-plugin.sh ada-notes --lang tsx",
+    "  scripts/new-plugin.sh ada-agent --runtime acp --category coding --command my-agent --arg acp",
+    "  scripts/new-plugin.sh ada-files --runtime mcp --command npx --arg -y --arg @ada/files-mcp",
   ].join("\n");
 }
 
 function parseArgs(argv) {
-  let name = null;
-  let lang = "ts";
-  let dir = resolve(process.cwd(), "local-plugins");
-  let force = false;
-  let help = false;
-
+  const opts = {
+    id: null,
+    runtime: "script",
+    category: "other",
+    name: null,
+    description: null,
+    lang: "js",
+    command: null,
+    args: [],
+    dir: resolve(process.cwd(), "local-plugins"),
+    force: false,
+    help: false,
+  };
+  const value = (flag, i) => {
+    const v = argv[i];
+    if (v === undefined || (v.startsWith("-") && flag !== "--arg")) {
+      throw new Error(`missing value for ${flag}`);
+    }
+    return v;
+  };
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "-h" || arg === "--help") {
-      help = true;
-    } else if (arg === "--ts") {
-      lang = "ts";
-    } else if (arg === "--tsx") {
-      lang = "tsx";
-    } else if (arg === "--js") {
-      lang = "js";
-    } else if (arg === "--force") {
-      force = true;
-    } else if (arg === "--dir") {
-      const next = argv[++i];
-      if (!next || next.startsWith("-")) {
-        throw new Error("missing value for --dir");
-      }
-      dir = resolve(next);
-    } else if (arg.startsWith("--dir=")) {
-      const val = arg.slice("--dir=".length);
-      if (!val || val.startsWith("-")) {
-        throw new Error("missing value for --dir");
-      }
-      dir = resolve(val);
-    } else if (arg.startsWith("-")) {
-      throw new Error(`unknown option: ${arg}`);
-    } else if (name === null) {
-      name = arg;
-    } else {
-      throw new Error(`unexpected argument: ${arg}`);
+    let arg = argv[i];
+    let inline = null;
+    const eq = arg.indexOf("=");
+    if (arg.startsWith("--") && eq > 0) {
+      inline = arg.slice(eq + 1);
+      arg = arg.slice(0, eq);
+    }
+    const take = () => (inline !== null ? inline : value(arg, ++i));
+    switch (arg) {
+      case "-h":
+      case "--help":
+        opts.help = true;
+        break;
+      case "--force":
+        opts.force = true;
+        break;
+      case "--runtime":
+        opts.runtime = oneOf("runtime", take(), RUNTIMES);
+        break;
+      case "--category":
+        opts.category = oneOf("category", take(), CATEGORIES);
+        break;
+      case "--lang":
+        opts.lang = oneOf("lang", take(), LANGS);
+        break;
+      case "--name":
+        opts.name = take();
+        break;
+      case "--description":
+        opts.description = take();
+        break;
+      case "--command":
+        opts.command = take();
+        break;
+      case "--arg":
+        opts.args.push(take());
+        break;
+      case "--dir":
+        opts.dir = resolve(take());
+        break;
+      default:
+        if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
+        if (opts.id !== null) throw new Error(`unexpected argument: ${arg}`);
+        opts.id = arg;
     }
   }
-
-  return { name, lang, dir, force, help };
+  return opts;
 }
 
-function validateId(id) {
-  if (!id) {
-    throw new Error("missing plugin <name>");
+function oneOf(what, v, allowed) {
+  if (!allowed.includes(v)) {
+    throw new Error(`unknown ${what} "${v}" (expected ${allowed.join(", ")})`);
   }
-  if (id.length > 64) {
-    throw new Error(`plugin id "${id}" exceeds 64 characters`);
-  }
-  if (!/^[a-z][a-z0-9-]*$/.test(id) || id.endsWith("-") || id.includes("--")) {
+  return v;
+}
+
+// Same rule as `shhh_plugin::PluginId::new`.
+function checkId(id) {
+  if (!id) throw new Error("missing plugin <id>");
+  if (id.length > 64 || !/^[a-z][a-z0-9-]*$/.test(id)) {
     throw new Error(
-      `plugin id "${id}" must be lowercase kebab-case (^[a-z][a-z0-9-]*$, no trailing or repeated hyphens)`,
+      `bad plugin id "${id}": use lowercase letters, digits and '-', starting with a letter, at most 64 characters`,
     );
   }
 }
 
-function toTitle(id) {
+// `ContractVersion::CURRENT` from crates/shhh-plugin/src/contract.rs, so a manifest is always
+// written against the contract this checkout's Shhh speaks.
+function contractVersion() {
+  const src = readFileSync(CONTRACT_RS, "utf8");
+  const m = src.match(/CURRENT:\s*ContractVersion\s*=\s*ContractVersion\s*\{\s*major:\s*(\d+),\s*minor:\s*(\d+)\s*\}/);
+  if (!m) throw new Error(`can't find ContractVersion::CURRENT in ${relative(ROOT, CONTRACT_RS)}`);
+  return `${m[1]}.${m[2]}`;
+}
+
+// Ids of the official plugins in crates/shhh-plugin/src/catalog.rs: each `plugin(` call opens
+// with its id string.
+function officialIds() {
+  if (!existsSync(CATALOG_RS)) return new Set();
+  const src = readFileSync(CATALOG_RS, "utf8");
+  return new Set([...src.matchAll(/\bplugin\(\s*"([a-z][a-z0-9-]*)"/g)].map((m) => m[1]));
+}
+
+function titleCase(id) {
   return id
     .split("-")
-    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
     .join(" ");
 }
 
-function writeUtf8Lf(filePath, content) {
-  const normalized = content.replace(/\r\n/g, "\n");
-  writeFileSync(filePath, normalized.endsWith("\n") ? normalized : `${normalized}\n`, "utf8");
-}
-
-function installedSchemaSupportsContract(schemaPath, required) {
-  try {
-    const raw = readFileSync(schemaPath, "utf8");
-    const parsed = JSON.parse(raw);
-    const pat = parsed?.properties?.contract?.pattern ?? "";
-    const enumVals = parsed?.properties?.contract?.enum;
-    if (Array.isArray(enumVals) && !enumVals.includes(required)) return false;
-    if (pat && !new RegExp(pat).test(required)) return false;
-    const dtsPath = join(dirname(schemaPath), "opencode.d.ts");
-    if (!existsSync(dtsPath)) return false;
-    const dtsHead = readFileSync(dtsPath, "utf8").slice(0, 512);
-    const m = dtsHead.match(/contract\s+(\d+)\.(\d+)/i);
-    if (!m) return false;
-    const [reqMaj, reqMin] = required.split(".").map(Number);
-    return Number(m[1]) === reqMaj && Number(m[2]) >= reqMin;
-  } catch {
-    return false;
-  }
-}
-
-function findInstalledGuiTypes(startDir, contractVersion) {
-  let cur = resolve(startDir);
-  while (true) {
-    const candidate = join(cur, "node_modules", "@opencode", "plugin", "gui-experimental", "plugin.schema.json");
-    if (existsSync(candidate) && installedSchemaSupportsContract(candidate, contractVersion)) return candidate;
-    const parent = dirname(cur);
-    if (parent === cur) return null;
-    cur = parent;
-  }
-}
-
-function makeManifest(id, title, entry, contractVersion, schemaRef) {
-  return [
-    `#:schema ${schemaRef}`,
-    `id = ${JSON.stringify(id)}`,
-    `name = ${JSON.stringify(title)}`,
-    `version = "0.1.0"`,
-    `description = ${JSON.stringify(`${title} plugin for OpenCode (Rune)`)}`,
-    `contract = ${JSON.stringify(contractVersion)}`,
-    `entry = ${JSON.stringify(entry)}`,
-    `capabilities = []`,
-  ].join("\n");
-}
-
-function makeInitTs(id, title) {
-  return `import plugin from "@opencode/plugin";
-import ui from "@opencode/ui";
-
-interface PluginState {
-  clicks: number;
-  status: string;
-}
-
-export default plugin.defineWindow((ctx) => {
-  const { Layout, Toast } = ctx.services;
-  const changed = ctx.CreateSignal();
-  const state: PluginState = {
-    clicks: 0,
-    status: "Ready",
+function manifest(opts, contract) {
+  const name = opts.name ?? titleCase(opts.id);
+  const base = {
+    contract,
+    id: opts.id,
+    name,
+    version: "0.1.0",
+    description: opts.description ?? `TODO: one line on what ${name} does.`,
+    category: opts.category,
+    publisher: "community",
+    stage: "preview",
   };
-
-  let resetTimer: number | null = null;
-
-  // Clean up pending timers automatically on hot reload or teardown.
-  task.signal.addEventListener(
-    "abort",
-    () => {
-      if (resetTimer !== null) {
-        clearTimeout(resetTimer);
-        resetTimer = null;
-      }
-    },
-    { once: true },
-  );
-
-  function triggerPing(): void {
-    state.clicks += 1;
-    state.status = "Working…";
-    changed.Fire();
-
-    if (resetTimer !== null) {
-      clearTimeout(resetTimer);
-    }
-    resetTimer = setTimeout(() => {
-      resetTimer = null;
-      if (task.signal.aborted) {
-        return;
-      }
-      state.status = "Ready";
-      changed.Fire();
-      Toast.Success(${JSON.stringify(title)}, \`Completed ping #\${state.clicks}\`);
-    }, 350);
+  const slug = opts.id.split("-").pop();
+  switch (opts.runtime) {
+    case "script":
+      return {
+        ...base,
+        runtime: { kind: "script", entry: `init.${opts.lang}` },
+        contributes: {
+          drawers: [{ id: "main", title: name }],
+          commands: [{ id: "open", title: `Open ${name}`, slash: slug, opens: "main" }],
+          tools: [{ name: "status", description: `What ${name} shows right now.` }],
+          voice: [{ phrases: [`open ${name.toLowerCase()}`], run: { command: "open" } }],
+        },
+      };
+    case "acp":
+      return {
+        ...base,
+        runtime: { kind: "acp", command: opts.command ?? "TODO-agent-command", args: opts.args.length ? opts.args : ["acp"] },
+        contributes: {
+          voice: [{ phrases: [`ask ${name.toLowerCase()} to {task}`], run: "agent" }],
+        },
+      };
+    case "mcp":
+      return {
+        ...base,
+        runtime: { kind: "mcp", command: opts.command ?? "TODO-server-command", args: opts.args },
+        contributes: {},
+      };
   }
-
-  ctx.AddCommand({
-    id: "open",
-    title: ${JSON.stringify(`Open ${title}`)},
-    description: ${JSON.stringify(`Opens the ${title} panel and shows a toast`)},
-    group: ${JSON.stringify(title)},
-    requiresSession: true,
-    run: () => {
-      Layout.OpenPanel("main");
-      Toast.Info(${JSON.stringify(title)}, "Panel opened");
-    },
-  });
-
-  ctx.AddPanel({
-    id: "main",
-    title: ${JSON.stringify(title)},
-    description: ${JSON.stringify(`Starter panel for ${id}`)},
-    icon: "code",
-    render: (view) => {
-      return view.Memo(
-        "panel-body",
-        \`\${state.clicks}:\${state.status}\`,
-        () =>
-          ui.col({ w: "full", h: "full", pad: 16, gap: 12 }, [
-            ui.text(${JSON.stringify(title)}, {
-              size: 16,
-              weight: "semibold",
-              color: "text-strong",
-            }),
-            ui.rich(
-              [
-                "Plugin ",
-                { text: ${JSON.stringify(id)}, mono: true, color: "text-interactive" },
-                " is running on contract ",
-                { text: ctx.contract, bold: true, mono: true },
-                ". Status: ",
-                {
-                  text: state.status,
-                  bold: true,
-                  color: state.status === "Ready" ? "status-success" : "status-warning",
-                },
-                ".",
-              ],
-              { size: 13, lineHeight: 20, color: "text-base", wrap: true },
-            ),
-            ui.row({ gap: 8, align: "center" }, [
-              ui.button({
-                key: "${id}-ping",
-                text: \`Run ping (\${state.clicks})\`,
-                variant: "contrast",
-                onPress: () => {
-                  triggerPing();
-                },
-              }),
-              ui.button({
-                key: "${id}-log",
-                text: "Log status",
-                variant: "ghost",
-                onPress: () => {
-                  console.log(\`[${id}] clicks=\${state.clicks} status=\${state.status}\`);
-                  Toast.Info(${JSON.stringify(title)}, "Logged status to Plugin Inspector");
-                },
-              }),
-            ]),
-          ]),
-      );
-    },
-  });
-
-  console.log(\`[${id}] loaded on contract \${ctx.contract}\`);
-});
-`;
+  throw new Error(`unknown runtime ${opts.runtime}`);
 }
 
-function makeInitJs(id, title) {
-  return `const plugin = require("@opencode/plugin");
-const ui = require("@opencode/ui");
-
-module.exports = plugin.defineWindow((ctx) => {
-  const { Layout, Toast } = ctx.services;
-  const changed = ctx.CreateSignal();
-  const state = {
-    clicks: 0,
-    status: "Ready",
-  };
-
-  /** @type {number | null} */
-  let resetTimer = null;
-
-  // Clean up pending timers automatically on hot reload or teardown.
-  task.signal.addEventListener(
-    "abort",
-    () => {
-      if (resetTimer !== null) {
-        clearTimeout(resetTimer);
-        resetTimer = null;
-      }
-    },
-    { once: true },
-  );
-
-  function triggerPing() {
-    state.clicks += 1;
-    state.status = "Working…";
-    changed.Fire();
-
-    if (resetTimer !== null) {
-      clearTimeout(resetTimer);
-    }
-    resetTimer = setTimeout(() => {
-      resetTimer = null;
-      if (task.signal.aborted) {
-        return;
-      }
-      state.status = "Ready";
-      changed.Fire();
-      Toast.Success(${JSON.stringify(title)}, \`Completed ping #\${state.clicks}\`);
-    }, 350);
-  }
-
-  ctx.AddCommand({
-    id: "open",
-    title: ${JSON.stringify(`Open ${title}`)},
-    description: ${JSON.stringify(`Opens the ${title} panel and shows a toast`)},
-    group: ${JSON.stringify(title)},
-    requiresSession: true,
-    run: () => {
-      Layout.OpenPanel("main");
-      Toast.Info(${JSON.stringify(title)}, "Panel opened");
-    },
-  });
-
-  ctx.AddPanel({
-    id: "main",
-    title: ${JSON.stringify(title)},
-    description: ${JSON.stringify(`Starter panel for ${id}`)},
-    icon: "code",
-    render: (view) => {
-      return view.Memo(
-        "panel-body",
-        \`\${state.clicks}:\${state.status}\`,
-        () =>
-          ui.col({ w: "full", h: "full", pad: 16, gap: 12 }, [
-            ui.text(${JSON.stringify(title)}, {
-              size: 16,
-              weight: "semibold",
-              color: "text-strong",
-            }),
-            ui.rich(
-              [
-                "Plugin ",
-                { text: ${JSON.stringify(id)}, mono: true, color: "text-interactive" },
-                " is running on contract ",
-                { text: ctx.contract, bold: true, mono: true },
-                ". Status: ",
-                {
-                  text: state.status,
-                  bold: true,
-                  color: state.status === "Ready" ? "status-success" : "status-warning",
-                },
-                ".",
-              ],
-              { size: 13, lineHeight: 20, color: "text-base", wrap: true },
-            ),
-            ui.row({ gap: 8, align: "center" }, [
-              ui.button({
-                key: "${id}-ping",
-                text: \`Run ping (\${state.clicks})\`,
-                variant: "contrast",
-                onPress: () => {
-                  triggerPing();
-                },
-              }),
-              ui.button({
-                key: "${id}-log",
-                text: "Log status",
-                variant: "ghost",
-                onPress: () => {
-                  console.log(\`[${id}] clicks=\${state.clicks} status=\${state.status}\`);
-                  Toast.Info(${JSON.stringify(title)}, "Logged status to Plugin Inspector");
-                },
-              }),
-            ]),
-          ]),
-      );
-    },
-  });
-
-  console.log(\`[${id}] loaded on contract \${ctx.contract}\`);
-});
-`;
-}
-
-function makeInitTsx(id, title) {
-  return `import plugin from "@opencode/plugin";
-
-interface PluginState {
-  clicks: number;
-  status: "Ready" | "Working…";
-}
-
-interface StatBadgeProps {
-  label: string;
-  value: string;
-  tone?: Tone;
-}
-
-function StatBadge({ label, value, tone = "accent" }: StatBadgeProps): UiNode {
-  const accent: Color =
-    tone === "success"
-      ? "status-success"
-      : tone === "warning"
-        ? "status-warning"
-        : tone === "danger"
-          ? "status-danger"
-          : "text-interactive";
-  return (
-    <row
-      px={8}
-      py={4}
-      gap={6}
-      radius={6}
-      align="center"
-      fill="surface-1"
-      border="border-weak"
-      borderWidth={1}
-    >
-      <text size={11} color="text-weak">
-        {label}
-      </text>
-      <text size={11} weight="semibold" mono color={accent}>
-        {value}
-      </text>
-    </row>
-  );
-}
-
-export default plugin.defineWindow((ctx) => {
-  const { Layout, Toast } = ctx.services;
-  const changed = ctx.CreateSignal();
-  const state: PluginState = {
-    clicks: 0,
-    status: "Ready",
-  };
-
-  let resetTimer: number | null = null;
-
-  // Clean up pending timers automatically on hot reload or teardown.
-  task.signal.addEventListener(
-    "abort",
-    () => {
-      if (resetTimer !== null) {
-        clearTimeout(resetTimer);
-        resetTimer = null;
-      }
-    },
-    { once: true },
-  );
-
-  function triggerPing(): void {
-    state.clicks += 1;
-    state.status = "Working…";
-    changed.Fire();
-
-    if (resetTimer !== null) {
-      clearTimeout(resetTimer);
-    }
-    resetTimer = setTimeout(() => {
-      resetTimer = null;
-      if (task.signal.aborted) {
-        return;
-      }
-      state.status = "Ready";
-      changed.Fire();
-      Toast.Success(${JSON.stringify(title)}, \`Completed ping #\${state.clicks}\`);
-    }, 350);
-  }
-
-  ctx.AddCommand({
-    id: "open",
-    title: ${JSON.stringify(`Open ${title}`)},
-    description: ${JSON.stringify(`Opens the ${title} panel and shows a toast`)},
-    group: ${JSON.stringify(title)},
-    requiresSession: true,
-    run: () => {
-      Layout.OpenPanel("main");
-      Toast.Info(${JSON.stringify(title)}, "Panel opened");
-    },
-  });
-
-  ctx.AddPanel({
-    id: "main",
-    title: ${JSON.stringify(title)},
-    description: ${JSON.stringify(`Starter TSX panel for ${id}`)},
-    icon: "code",
-    render: (view) =>
-      view.Memo("panel-body", \`\${state.clicks}:\${state.status}\`, () => (
-        <col w="full" h="full" pad={16} gap={12}>
-          <row gap={8} align="center">
-            <icon size={16} color="text-interactive">
-              code
-            </icon>
-            <text size={16} weight="semibold" color="text-strong">
-              ${title}
-            </text>
-          </row>
-          <row gap={8} align="center">
-            <StatBadge label="Contract" value={ctx.contract} />
-            <StatBadge
-              label="Status"
-              value={state.status}
-              tone={state.status === "Ready" ? "success" : "warning"}
-            />
-            <StatBadge label="Pings" value={String(state.clicks)} />
-          </row>
-          <rich size={13} lineHeight={20} color="text-base" wrap>
-            {"Plugin "}
-            {{ text: ${JSON.stringify(id)}, mono: true, color: "text-interactive" }}
-            {" renders native zero-build JSX directly into Rune elements."}
-          </rich>
-          <row gap={8} align="center">
-            <button
-              key="${id}-ping"
-              text={\`Run ping (\${state.clicks})\`}
-              variant="contrast"
-              onPress={() => {
-                triggerPing();
-              }}
-            />
-            <button
-              key="${id}-log"
-              text="Log status"
-              variant="ghost"
-              onPress={() => {
-                console.log(\`[${id}] clicks=\${state.clicks} status=\${state.status}\`);
-                Toast.Info(${JSON.stringify(title)}, "Logged status to Plugin Inspector");
-              }}
-            />
+function entrySource(lang, name, slug) {
+  const ts = lang !== "js";
+  const view = ts ? "view: unknown" : "view";
+  const input = ts ? "_input: unknown" : "_input";
+  const count = ts ? "let presses: number = 0;" : "let presses = 0;";
+  const body =
+    lang === "tsx"
+      ? `      return (
+        <col pad={16} gap={8}>
+          {ui.text(\`${name}: pressed \${presses} times\`)}
+          <row key="press" px={10} py={4} radius={6} fill="control-off" onPress={() => { presses += 1; }}>
+            Press
           </row>
         </col>
-      )),
-  });
+      );`
+      : `      return ui.col({ pad: 16, gap: 8 }, [
+        ui.text(\`${name}: pressed \${presses} times\`),
+        ui.row(
+          { key: "press", px: 10, py: 4, radius: 6, fill: "control-off", onPress() { presses += 1; } },
+          ["Press"],
+        ),
+      ]);`;
+  return `// ${name}: a Shhh script plugin. Runs in Rune's Psychoscript VM inside Shhh, with no file
+// system, network or process access. \`require\` reaches only this folder, @rune/ui and
+// @rune/signal.
+//
+// Every key below matches an id declared under \`contributes\` in plugin.json: rename or add
+// one in both places. Shhh reads \`module.exports\`, so keep it (not \`export default\`).
+const ui = require("@rune/ui");
 
-  console.log(\`[${id}] loaded TSX plugin on contract \${ctx.contract}\`);
-});
+${count}
+
+module.exports = {
+  drawers: {
+    // Draws the drawer. Called again whenever the plugin's state changes.
+    main(${view}) {
+${body}
+    },
+  },
+  commands: {
+    // Runs from /${slug}, the command palette or voice. "opens" in plugin.json opens the drawer.
+    open() {},
+  },
+  tools: {
+    // The assistant can call this. Takes and returns plain JSON-like values.
+    status(${input}) {
+      return { presses };
+    },
+  },
+};
 `;
 }
 
-function makeTsconfig(lang, usePackageExtends) {
-  if (usePackageExtends) {
-    return JSON.stringify({ extends: "@opencode/plugin/gui-experimental/tsconfig.json" }, null, 2);
+function readme(opts, m) {
+  const lines = [
+    `# ${m.name}`,
+    "",
+    m.description,
+    "",
+    `A Shhh ${opts.runtime} plugin, written against plugin contract ${m.contract}.`,
+    "",
+    "## Files",
+    "",
+    "- `plugin.json`: the manifest. Its shape is `shhh_plugin::Manifest` (crates/shhh-plugin).",
+  ];
+  if (opts.runtime === "script") {
+    lines.push(
+      `- \`init.${opts.lang}\`: the entry module. It implements every drawer, command and tool`,
+      "  that `plugin.json` declares under `contributes`.",
+      "",
+      "Script plugins run in Rune's Psychoscript VM, the same one",
+      "`crates/shhh-plugin-script/sample/counter` uses. No build step: TypeScript and JSX compile",
+      "on load.",
+    );
+  } else if (opts.runtime === "acp") {
+    lines.push(
+      "",
+      "Shhh starts `runtime.command` with `runtime.args` and talks to it over the Agent Client",
+      "Protocol (https://agentclientprotocol.com) on stdin/stdout. Voice phrases with",
+      '`"run": "agent"` hand what was said to the agent as a prompt.',
+    );
+  } else {
+    lines.push(
+      "",
+      "Shhh starts `runtime.command` with `runtime.args` as a Model Context Protocol server",
+      "(https://modelcontextprotocol.io) over stdio. Every tool it lists becomes something the",
+      "assistant can do; add voice phrases under `contributes.voice` that run those tools.",
+    );
   }
-  const isJs = lang === "js";
-  const compilerOptions = {
-    target: "ES2021",
-    module: "Preserve",
-    moduleResolution: "Bundler",
-    jsx: "react",
-    jsxFactory: "__rune_jsx",
-    jsxFragmentFactory: "__rune_frag",
-    strict: true,
-    noEmit: true,
-    esModuleInterop: true,
-    allowJs: true,
-    checkJs: true,
-    lib: ["ES2023"],
-    types: [],
-    paths: {
-      "@opencode/plugin": ["./types/plugin.d.ts"],
-      "@opencode/ui": ["./types/ui.d.ts"],
-      "@rune/ui": ["./types/ui.d.ts"],
-    },
-  };
-  const include = isJs
-    ? ["./opencode.d.ts", "./**/*.js", "./**/*.jsx"]
-    : ["./opencode.d.ts", "./**/*.ts", "./**/*.tsx"];
-  return JSON.stringify({ compilerOptions, include }, null, 2);
-}
-
-function quoteShellPath(p) {
-  if (/^[A-Za-z0-9_./:\\-]+$/.test(p)) {
-    return p;
-  }
-  if (process.platform === "win32") {
-    return `"${p.replace(/"/g, '""')}"`;
-  }
-  return `'${p.replace(/'/g, "'\\''")}'`;
+  lines.push(
+    "",
+    "## Contributions",
+    "",
+    "Under `contributes` a plugin can declare `drawers`, `commands` (with optional `keys`,",
+    "`slash` and `opens`), `tools`, and `voice` intents whose `run` is `{ \"command\": id }`,",
+    '`{ "tool": name }`, or `"agent"` (ACP only). Phrases may hold `{slots}` the voice router',
+    "fills in.",
+    "",
+  );
+  return lines.join("\n");
 }
 
 function main() {
   let opts;
   try {
     opts = parseArgs(process.argv.slice(2));
-  } catch (err) {
-    console.error(`error: ${err.message}\n`);
-    console.error(usage());
-    process.exit(1);
+  } catch (e) {
+    console.error(`error: ${e.message}\n\n${usage()}`);
+    process.exit(2);
   }
-
   if (opts.help) {
     console.log(usage());
-    process.exit(0);
+    return;
   }
-
   try {
-    validateId(opts.name);
-  } catch (err) {
-    console.error(`error: ${err.message}\n`);
-    console.error(usage());
+    checkId(opts.id);
+    if (opts.runtime === "script" && (opts.command || opts.args.length)) {
+      throw new Error("--command and --arg are for acp and mcp plugins");
+    }
+    if (officialIds().has(opts.id) && !opts.force) {
+      throw new Error(`"${opts.id}" is an official plugin's id; pick another (or pass --force)`);
+    }
+    const dest = join(opts.dir, opts.id);
+    if (existsSync(dest)) {
+      if (!opts.force) throw new Error(`${dest} already exists (pass --force to replace it)`);
+      rmSync(dest, { recursive: true, force: true });
+    }
+    const m = manifest(opts, contractVersion());
+    mkdirSync(dest, { recursive: true });
+    writeFileSync(join(dest, "plugin.json"), JSON.stringify(m, null, 2) + "\n");
+    const written = ["plugin.json"];
+    if (opts.runtime === "script") {
+      const entry = `init.${opts.lang}`;
+      const slug = opts.id.split("-").pop();
+      writeFileSync(join(dest, entry), entrySource(opts.lang, m.name, slug));
+      written.push(entry);
+    }
+    writeFileSync(join(dest, "README.md"), readme(opts, m));
+    written.push("README.md");
+
+    const shown = relative(process.cwd(), dest) || ".";
+    console.log(`Created ${opts.runtime} plugin "${opts.id}" (contract ${m.contract}) in ${shown}/`);
+    for (const f of written) console.log(`  ${f}`);
+    if (opts.runtime !== "script" && !opts.command) {
+      console.log(`Next: set runtime.command in ${shown}/plugin.json to the program Shhh should start.`);
+    }
+    if (!opts.description) {
+      console.log(`Next: write the description in ${shown}/plugin.json.`);
+    }
+  } catch (e) {
+    console.error(`error: ${e.message}`);
     process.exit(1);
   }
-
-  let contractVersion;
-  try {
-    contractVersion = readContractVersion();
-  } catch (err) {
-    console.error(`error: ${err.message}`);
-    process.exit(1);
-  }
-
-  const builtins = listBuiltinIds();
-  if (builtins.has(opts.name) && !opts.force) {
-    console.error(
-      `error: plugin id "${opts.name}" shadows a built-in plugin in plugins/${opts.name}/plugin.toml.`,
-    );
-    console.error("Choose a different id or pass --force if you intentionally want to override it.");
-    process.exit(1);
-  }
-
-  if (!existsSync(DTS_SOURCE)) {
-    console.error(`error: missing ambient types at ${DTS_SOURCE}`);
-    process.exit(1);
-  }
-
-  const targetDir = join(opts.dir, opts.name);
-  if (existsSync(targetDir)) {
-    if (!opts.force) {
-      console.error(`error: directory already exists: ${targetDir}`);
-      console.error("Pass --force to overwrite it.");
-      process.exit(1);
-    }
-    if (!statSync(targetDir).isDirectory()) {
-      console.error(`error: target path exists and is not a directory: ${targetDir}`);
-      process.exit(1);
-    }
-  }
-
-  const entry = opts.lang === "tsx" ? "init.tsx" : opts.lang === "ts" ? "init.ts" : "init.js";
-  const title = toTitle(opts.name);
-
-  mkdirSync(targetDir, { recursive: true });
-  for (const stale of ["init.ts", "init.tsx", "init.js", "init.jsx"]) {
-    if (stale !== entry) {
-      rmSync(join(targetDir, stale), { force: true });
-    }
-  }
-  const installedSchema = findInstalledGuiTypes(targetDir, contractVersion);
-  const usePackage = installedSchema !== null;
-  const schemaRef = usePackage ? relative(targetDir, installedSchema).replace(/\\/g, "/") : "./plugin.schema.json";
-  writeUtf8Lf(join(targetDir, "plugin.toml"), makeManifest(opts.name, title, entry, contractVersion, schemaRef));
-  writeUtf8Lf(
-    join(targetDir, entry),
-    opts.lang === "tsx"
-      ? makeInitTsx(opts.name, title)
-      : opts.lang === "ts"
-        ? makeInitTs(opts.name, title)
-        : makeInitJs(opts.name, title),
-  );
-  writeUtf8Lf(join(targetDir, "tsconfig.json"), makeTsconfig(opts.lang, usePackage));
-  if (!usePackage) {
-    copyFileSync(DTS_SOURCE, join(targetDir, "opencode.d.ts"));
-    if (existsSync(SCHEMA_SOURCE)) copyFileSync(SCHEMA_SOURCE, join(targetDir, "plugin.schema.json"));
-    if (existsSync(TYPES_SOURCE)) {
-      mkdirSync(join(targetDir, "types"), { recursive: true });
-      for (const f of readdirSync(TYPES_SOURCE)) {
-        if (f.endsWith(".d.ts")) copyFileSync(join(TYPES_SOURCE, f), join(targetDir, "types", f));
-      }
-    }
-  }
-
-  console.log(`Created OpenCode plugin "${opts.name}" (${opts.lang.toUpperCase()}) in ${targetDir}`);
-  console.log("");
-  console.log("Files:");
-  console.log(`  - ${join(targetDir, "plugin.toml")}`);
-  console.log(`  - ${join(targetDir, entry)}`);
-  console.log(`  - ${join(targetDir, "tsconfig.json")}`);
-  console.log(`  - ${join(targetDir, "opencode.d.ts")}`);
-  console.log("");
-  console.log("Next:");
-  console.log(`  opencode-desktop --plugin-dir ${quoteShellPath(targetDir)} --plugin-hot`);
 }
 
 main();

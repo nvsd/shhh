@@ -4,7 +4,7 @@ use wasm_bindgen::JsValue;
 
 /// Default response body cap when a caller does not set an explicit per-request limit (`64 MiB`).
 pub(crate) const DEFAULT_BODY_LIMIT: u64 = 64 << 20;
-/// Multi-message session page body cap (`32 MiB`, matching `opencode-kit::client::http`).
+/// Multi-message session page body cap (`32 MiB`).
 pub(crate) const MESSAGE_BODY_LIMIT: u64 = 32 << 20;
 /// Single-message fallback body cap (`64 MiB` on `wasm32`).
 pub(crate) const SINGLE_MESSAGE_BODY_LIMIT: u64 = 64 << 20;

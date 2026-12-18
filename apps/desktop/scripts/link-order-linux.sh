@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Linux link of opencode-desktop with the functions a launch runs laid out first and together,
+# The Linux link of shhh with the functions a launch runs laid out first and together,
 # so a launch whose exe is not in memory reads few pages of it. Cargo calls this as the linker for
 # the Linux targets (`.cargo/config.toml`); every link but the app's exe goes to cc untouched.
 #
@@ -22,10 +22,10 @@
 # The order is an optimisation and never fails a build: with no list, no inspection tool, a linker
 # that is not lld (it alone takes an order), or a link that fails with the order, the exe is linked
 # exactly as it would be without this script, and the build log says so in one line.
-# OPENCODE_RUNE_LINK_ORDER=0 links without it. Beside the exe it writes <exe>.link-order.txt.
+# SHHH_LINK_ORDER=0 links without it. Beside the exe it writes <exe>.link-order.txt.
 set -uo pipefail
 
-cc_bin=${OPENCODE_RUNE_CC:-cc}
+cc_bin=${SHHH_CC:-cc}
 
 zig_cc=0
 case "$cc_bin" in
@@ -134,10 +134,10 @@ run_link() {
 
 # Anything this script does not order is handed on at once (still benefiting from auto-detected linker).
 case "$(basename "${out:-none}")" in
-  opencode-desktop | opencode_desktop-*) ;;
+  shhh | shhh_app-*) ;;
   *) run_link "$@" ;;
 esac
-[ "${OPENCODE_RUNE_LINK_ORDER:-1}" = 1 ] || run_link "$@"
+[ "${SHHH_LINK_ORDER:-1}" = 1 ] || run_link "$@"
 
 note() {
   echo "link order: $1" >&2
@@ -146,8 +146,8 @@ note() {
 rm -f "$out.link-order.txt"
 
 pgo_dir=$(CDPATH= cd -- "$(dirname "$0")" >/dev/null && pwd)/../pgo
-if [ -n "${OPENCODE_RUNE_ORDER_LIST:-}" ]; then
-  list=$OPENCODE_RUNE_ORDER_LIST
+if [ -n "${SHHH_ORDER_LIST:-}" ]; then
+  list=$SHHH_ORDER_LIST
 elif [ -s "$pgo_dir/startup-order-linux.txt" ]; then
   list=$pgo_dir/startup-order-linux.txt
 else
@@ -180,7 +180,7 @@ if [ "$zig_cc" = 1 ]; then
     note "no readelf or objdump; linked without the order"
     exec "$cc_bin" "$@"
   fi
-  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || exec "$cc_bin" "$@"
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/shhh-order.XXXXXX") || exec "$cc_bin" "$@"
   trap 'rm -rf "$tmpdir"' EXIT
   order="$tmpdir/order"
   # Match each listed function against the actual .text.* input section names (including
@@ -258,7 +258,7 @@ if ! command -v nm >/dev/null 2>&1; then
   run_link "$@"
 fi
 
-tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/opencode-order.XXXXXX") || run_link "$@"
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/shhh-order.XXXXXX") || run_link "$@"
 trap 'rm -rf "$tmpdir"' EXIT
 order="$tmpdir/order"
 # nm prints archive member headers (ending in ':') and complaints about non-object members: skip

@@ -40,8 +40,8 @@ impl RangeReconciler {
                 h.update(&r.timestamp.to_le_bytes());
                 h.update(r.id.as_bytes());
                 let digest = h.finalize();
-                for i in 0..16 {
-                    xor[i] ^= digest.as_bytes()[i];
+                for (x, d) in xor.iter_mut().zip(digest.as_bytes()) {
+                    *x ^= d;
                 }
                 count += 1;
             }
@@ -58,11 +58,9 @@ impl RangeReconciler {
         end_ts: u64,
         leaf_threshold: usize,
     ) -> (Vec<String>, Vec<String>, usize) {
-        let mut need = Vec::new();
-        let mut have = Vec::new();
-        let mut rounds = 0usize;
-        self.bisect(peer, start_ts, end_ts, leaf_threshold.max(1), &mut need, &mut have, &mut rounds);
-        (need, have, rounds)
+        let mut diff = Diff::default();
+        self.bisect(peer, start_ts, end_ts, leaf_threshold.max(1), &mut diff);
+        (diff.need, diff.have, diff.rounds)
     }
 
     fn bisect(
@@ -71,10 +69,9 @@ impl RangeReconciler {
         start_ts: u64,
         end_ts: u64,
         leaf_threshold: usize,
-        need: &mut Vec<String>,
-        have: &mut Vec<String>,
-        rounds: &mut usize,
+        diff: &mut Diff,
     ) {
+        let Diff { need, have, rounds } = diff;
         *rounds += 1;
         let mine = self.fingerprint(start_ts, end_ts);
         let theirs = peer.fingerprint(start_ts, end_ts);
@@ -109,7 +106,15 @@ impl RangeReconciler {
         }
 
         let mid = start_ts + (end_ts - start_ts) / 2;
-        self.bisect(peer, start_ts, mid, leaf_threshold, need, have, rounds);
-        self.bisect(peer, mid, end_ts, leaf_threshold, need, have, rounds);
+        self.bisect(peer, start_ts, mid, leaf_threshold, diff);
+        self.bisect(peer, mid, end_ts, leaf_threshold, diff);
     }
+}
+
+/// What a reconciliation found so far: IDs to fetch from the peer, IDs to send it, and rounds.
+#[derive(Default)]
+struct Diff {
+    need: Vec<String>,
+    have: Vec<String>,
+    rounds: usize,
 }

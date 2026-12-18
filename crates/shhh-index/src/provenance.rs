@@ -124,11 +124,11 @@ impl ProvenanceDoc {
             if sp.text.is_empty() {
                 continue;
             }
-            if let Some(last) = self.spans.last_mut() {
-                if last.origin == sp.origin {
-                    last.text.push_str(&sp.text);
-                    continue;
-                }
+            if let Some(last) = self.spans.last_mut()
+                && last.origin == sp.origin
+            {
+                last.text.push_str(&sp.text);
+                continue;
             }
             self.spans.push(sp);
         }

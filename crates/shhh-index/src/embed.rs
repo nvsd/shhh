@@ -22,7 +22,7 @@ pub struct FeatureHashEmbedder {
 
 impl FeatureHashEmbedder {
     pub fn new(dims: usize) -> Self {
-        assert!(dims >= 64 && dims % 64 == 0, "dims must be a multiple of 64");
+        assert!(dims >= 64 && dims.is_multiple_of(64), "dims must be a multiple of 64");
         Self { dims }
     }
 

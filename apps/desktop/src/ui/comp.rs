@@ -1063,7 +1063,7 @@ fn table<S: 'static>(rows: &[Vec<shhh_gmail::doc::Inline>], header: bool, key: &
             if figure {
                 f = f.features("'tnum' 1");
             }
-            let ink = if head { t.ink2 } else if i == 0 && cols > 1 { t.ink2 } else { tone.color };
+            let ink = if head || (i == 0 && cols > 1) { t.ink2 } else { tone.color };
             let p = prose::<S>(cell, MailInk { font: f, color: ink, ..tone }, t);
             let cellbox = if figure { el().shrink().items_end().child(p) } else { el().grow(1.0).shrink().min_w(0.0).child(p) };
             line = line.child(cellbox.key(format!("c{i}")));

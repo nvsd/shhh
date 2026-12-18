@@ -208,6 +208,9 @@ fn closing(s: &str, delim: &str) -> Option<usize> {
     None
 }
 
+/// Emits the runs a matched inline span produces.
+type PushRuns = Box<dyn FnOnce(&mut Vec<Run>)>;
+
 fn walk(s: &str, style: u16, out: &mut Vec<Run>) {
     let mut i = 0;
     let mut plain = 0;
@@ -219,7 +222,7 @@ fn walk(s: &str, style: u16, out: &mut Vec<Run>) {
         }
         let rest = &s[i..];
         let prev = s[..i].chars().next_back();
-        let mut matched: Option<(usize, Box<dyn FnOnce(&mut Vec<Run>)>)> = None;
+        let mut matched: Option<(usize, PushRuns)> = None;
 
         if rest.starts_with('\\')
             && let Some(c) = rest[1..].chars().next()

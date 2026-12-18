@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Fast edit-compile-run loop for OpenCode (Rune) on macOS/Linux.
-# Uses the `dev-fast` profile (`debug = 0` on workspace crates, 64 codegen units, `rune` at `-O2`),
-# skips optional stories and the office feature crate via `--no-default-features --features knobs`,
-# externalizes non-English locales via `OPENCODE_RUNE_BUNDLE_I18N=1` (~8 MiB less `.rodata` per
-# relink while keeping all locales available at runtime), and enables plugin hot reload.
+# Fast edit-compile-run loop for Shhh on macOS/Linux.
+# Uses the `dev-fast` profile (`debug = 0` on workspace crates, 64 codegen units, `rune` at `-O2`)
+# and can share an sccache across worktrees.
 #
 # Usage:
 #   scripts/dev-fast.sh [app args...]
-#   OPENCODE_DEV_OFFICE=1 scripts/dev-fast.sh [app args...]
-#   OPENCODE_DEV_SCCACHE=1 scripts/dev-fast.sh [app args...]
+#   SHHH_DEV_SCCACHE=1 scripts/dev-fast.sh [app args...]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -16,22 +13,11 @@ cd "$ROOT"
 
 # Keep English embedded and load the other locales on demand from `target/dev-fast/i18n/`
 # without enabling `apps/desktop`'s macOS font-bundle `cfg(bundle_assets)`.
-export OPENCODE_RUNE_BUNDLE_I18N="${OPENCODE_RUNE_BUNDLE_I18N:-1}"
-
-FEATURES="knobs"
-if [ "${OPENCODE_DEV_OFFICE:-0}" = "1" ]; then
-  FEATURES="knobs,office"
-fi
-# Keep build-time plugin embedding available when an env override requires it (matches dev.sh).
-if [ "${OPENCODE_RUNE_EMBED_PLUGINS:-}" = "1" ] \
-  || [ "${OPENCODE_RUNE_PACKAGED:-}" = "1" ] \
-  || [ "${OPENCODE_RUNE_BUILD_CHANNEL:-local}" != "local" ]; then
-  FEATURES="${FEATURES},embed-plugins"
-fi
+export SHHH_BUNDLE_I18N="${SHHH_BUNDLE_I18N:-1}"
 
 CARGO_ARGS=(run --profile dev-fast -p shhh-app)
 
-if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
+if [ "${SHHH_DEV_SCCACHE:-0}" = "1" ]; then
   CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
   CARGO_CFG=""
   if [ -f "$CARGO_HOME_DIR/config" ]; then
@@ -117,7 +103,7 @@ if has_vb: print("VERBATIM\t" + vb)
   fi
 
   if [ "$CFG_UNPARSEABLE" = "1" ]; then
-    echo "dev-fast: user Cargo config cannot be safely merged (unsupported/forced [env] entry or missing bun/python3 >= 3.11); skipping OPENCODE_DEV_SCCACHE injection to preserve settings." >&2
+    echo "dev-fast: user Cargo config cannot be safely merged (unsupported/forced [env] entry or missing bun/python3 >= 3.11); skipping SHHH_DEV_SCCACHE injection to preserve settings." >&2
   elif [ "$EXPLICIT_EMPTY_BASEDIRS" = "1" ]; then
     echo "dev-fast: SCCACHE_BASEDIRS is explicitly empty; skipping basedir and --remap-path-prefix injection." >&2
   else

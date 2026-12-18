@@ -1,0 +1,11 @@
+[package]
+name = "shhh-plugin"
+description = "Shhh's plugin system: the manifest every plugin ships, categories, the official catalog, and the lifecycle state machine the nucleus runs each plugin through."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

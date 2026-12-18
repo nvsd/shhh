@@ -40,15 +40,7 @@ pub fn official() -> Vec<Manifest> {
             Contributions::default(),
         ),
         // Communications
-        plugin(
-            "discord",
-            "Discord",
-            "Read and send Discord DMs and group DMs.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("discord"),
-            inbox("Discord", "discord"),
-        ),
+        bundled(include_str!("../../shhh-discord/plugin.json")),
         plugin(
             "google-messages",
             "Google Messages",

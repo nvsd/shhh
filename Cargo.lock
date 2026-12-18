@@ -4742,6 +4742,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shhh-core",
+ "shhh-plugin",
  "shhh-sync",
  "tokio",
  "tokio-tungstenite",

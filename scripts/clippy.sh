@@ -135,7 +135,6 @@ run_feature_pass() {
 
 if [ "$has_pkg" -eq 0 ] && [ "$has_workspace" -eq 0 ]; then
   run_pass "workspace (default features)" --workspace ${cargo_args[@]+"${cargo_args[@]}"}
-  run_pass "opencode-office-engine (standalone)" --locked --manifest-path apps/office-engine/Cargo.toml
 elif [ "$has_pkg" -eq 1 ]; then
   run_pass "selected packages (${pkgs[*]})" ${cargo_args[@]+"${cargo_args[@]}"}
 else
@@ -143,13 +142,7 @@ else
 fi
 
 if [ "$has_features" -eq 0 ]; then
-  run_feature_pass opencode-desktop "opencode-desktop (--no-default-features --features knobs)" --no-default-features --features knobs
-  run_feature_pass opencode-desktop "opencode-desktop (--features alloc-sites)" --features alloc-sites
-  run_feature_pass session-view "session-view (--features open-bench)" --features open-bench
-  run_feature_pass browser-pane "browser-pane (--no-default-features)" --no-default-features
-  run_feature_pass browser-pane "browser-pane (--features faults)" --features faults
-  run_feature_pass update-delta "update-delta (--features cli)" --features cli
-  run_feature_pass win-install "win-install (--features resources)" --features resources
+  run_feature_pass shhh-app "shhh-app (--features hot)" --features hot
 fi
 
 if [ "$failed_count" -gt 0 ]; then

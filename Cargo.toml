@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "apps/desktop",
     "crates/shhh-core",
     "crates/shhh-store",
     "crates/shhh-index",
@@ -10,7 +11,6 @@ members = [
     "crates/shhh-discord",
     "crates/shhh-gm",
     "crates/shhh-ai",
-    "crates/shhh-app",
     "crates/shhh-web",
     "crates/shhh-auth",
 ]

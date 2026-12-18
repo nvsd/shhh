@@ -29,7 +29,7 @@ if [ "${OPENCODE_RUNE_EMBED_PLUGINS:-}" = "1" ] \
   FEATURES="${FEATURES},embed-plugins"
 fi
 
-CARGO_ARGS=(run --profile dev-fast -p opencode-desktop --no-default-features --features "$FEATURES")
+CARGO_ARGS=(run --profile dev-fast -p shhh-app)
 
 if [ "${OPENCODE_DEV_SCCACHE:-0}" = "1" ]; then
   CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
@@ -166,4 +166,4 @@ if has_vb: print("VERBATIM\t" + vb)
   fi
 fi
 
-exec cargo "${CARGO_ARGS[@]}" -- --live --plugin-hot "$@"
+exec cargo "${CARGO_ARGS[@]}" -- "$@"

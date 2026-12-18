@@ -6,7 +6,7 @@ APP="$ROOT/target/release/Shhh.app"
 BIN="$ROOT/target/release/shhh"
 CLI="$ROOT/target/release/shhh-cli"
 GM="$ROOT/target/release/shhh-gm"
-ICNS="$ROOT/crates/shhh-app/assets/icon/AppIcon.icns"
+ICNS="$ROOT/apps/desktop/assets/icon/AppIcon.icns"
 
 WEB="$ROOT/target/release/shhh-web"
 AUTH="$ROOT/target/release/shhh-auth"

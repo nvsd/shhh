@@ -1,0 +1,214 @@
+//! Voice in the island. The mic dictates through [Hex](https://github.com/anomalyco/hex): press
+//! it, talk, press again, and the words land in the composer. `/talk` holds a conversation
+//! through Gemini Live: Shhh answers out loud, both sides are written into the Shhh drawer, and
+//! the model can use the app's own tools (inbox, read, search, send) while you talk.
+//!
+//! [`shhh_voice::Voice`] runs both. This file turns the island's effects into its calls, and
+//! what it reports into the composer, the drawer and tool runs.
+
+use std::sync::{Arc, Mutex};
+
+use rune::{Tx, Waker};
+use serde_json::{Value, json};
+use shhh_voice::machine::State;
+use shhh_voice::tools::{Call, Functions};
+use shhh_voice::{GeminiLive, HexTranscriber, Output, Voice};
+
+use super::{Event, Island, Notch, Source};
+use crate::live::Cmd;
+use crate::talk::VoiceAuth;
+
+/// How the conversation's model is asked to behave.
+const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of the user's Mac. \
+It reads the user's messages from every account (email, Google Messages, Discord, AI chats). \
+Answer briefly and conversationally, the way people talk, never with lists or markdown. \
+Use the tools to look things up instead of guessing. Before you send a message for the user, \
+say who it goes to and what it says, and send it only after they say yes.";
+
+/// The island's side of a conversation.
+enum Line {
+    /// No conversation.
+    Idle,
+    /// `/talk` was asked for; waiting for the credential and model from the keychain.
+    Fetching,
+    /// Connected or connecting. `open` is whose line in the drawer the next words join (`true`:
+    /// the user's), since both sides arrive a few words at a time.
+    Live { open: Option<bool> },
+}
+
+pub struct Talk {
+    voice: Voice,
+    line: Line,
+    /// Whether Hex was on this Mac at launch, so the mic can work. Read once: the view asks on
+    /// every frame.
+    hex: bool,
+    /// The overlay's waker, once it has one: the engines call it when they have news.
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Talk {
+    pub fn new() -> Talk {
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::default();
+        let slot = waker.clone();
+        let wake = Arc::new(move || {
+            let waker = slot.lock().ok().and_then(|w| w.clone());
+            if let Some(w) = waker {
+                w();
+            }
+        });
+        let hex = HexTranscriber::new();
+        Talk { hex: hex.present(), voice: Voice::new(Box::new(hex), wake), line: Line::Idle, waker }
+    }
+
+    pub fn set_waker(&self, waker: Waker) {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(waker);
+        }
+    }
+
+    /// Whether Hex is on this Mac, so the mic can work.
+    pub fn can_dictate(&self) -> bool {
+        self.hex
+    }
+
+    /// Whether a conversation is going or about to.
+    pub fn talking(&self) -> bool {
+        !matches!(self.line, Line::Idle)
+    }
+}
+
+impl Notch {
+    /// Start dictating.
+    pub(super) fn listen(&mut self, tx: &mut Tx) {
+        if matches!(self.source, Source::Demo { .. }) {
+            return;
+        }
+        let out = self.talk.voice.dictate();
+        self.absorb(out, tx);
+    }
+
+    /// Stop dictating and keep the words; they arrive in the composer a moment later.
+    pub(super) fn transcribe(&mut self, tx: &mut Tx) {
+        if matches!(self.source, Source::Demo { .. }) {
+            self.input.replace_text(super::demo::HEARD);
+            return;
+        }
+        let out = self.talk.voice.stop();
+        self.absorb(out, tx);
+    }
+
+    /// Stop dictating and throw the words away.
+    pub(super) fn cancel_listen(&mut self, tx: &mut Tx) {
+        let out = self.talk.voice.cancel();
+        self.absorb(out, tx);
+    }
+
+    /// Ask the backend for a credential; the conversation starts when it comes.
+    pub(super) fn converse(&mut self, tx: &mut Tx) {
+        match &self.source {
+            Source::Demo { .. } => {
+                self.note(false, "Talking needs your real accounts: run Shhh without --demo.".into());
+                self.on(Event::VoiceEnded, tx);
+            }
+            Source::Live(feed) => {
+                feed.cmd(Cmd::VoiceAuth);
+                self.talk.line = Line::Fetching;
+            }
+        }
+    }
+
+    pub(super) fn hangup(&mut self, tx: &mut Tx) {
+        self.talk.line = Line::Idle;
+        let out = self.talk.voice.hangup();
+        self.absorb(out, tx);
+    }
+
+    /// The credential for a conversation arrived.
+    pub(super) fn voice_auth(&mut self, auth: Result<VoiceAuth, String>, tx: &mut Tx) {
+        if !matches!(self.talk.line, Line::Fetching) {
+            // Hung up while it was being read.
+            return;
+        }
+        let auth = match auth {
+            Ok(auth) => auth,
+            Err(why) => {
+                self.talk.line = Line::Idle;
+                self.note(false, why);
+                self.on(Event::VoiceEnded, tx);
+                return;
+            }
+        };
+        tracing::info!(model = %auth.model, "starting a Gemini Live conversation");
+        let engine = GeminiLive::with_credential(auth.credential).with_model(&auth.model);
+        self.talk.voice.set_live_engine(Some(Box::new(engine)));
+        self.talk.voice.set_persona(PERSONA.into(), None);
+        let mut functions = Functions::default();
+        for (name, description, parameters) in crate::mcp::voice_tools() {
+            functions.add_app(&name, description, parameters);
+        }
+        self.talk.line = Line::Live { open: None };
+        let out = self.talk.voice.converse_with(functions);
+        self.absorb(out, tx);
+    }
+
+    /// A tool the model called finished.
+    pub(super) fn voice_tool(&mut self, id: &str, answer: Value) {
+        self.talk.voice.tool_result(id, answer);
+    }
+
+    /// Reads what the engines reported, and lets the island fold back once voice stops on its
+    /// own (an error, the server hanging up). Returns whether anything changed.
+    pub(super) fn poll_voice(&mut self, tx: &mut Tx) -> bool {
+        let out = self.talk.voice.poll();
+        let changed = !out.is_empty();
+        self.absorb(out, tx);
+        let idle = matches!(self.talk.voice.state(), State::Idle { .. });
+        let live = matches!(self.source, Source::Live(_));
+        let waiting = matches!(self.talk.line, Line::Fetching);
+        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Talking) {
+            self.talk.line = Line::Idle;
+            self.on(Event::VoiceEnded, tx);
+            return true;
+        }
+        changed
+    }
+
+    fn absorb(&mut self, out: Vec<Output>, tx: &mut Tx) {
+        for output in out {
+            match output {
+                Output::ShowPartial(_) => {}
+                Output::Insert(words) => {
+                    let text = match self.input.text.trim_end() {
+                        "" => words,
+                        before => format!("{before} {words}"),
+                    };
+                    self.input.replace_text(&text);
+                    tx.focus("input", false);
+                }
+                Output::Transcript { user, text } => self.transcript(user, &text),
+                Output::Run { call_id, call, args } => self.run_call(call_id, call, args),
+                // The voice driver already drops answers to these.
+                Output::CancelRuns(_) => {}
+                Output::Error(why) => self.note(false, why),
+            }
+        }
+    }
+
+    /// Words from either side of the conversation: they join that side's open line.
+    fn transcript(&mut self, user: bool, text: &str) {
+        let Line::Live { open } = &mut self.talk.line else { return };
+        let joins = *open == Some(user);
+        *open = Some(user);
+        match self.chat.last_mut() {
+            Some(last) if joins => last.text.push_str(text),
+            _ => self.note(user, text.trim_start().to_owned()),
+        }
+    }
+
+    fn run_call(&mut self, id: String, call: Call, args: Value) {
+        match (call, &self.source) {
+            (Call::App { name }, Source::Live(feed)) => feed.cmd(Cmd::VoiceTool { id, name: name.into(), args }),
+            _ => self.talk.voice.tool_result(&id, json!({ "error": "That isn't available yet." })),
+        }
+    }
+}

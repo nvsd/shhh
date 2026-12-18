@@ -69,8 +69,8 @@ pub struct Voice {
     transcriber: Box<dyn Transcriber>,
     live: Option<Box<dyn LiveEngine>>,
     wake: Wake,
-    /// How the next conversation starts: instructions and voice. Its functions come from the
-    /// registry when it starts.
+    /// How the next conversation starts: instructions and voice. Its functions are given when
+    /// it starts.
     setup: LiveSetup,
 }
 
@@ -124,7 +124,13 @@ impl Voice {
 
     /// Starts a conversation that can use everything the turned-on plugins in `registry` offer.
     pub fn converse(&mut self, registry: &Registry) -> Vec<Output> {
-        self.run(Event::Converse, Some(registry))
+        self.converse_with(Functions::from_registry(registry))
+    }
+
+    /// Starts a conversation that can call `functions`: plugin contributions, the app's own
+    /// tools, or both.
+    pub fn converse_with(&mut self, functions: Functions) -> Vec<Output> {
+        self.run(Event::Converse, Some(functions))
     }
 
     pub fn hangup(&mut self) -> Vec<Output> {
@@ -177,14 +183,14 @@ impl Voice {
         out
     }
 
-    fn run(&mut self, event: Event, registry: Option<&Registry>) -> Vec<Output> {
+    fn run(&mut self, event: Event, mut functions: Option<Functions>) -> Vec<Output> {
         let mut out = Vec::new();
         // Effects can raise events of their own (a conversation whose microphone won't open
         // hangs up); they run after the event that caused them.
         let mut queue = VecDeque::from([event]);
         while let Some(event) = queue.pop_front() {
             for effect in step(&mut self.state, event) {
-                self.apply(effect, registry, &mut out, &mut queue);
+                self.apply(effect, &mut functions, &mut out, &mut queue);
             }
         }
         // A dictation that ended has nothing more to say.
@@ -199,7 +205,7 @@ impl Voice {
     fn apply(
         &mut self,
         effect: Effect,
-        registry: Option<&Registry>,
+        functions: &mut Option<Functions>,
         out: &mut Vec<Output>,
         queue: &mut VecDeque<Event>,
     ) {
@@ -225,7 +231,7 @@ impl Voice {
             }
             Effect::ShowPartial(text) => out.push(Output::ShowPartial(text)),
             Effect::Insert(words) => out.push(Output::Insert(words)),
-            Effect::Connect(attempt) => self.connect(attempt, registry, out, queue),
+            Effect::Connect(attempt) => self.connect(attempt, functions.take(), out, queue),
             Effect::Hangup => {
                 if let Running::Conversation(c) = &mut self.running {
                     c._mic = None;
@@ -264,11 +270,11 @@ impl Voice {
     fn connect(
         &mut self,
         attempt: u32,
-        registry: Option<&Registry>,
+        functions: Option<Functions>,
         out: &mut Vec<Output>,
         queue: &mut VecDeque<Event>,
     ) {
-        let functions = registry.map(Functions::from_registry).unwrap_or_default();
+        let functions = functions.unwrap_or_default();
         let (tx, events) = mpsc::channel();
         let Some(engine) = &self.live else {
             // No engine: the conversation closes at once, which the machine shows as an error.

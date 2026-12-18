@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::HeaderValue;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::stream::MaybeTlsStream;
@@ -24,24 +26,50 @@ use crate::engine::{AudioSink, LiveEngine, LiveEvent, LiveSession, LiveSetup, Wa
 
 const HOST: &str = "generativelanguage.googleapis.com";
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-/// The Live model the API's own quick start uses.
-pub const DEFAULT_MODEL: &str = "models/gemini-live-1";
+/// The Live model used when the caller doesn't pick one from the API's model list.
+pub const DEFAULT_MODEL: &str = "models/gemini-3.1-flash-live-preview";
 /// 50 ms of 16 kHz audio: how much the session gathers before it sends.
 const BATCH: usize = 800;
 /// How long one read waits before the session looks at what it has to send.
 const READ_WAIT: Duration = Duration::from_millis(15);
 
+/// How Shhh proves who it is to Gemini. Both come from the keychain through the caller.
+#[derive(Clone)]
+pub enum Credential {
+    /// An API key from AI Studio.
+    Key(Arc<str>),
+    /// A Google OAuth access token, billed to `project` when there is one.
+    Bearer {
+        token: Arc<str>,
+        project: Option<Arc<str>>,
+    },
+}
+
+impl Credential {
+    /// What must never show in an error or a log.
+    fn secret(&self) -> &str {
+        match self {
+            Credential::Key(key) => key,
+            Credential::Bearer { token, .. } => token,
+        }
+    }
+}
+
 /// Gemini Live as a [`LiveEngine`].
 pub struct GeminiLive {
-    /// The user's Gemini API key, read from the keychain by the caller.
-    key: Arc<str>,
+    credential: Credential,
     model: Box<str>,
 }
 
 impl GeminiLive {
+    /// Gemini Live with an API key.
     pub fn new(key: Arc<str>) -> GeminiLive {
+        GeminiLive::with_credential(Credential::Key(key))
+    }
+
+    pub fn with_credential(credential: Credential) -> GeminiLive {
         GeminiLive {
-            key,
+            credential,
             model: DEFAULT_MODEL.into(),
         }
     }
@@ -69,13 +97,16 @@ impl LiveEngine for GeminiLive {
         wake: Wake,
     ) -> Box<dyn LiveSession> {
         let (tx, rx) = mpsc::channel();
-        let (key, model) = (self.key.clone(), self.model.clone());
+        let (credential, model) = (self.credential.clone(), self.model.clone());
         let report = (events.clone(), wake.clone());
         let spawned = std::thread::Builder::new()
             .name("shhh-gemini-live".into())
             .spawn(move || {
-                let why = run(&key, &model, &setup, &rx, &events, &wake);
-                if events.send(LiveEvent::Closed(scrub(&why, &key))).is_ok() {
+                let why = run(&credential, &model, &setup, &rx, &events, &wake);
+                if events
+                    .send(LiveEvent::Closed(scrub(&why, credential.secret())))
+                    .is_ok()
+                {
                     wake();
                 }
             });
@@ -151,14 +182,14 @@ enum Link {
 
 /// Runs one conversation to its end and returns why it ended.
 fn run(
-    key: &str,
+    credential: &Credential,
     model: &str,
     setup: &LiveSetup,
     rx: &Receiver<Up>,
     events: &Sender<LiveEvent>,
     wake: &Wake,
 ) -> String {
-    let mut socket = match open(key) {
+    let mut socket = match open(credential) {
         Ok(socket) => socket,
         Err(why) => return why,
     };
@@ -250,15 +281,30 @@ fn deliver(text: &str, read: &mut Vec<LiveEvent>, events: &Sender<LiveEvent>, wa
 }
 
 /// Connects the WebSocket with the app's shared TLS roots (`net-trust`).
-fn open(key: &str) -> Result<Socket, String> {
-    let url = format!("wss://{HOST}{PATH}?key={key}");
+fn open(credential: &Credential) -> Result<Socket, String> {
+    let url = match credential {
+        Credential::Key(key) => format!("wss://{HOST}{PATH}?key={key}"),
+        Credential::Bearer { .. } => format!("wss://{HOST}{PATH}"),
+    };
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| format!("Couldn't connect to Gemini Live: {e}"))?;
+    if let Credential::Bearer { token, project } = credential {
+        let headers = request.headers_mut();
+        let bearer = HeaderValue::try_from(format!("Bearer {token}"))
+            .map_err(|_| "Gemini Live: the Google sign-in token is malformed".to_owned())?;
+        headers.insert("authorization", bearer);
+        if let Some(project) = project.as_deref().and_then(|p| HeaderValue::try_from(p).ok()) {
+            headers.insert("x-goog-user-project", project);
+        }
+    }
     let tcp = TcpStream::connect((HOST, 443)).map_err(|e| format!("Couldn't reach Gemini: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let timer = tcp
         .try_clone()
         .map_err(|e| format!("Couldn't reach Gemini: {e}"))?;
     let (socket, _) = tungstenite::client_tls_with_config(
-        url.as_str(),
+        request,
         tcp,
         None,
         net_trust::rustls_client_config().map(tungstenite::Connector::Rustls),

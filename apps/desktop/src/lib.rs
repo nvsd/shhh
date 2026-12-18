@@ -25,6 +25,7 @@ pub mod rank;
 pub mod sample;
 pub mod sandbox;
 pub mod single;
+pub mod talk;
 pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;

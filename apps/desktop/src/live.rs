@@ -56,6 +56,10 @@ pub enum Cmd {
     OpenAttachment { thread: ThreadId, remote: String, name: String },
     /// Open the native OS file picker and return selected files.
     PickFiles,
+    /// What a voice conversation needs to connect ([`crate::talk::auth`]).
+    VoiceAuth,
+    /// Run one of the app's tools for a voice conversation.
+    VoiceTool { id: String, name: String, args: serde_json::Value },
 }
 
 /// What the backend sends back.
@@ -80,6 +84,9 @@ pub enum Update {
     Blob { remote: String, bytes: Option<Vec<u8>> },
     /// Files chosen from the native picker to attach to the draft.
     PickedFiles(Vec<shhh_core::connector::OutgoingAttachment>),
+    VoiceAuth(Result<crate::talk::VoiceAuth, String>),
+    /// A voice conversation's tool call finished.
+    VoiceTool { id: String, answer: serde_json::Value },
     Error(String),
 }
 
@@ -437,6 +444,14 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                                 o.send(Update::PickedFiles(files));
                             }
                         });
+                        Ok(())
+                    }
+                    Cmd::VoiceAuth => {
+                        tokio::spawn(async move { o.send(Update::VoiceAuth(crate::talk::auth(&e).await)) });
+                        Ok(())
+                    }
+                    Cmd::VoiceTool { id, name, args } => {
+                        tokio::spawn(async move { o.send(Update::VoiceTool { id, answer: crate::talk::tool(e, &name, args).await }) });
                         Ok(())
                     }
                     Cmd::Summarize(t) => {

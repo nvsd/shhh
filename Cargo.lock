@@ -4692,6 +4692,7 @@ dependencies = [
  "shhh-index",
  "shhh-store",
  "shhh-sync",
+ "shhh-voice",
  "tempfile",
  "tokio",
  "tracing",

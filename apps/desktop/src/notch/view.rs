@@ -65,7 +65,7 @@ fn island_size(s: &Notch) -> (f32, f32) {
     match s.island {
         Island::Rest => (nw, nh),
         Island::Peek { .. } => (nw + 2.0 * PEEK_WING, nh),
-        Island::Listening => (nw + 2.0 * LISTEN_WING, nh + 4.0),
+        Island::Listening | Island::Talking => (nw + 2.0 * LISTEN_WING, nh + 4.0),
         Island::Arrival { .. } => (ARRIVAL_W, nh + ROW + 8.0),
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
@@ -101,6 +101,7 @@ fn glow(s: &Notch) -> El {
     let (w, h) = island_size(s);
     let color = match s.island {
         Island::Listening => Some(oklcha(0.68, 0.17, 255.0, 0.85)),
+        Island::Talking => Some(oklcha(0.72, 0.16, 165.0, 0.85)),
         Island::Arrival { .. } => Some(oklcha(0.76, 0.15, 55.0, 0.6)),
         _ => None,
     };
@@ -120,7 +121,7 @@ fn glow(s: &Notch) -> El {
         halo = halo
             .box_shadow(Shadow { x: 0.0, y: 6.0, blur: 36.0, spread: 2.0, color, inset: false })
             .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 12.0, spread: 0.0, color: color.alpha(0.5), inset: false });
-        if matches!(s.island, Island::Listening) {
+        if matches!(s.island, Island::Listening | Island::Talking) {
             halo = halo.looping(LoopSpec::opacity(2.4, 0.0, 0.55, 1.0));
         }
     }
@@ -130,7 +131,7 @@ fn glow(s: &Notch) -> El {
 fn island_radius(s: &Notch) -> f32 {
     match s.island {
         Island::Rest => 10.0,
-        Island::Peek { .. } | Island::Listening => 16.0,
+        Island::Peek { .. } | Island::Listening | Island::Talking => 16.0,
         Island::Arrival { .. } => 24.0,
         Island::Open { .. } => 28.0,
     }
@@ -196,7 +197,11 @@ fn wings(s: &Notch) -> El {
         Island::Arrival { .. } => (mark(INK), text("now").font(META).color(ink3())),
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
-            waveform(),
+            waveform(live(), "Listening"),
+        ),
+        Island::Talking => (
+            el().size(10.0, 10.0).radius(5.0).fill(talk()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
+            waveform(talk(), "Talking with Shhh"),
         ),
         Island::Open { .. } => (
             row().gap(6.0).center_y().child(mark(INK)).child(text("Shhh").font(TITLE).color(INK)),
@@ -234,14 +239,19 @@ fn count(n: usize) -> El {
         .child(text(n.to_string()).font(META).color(BLACK))
 }
 
-fn waveform() -> El {
-    let mut bars = row().key("waveform").role("img").label("Listening").h(16.0).gap(3.0).center_y();
+/// The green of a spoken conversation, beside dictation's [`live`] colour.
+fn talk() -> Color {
+    oklch(0.78, 0.16, 165.0)
+}
+
+fn waveform(color: Color, label: &'static str) -> El {
+    let mut bars = row().key("waveform").role("img").label(label).h(16.0).gap(3.0).center_y();
     for (i, h) in [8.0, 14.0, 10.0, 16.0, 7.0].into_iter().enumerate() {
         bars = bars.child(
             el().w(3.0)
                 .h(h)
                 .radius(1.5)
-                .fill(live())
+                .fill(color)
                 .looping(LoopSpec::scale(0.5 + 0.11 * i as f64, 0.07 * i as f64, 0.5, 1.0)),
         );
     }

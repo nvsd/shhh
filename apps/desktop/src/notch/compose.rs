@@ -21,6 +21,7 @@ pub struct Person {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
+    Talk,
     Hold,
     CatchUp,
     Draft,
@@ -77,7 +78,9 @@ impl Notch {
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
+                let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk with Shhh out loud (Gemini Live)") };
                 let mut all = vec![
+                    (talk.0.to_owned(), talk.1.to_owned(), None, Command::Talk),
                     (hold.0.to_owned(), hold.1.to_owned(), None, Command::Hold),
                     ("Catch up".into(), "Shhh sums up what you haven't read".into(), None, Command::CatchUp),
                     ("Draft a reply".into(), "Shhh writes it, you send it".into(), None, Command::Draft),
@@ -141,6 +144,9 @@ impl Notch {
 
     pub(super) fn run(&mut self, cmd: Command, tx: &mut Tx) {
         match cmd {
+            // Hanging up goes through the island like the mic does.
+            Command::Talk if self.talk.talking() => self.on(Event::Escape, tx),
+            Command::Talk => self.on(Event::Talk, tx),
             Command::Hold => {
                 self.hold = match self.hold {
                     super::Hold::Off => super::Hold::Holding,
@@ -154,7 +160,7 @@ impl Notch {
                 self.note(true, "Catch up".into());
                 match &mut self.source {
                     Source::Demo { answers, .. } => {
-                        answers.push((tx.clock() + 1.2, super::CATCH_UP.into()));
+                        answers.push((tx.clock() + 1.2, super::demo::CATCH_UP.into()));
                         tx.wake_after(std::time::Duration::from_millis(1200));
                     }
                     Source::Live(feed) => feed.cmd(crate::live::Cmd::CatchUp),
@@ -164,7 +170,7 @@ impl Notch {
             Command::Draft => match &self.to {
                 To::Person { thread, .. } => {
                     match (&mut self.source, thread) {
-                        (Source::Demo { .. }, _) => self.input.replace_text(super::DEMO_DRAFT),
+                        (Source::Demo { .. }, _) => self.input.replace_text(super::demo::DEMO_DRAFT),
                         (Source::Live(feed), Some(thread)) => feed.cmd(crate::live::Cmd::AiDraft(thread.clone())),
                         (Source::Live(_), None) => {}
                     }

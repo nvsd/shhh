@@ -1,0 +1,63 @@
+{
+  "contract": "1.0",
+  "id": "discord",
+  "name": "Discord",
+  "version": "0.1.0",
+  "description": "Read and send Discord DMs and group DMs.",
+  "category": "communications",
+  "publisher": "official",
+  "stage": "preview",
+  "runtime": { "kind": "builtin", "connector": "discord" },
+  "contributes": {
+    "drawers": [{ "id": "inbox", "title": "Discord", "icon": "discord" }],
+    "commands": [
+      { "id": "open", "title": "Open Discord", "slash": "discord", "opens": "inbox" }
+    ],
+    "tools": [
+      {
+        "name": "list_conversations",
+        "description": "Discord DMs and group DMs, newest first, with their last message.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "unread": { "type": "boolean", "description": "Only conversations with unread messages." },
+            "text": { "type": "string", "description": "Only conversations whose name, people or messages match this." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "At most this many (default 20)." }
+          }
+        }
+      },
+      {
+        "name": "read_conversation",
+        "description": "The latest messages in one Discord conversation, oldest first.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": { "type": "string", "description": "A conversation id from list_conversations, or the name of the person or group." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "At most this many messages (default 30)." },
+            "mark_read": { "type": "boolean", "description": "Also mark it read on Discord (default false)." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "send_message",
+        "description": "Send a Discord message in an existing DM or group DM. Only send what the person asked to send.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": { "type": "string", "description": "A conversation id from list_conversations, or the name of the person or group." },
+            "text": { "type": "string", "description": "The message, in Discord markdown." },
+            "reply_to": { "type": "string", "description": "The id of the message this replies to, from read_conversation." }
+          },
+          "required": ["conversation", "text"]
+        }
+      }
+    ],
+    "voice": [
+      { "phrases": ["open discord", "check my discord", "show me discord"], "run": { "command": "open" } },
+      { "phrases": ["what's new on discord", "any new discord messages", "who messaged me on discord"], "run": { "tool": "list_conversations" } },
+      { "phrases": ["read my discord messages from {person}", "what did {person} say on discord"], "run": { "tool": "read_conversation" } },
+      { "phrases": ["message {person} on discord", "tell {person} on discord {text}", "reply to {person} on discord"], "run": { "tool": "send_message" } }
+    ]
+  }
+}

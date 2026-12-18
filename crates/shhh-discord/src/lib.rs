@@ -12,6 +12,7 @@
 
 pub mod gateway;
 pub mod map;
+pub mod plugin;
 pub mod remote_auth;
 pub mod rest;
 

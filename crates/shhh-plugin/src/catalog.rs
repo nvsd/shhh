@@ -4,7 +4,7 @@
 //! launch commands from the ACP registry (<https://agentclientprotocol.com/get-started/registry>)
 //! and Antigravity's own docs (<https://antigravity.google/docs/cli/acp>). Discord, Google
 //! Messages and Gmail are the Rust connectors already in this workspace (`shhh-discord`,
-//! `shhh-gm`, `shhh-gmail`).
+//! `shhh-gm`, `shhh-gmail`); a connector that ships its own `plugin.json` is read from there.
 
 use crate::contract::ContractVersion;
 use crate::contribute::{Command, Contributions, Drawer, Target, VoiceIntent};
@@ -39,15 +39,7 @@ pub fn official() -> Vec<Manifest> {
             Contributions::default(),
         ),
         // Communications
-        plugin(
-            "discord",
-            "Discord",
-            "Read and send Discord DMs and group DMs.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("discord"),
-            inbox("Discord", "discord"),
-        ),
+        bundled(include_str!("../../shhh-discord/plugin.json")),
         plugin(
             "google-messages",
             "Google Messages",
@@ -135,6 +127,12 @@ fn plugin(
         runtime,
         contributes,
     }
+}
+
+/// An official plugin whose manifest ships beside its connector as `plugin.json`.
+fn bundled(json: &str) -> Manifest {
+    // Checked in the repo and parsed on first run; a bad one is caught there.
+    Manifest::from_json(json).expect("bundled plugin.json")
 }
 
 fn id(text: &str) -> PluginId {

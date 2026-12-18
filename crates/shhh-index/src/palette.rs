@@ -73,7 +73,7 @@ impl MiniPalette {
             return self
                 .items
                 .iter()
-                .filter(|it| kind_filter.map_or(true, |k| it.kind == k))
+                .filter(|it| kind_filter.is_none_or(|k| it.kind == k))
                 .take(limit)
                 .map(|it| PaletteHit {
                     id: it.id.clone(),
@@ -90,10 +90,10 @@ impl MiniPalette {
         let mut hits: Vec<PaletteHit> = Vec::new();
 
         for it in &self.items {
-            if let Some(k) = kind_filter {
-                if it.kind != k {
-                    continue;
-                }
+            if let Some(k) = kind_filter
+                && it.kind != k
+            {
+                continue;
             }
             let haystack = format!("{} {}", it.label, it.subtitle);
             let score = pattern.score(Utf32Str::new(&haystack, &mut buf), &mut self.matcher);
@@ -108,7 +108,7 @@ impl MiniPalette {
             }
         }
 
-        hits.sort_by(|a, b| b.score.cmp(&a.score));
+        hits.sort_by_key(|h| std::cmp::Reverse(h.score));
         hits.truncate(limit);
         hits
     }

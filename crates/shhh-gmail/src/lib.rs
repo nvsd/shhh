@@ -216,9 +216,9 @@ fn quota_units(method: &reqwest::Method, path: &str) -> f64 {
         2.0
     } else if path.starts_with("/profile") {
         1.0
-    } else if path.contains("/attachments/") {
-        5.0
-    } else if *method == reqwest::Method::GET && path.starts_with("/messages/") {
+    } else if path.contains("/attachments/")
+        || (*method == reqwest::Method::GET && path.starts_with("/messages/"))
+    {
         5.0
     } else {
         10.0
@@ -543,9 +543,10 @@ impl GmailConnector {
                 for key in ["messagesAdded", "messagesDeleted", "labelsAdded", "labelsRemoved"] {
                     for item in h[key].as_array().into_iter().flatten() {
                         if let Some(t) = item["message"]["threadId"].as_str()
-                            && !changed.iter().any(|c| c == t) {
-                                changed.push(t.to_owned());
-                            }
+                            && !changed.iter().any(|c| c == t)
+                        {
+                            changed.push(t.to_owned());
+                        }
                         if key == "messagesDeleted"
                             && let (Some(t), Some(m)) =
                                 (item["message"]["threadId"].as_str(), item["message"]["id"].as_str())

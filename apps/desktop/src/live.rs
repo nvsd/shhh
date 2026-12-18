@@ -653,7 +653,7 @@ fn video_thumbnail(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (bytes, name);
-        return None;
+        None
     }
     #[cfg(target_os = "macos")]
     {
@@ -717,7 +717,7 @@ fn open_local_file(path: &std::path::Path) -> Result<(), String> {
 fn pick_files_native() -> Vec<shhh_core::connector::OutgoingAttachment> {
     #[cfg(not(target_os = "macos"))]
     {
-        return Vec::new();
+        Vec::new()
     }
     #[cfg(target_os = "macos")]
     {

@@ -217,10 +217,10 @@ impl GmConnector {
                 let mut next = d.clone();
                 {
                     let mut sess = self.session.lock().unwrap();
-                    if let Some(prof) = sess.get("shhh_profile").cloned() {
-                        if let Some(obj) = next.as_object_mut() {
-                            obj.entry("shhh_profile").or_insert(prof);
-                        }
+                    if let Some(prof) = sess.get("shhh_profile").cloned()
+                        && let Some(obj) = next.as_object_mut()
+                    {
+                        obj.entry("shhh_profile").or_insert(prof);
                     }
                     *sess = next.clone();
                 }

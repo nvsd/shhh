@@ -858,7 +858,7 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
             if let crate::live::Update::Data { accounts, convos } = u {
                 s.accounts = accounts;
                 let mut threads: Vec<_> = convos.iter().filter(|t| !t.archived).collect();
-                threads.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+                threads.sort_by_key(|t| std::cmp::Reverse(t.last_activity));
 
                 s.dests = threads
                     .iter()

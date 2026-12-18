@@ -10,27 +10,30 @@ const HEADLESS: [&str; 12] = [
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo" || HEADLESS.contains(&a.as_str()));
-    if args.iter().any(|a| a == "--mini") {
-        if !demo {
-            shhh_app::updater::spawn_background(true);
-        }
+    let full = args.iter().any(|a| a == "--full");
+    let mini_flag = args.iter().any(|a| a == "--mini");
+    if mini_flag && demo {
         shhh_app::mini::run();
         return;
     }
     if demo {
         shhh_app::menus::app().run();
-    } else {
-        shhh_app::logs::init(false);
-        // One Shhh per data folder: a second launch brings the open one forward and leaves.
-        let dir = shhh_app::backend::data_dir();
-        if !shhh_app::single::claim(&dir) {
-            tracing::info!("Shhh is already open; bringing it forward");
-            shhh_app::single::hand_off(&dir);
-            return;
-        }
-        shhh_app::updater::spawn_background(true);
+        return;
+    }
+    shhh_app::logs::init(false);
+    // One Shhh per data folder: a second launch brings the open one forward and leaves.
+    let dir = shhh_app::backend::data_dir();
+    if !shhh_app::single::claim(&dir) {
+        tracing::info!("Shhh is already open; bringing it forward");
+        shhh_app::single::hand_off(&dir);
+        return;
+    }
+    shhh_app::updater::spawn_background(true);
+    if full {
         shhh_app::menus::app()
             .init(|| shhh_app::State::live(shhh_app::live::Bridge::start()))
             .run();
+    } else {
+        shhh_app::mini::run_live();
     }
 }

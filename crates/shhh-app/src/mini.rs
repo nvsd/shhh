@@ -8,6 +8,8 @@
 //! Invariant: the composer never moves. Both drawers are anchored 24 points behind it and
 //! only their far edge travels, so a drawer opening or closing can't shift what you type in.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::TextStyle;
@@ -17,7 +19,7 @@ use rune::{
     RunOptions, ScreenEdge, Shadow, TextDecoration, TextEdit, Tx, WindowSpec, col, el, icon,
     oklch, oklcha, row, spacer, text, text_input,
 };
-use shhh_core::Channel;
+use shhh_core::{Channel, ThreadId};
 
 // ── Geometry ────────────────────────────────────────────────────────────────────────────────
 
@@ -48,11 +50,16 @@ pub struct Dest {
     pub channel: Channel,
     pub name: String,
     pub sub: String,
+    pub thread_id: Option<ThreadId>,
 }
 
 impl Dest {
     pub fn new(channel: Channel, name: &str, sub: &str) -> Dest {
-        Dest { channel, name: name.to_owned(), sub: sub.to_owned() }
+        Dest { channel, name: name.to_owned(), sub: sub.to_owned(), thread_id: None }
+    }
+
+    pub fn thread(channel: Channel, name: &str, sub: &str, thread_id: ThreadId) -> Dest {
+        Dest { channel, name: name.to_owned(), sub: sub.to_owned(), thread_id: Some(thread_id) }
     }
 
     pub fn ai() -> Dest {
@@ -192,6 +199,14 @@ enum Timer {
     ShowNext,
 }
 
+#[derive(Default)]
+struct LiveMirror {
+    seeded: bool,
+    dests: Vec<Dest>,
+    seen_activity: HashMap<ThreadId, u64>,
+    pending_items: Vec<Item>,
+}
+
 pub struct Mini {
     pub input: TextEdit,
     /// The text is an AI draft you haven't touched: it shows in the AI colour.
@@ -216,6 +231,8 @@ pub struct Mini {
     pub stage: bool,
     /// The full window, opened by `/open`.
     pub main: Option<AppHandle<crate::State>>,
+    live: Option<Arc<Mutex<LiveMirror>>>,
+    last_sync: f64,
     started: bool,
     next_id: u64,
     status_seq: u64,
@@ -244,6 +261,8 @@ impl Default for Mini {
             demo: false,
             stage: false,
             main: None,
+            live: None,
+            last_sync: -10.0,
             started: false,
             next_id: 0,
             status_seq: 0,
@@ -379,6 +398,46 @@ impl Mini {
                     .collect()
             }
             Bottom::At => {
+                if !self.demo
+                    && let Some(live) = &self.live
+                {
+                    let mut list: Vec<Dest> = live
+                        .lock()
+                        .unwrap()
+                        .dests
+                        .iter()
+                        .filter(|d| {
+                            q.is_empty()
+                                || d.name.to_lowercase().contains(q)
+                                || d.sub.to_lowercase().contains(q)
+                        })
+                        .take(8)
+                        .cloned()
+                        .collect();
+                    if q.is_empty() || "ai".contains(q) {
+                        list.push(Dest::ai());
+                    }
+                    return list
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, dest)| {
+                            let sub = if dest.is_ai() && dest.thread_id.is_none() {
+                                "Ask anything".to_owned()
+                            } else {
+                                dest.sub.clone()
+                            };
+                            Opt {
+                                key: format!("opt-live-{i}"),
+                                label: dest.name.clone(),
+                                sub,
+                                shortcut: "",
+                                glyph: (dest.is_ai() && dest.thread_id.is_none()).then_some(Glyph::Ai),
+                                channel: (!(dest.is_ai() && dest.thread_id.is_none())).then_some(dest.channel),
+                                pick: Pick::To(dest),
+                            }
+                        })
+                        .collect();
+                }
                 let people = [
                     ("jordan", "Text · (555) 013-2290", jordan()),
                     ("family", "Text · Mom, Dad, Riley", Dest::new(Channel::GoogleMessages, "Family", "Google Messages")),
@@ -620,7 +679,43 @@ impl Mini {
         if body.is_empty() {
             return;
         }
-        let ai = self.dest.is_ai();
+        let sent_live = if !self.demo
+            && let Some(main) = self.main.clone()
+        {
+            if let Some(tid) = self.dest.thread_id.clone() {
+                let text = body.clone();
+                main.update(move |state, stx| {
+                    state.select(tid);
+                    let n = text.len();
+                    state.draft.text = text;
+                    state.draft.anchor = n;
+                    state.draft.focus = n;
+                    state.send(stx);
+                });
+                true
+            } else if self.dest.is_ai() {
+                let text = body.clone();
+                let main_open = main.clone();
+                main.update(move |state, stx| {
+                    if let Some(acc) = state
+                        .accounts
+                        .iter()
+                        .find(|a| a.channel == Channel::Ai && crate::model::chat_name(&a.id).is_some())
+                        .map(|a| a.id.clone())
+                    {
+                        state.new_chat(acc, text, stx);
+                        main_open.open();
+                        main_open.focus();
+                    }
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let ai = self.dest.is_ai() && self.dest.thread_id.is_none();
         let mine = Line { text: body, mine: true, meta: if ai { "" } else { "Sending" } };
         let same = match &self.top {
             Some(item) => self.top_open && item.kind != Kind::Alert && item.reply.as_ref() == Some(&self.dest),
@@ -658,7 +753,7 @@ impl Mini {
         self.bottom_open = false;
         self.top = Some(item);
         self.top_open = true;
-        if ai {
+        if ai && !sent_live {
             self.later(tx, 1.1, Timer::Answer(id));
         } else {
             self.later(tx, 0.6, Timer::MarkSent(id));
@@ -787,6 +882,83 @@ pub fn poll(s: &mut Mini, clock: f64, tx: &mut Tx) -> bool {
     if s.demo && !s.started {
         s.started = true;
         s.later(tx, 1.4, Timer::Arrive(Sample::Text));
+    }
+    if !s.demo
+        && let (Some(main), Some(live)) = (s.main.clone(), s.live.clone())
+    {
+        let pending: Vec<Item> = {
+            let mut m = live.lock().unwrap();
+            std::mem::take(&mut m.pending_items)
+        };
+        for mut item in pending {
+            s.next_id += 1;
+            item.id = s.next_id;
+            s.incoming(item);
+            changed = true;
+        }
+        if clock - s.last_sync >= 1.5 {
+            s.last_sync = clock;
+            let mirror = live.clone();
+            main.update(move |state, _| {
+                let mut m = mirror.lock().unwrap();
+                let mut threads: Vec<_> = state
+                    .convos
+                    .iter()
+                    .filter(|t| !t.archived)
+                    .collect();
+                threads.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+
+                m.dests = threads
+                    .iter()
+                    .take(40)
+                    .map(|t| {
+                        let sub = if !t.subtitle.is_empty() {
+                            t.subtitle.clone()
+                        } else {
+                            crate::ui::icons::Brand::of(t.channel, t.account.as_str()).name().to_owned()
+                        };
+                        Dest::thread(t.channel, &t.title, &sub, t.id.clone())
+                    })
+                    .collect();
+
+                if !m.seeded {
+                    if !threads.is_empty() {
+                        for t in &threads {
+                            m.seen_activity.insert(t.id.clone(), t.last_activity);
+                        }
+                        m.seeded = true;
+                    }
+                    return;
+                }
+
+                for t in threads.iter().take(20) {
+                    let prev = m.seen_activity.insert(t.id.clone(), t.last_activity);
+                    let is_new = prev.is_none_or(|p| t.last_activity > p);
+                    if is_new && t.unread > 0 && !t.preview_from_me && !t.preview.trim().is_empty() {
+                        let sub = if !t.subtitle.is_empty() {
+                            t.subtitle.clone()
+                        } else {
+                            crate::ui::icons::Brand::of(t.channel, t.account.as_str()).name().to_owned()
+                        };
+                        let dest = Dest::thread(t.channel, &t.title, &sub, t.id.clone());
+                        m.pending_items.push(Item {
+                            id: 0,
+                            kind: if t.channel == Channel::Ai { Kind::Ai } else { Kind::Message },
+                            channel: t.channel,
+                            name: t.title.clone(),
+                            sub,
+                            time: "now",
+                            reply: Some(dest),
+                            lines: vec![Line::theirs(&t.preview)],
+                            thinking: false,
+                            draft: None,
+                            action: None,
+                        });
+                    }
+                }
+            });
+            tx.wake_after(Duration::from_millis(1600));
+        }
     }
     loop {
         let due = s.timers.iter().position(|(due, _)| *due <= clock + 1e-6);
@@ -1394,6 +1566,39 @@ const HEADLESS: [&str; 12] = [
     "--snap", "--tree", "--trace", "--script", "--frames", "--strip", "--video", "--duration",
     "--until-idle", "--first-pixels", "--list-scenes", "--list-windows",
 ];
+
+/// Float mini mode on the live Shhh engine above every other window, near the bottom of the
+/// screen. All accounts sync in the background; `/open` opens the full window.
+pub fn run_live() {
+    rune::run_windows_with(RunOptions { accessory: false }, |_displays| {
+        let mut app = crate::menus::app()
+            .init(|| crate::State::live(crate::live::Bridge::start()))
+            .windowless();
+        let state = Mini {
+            main: Some(app.handle()),
+            live: Some(Arc::new(Mutex::new(LiveMirror::default()))),
+            ..Mini::default()
+        };
+        let spec = OverlaySpec::new("Shhh mini", SIZE, view)
+            .options(OverlayOptions {
+                placement: Some(OverlayPlacement::Edge {
+                    edge: ScreenEdge::Bottom,
+                    margin: 0.0,
+                    align: Align::Center,
+                    inset: 0.0,
+                }),
+                level: OverlayLevel::Status,
+                keys: KeyPolicy::OnDemand,
+                input: OverlayInput::Regions,
+                ..OverlayOptions::default()
+            })
+            .poll(poll);
+        let mini = app.overlay(spec, state);
+        mini.show();
+        mini.request_keys();
+        vec![WindowSpec::from_app("main", app)]
+    });
+}
 
 /// Float mini mode above every other window, near the bottom of the screen. Only the
 /// composer and its open drawers take the pointer: everything around them clicks through.

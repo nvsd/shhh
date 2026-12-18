@@ -63,7 +63,7 @@ Release infrastructure, not linked by the app yet ([`docs/releasing.md`](docs/re
 | A dictation or conversation engine | A `Transcriber` or `LiveEngine` in `crates/shhh-voice`. |
 | A plugin with its own drawer, without native code | A `script` plugin (`crates/shhh-plugin-script/sample/counter`). |
 | Something with modes or phases | An explicit state machine (`enum State` + `step`), like `shhh_plugin::lifecycle` ([`AGENTS.md`](AGENTS.md)). |
-| UI | `apps/desktop/src/ui/` and the composer (`apps/desktop/src/mini.rs`). |
+| UI | `apps/desktop/src/ui/` and the composer, which grows out of the notch (`apps/desktop/src/notch/`). |
 
 ## Guardrails
 

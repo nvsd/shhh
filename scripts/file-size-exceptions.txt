@@ -1,6 +1,5 @@
 # <path> <ceiling>: line ceilings for files above 1500. Ceilings only go down.
 # Refresh with scripts/file-size.sh --update-exceptions.
-apps/desktop/src/mini.rs 1621
 apps/desktop/src/ui/comp.rs 1644
 crates/shhh-ai/src/agents.rs 1804
 crates/shhh-store/src/lib.rs 1582

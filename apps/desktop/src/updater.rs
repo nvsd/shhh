@@ -1,4 +1,4 @@
-//! Silent, zero-interaction auto-updater for Shhh (GUI, Mini mode, and CLI).
+//! Silent, zero-interaction auto-updater for Shhh (the app and the CLI).
 //!
 //! Phones home to GitHub Releases (`nvsd/shhh`, or `SHHH_UPDATE_URL`) using ETag caching so
 //! unchanged checks return `304 Not Modified` in ~50ms. When a newer release is published (either
@@ -10,7 +10,7 @@
 //! 3. Extracts into a staging directory under `<data_dir>/updates/`.
 //! 4. Atomically swaps either the enclosing `Shhh.app` bundle (macOS) or the sibling binaries
 //!    (`shhh`, `shhh-cli`, `shhh-web`, `shhh-gm`) with automatic rollback on failure.
-//! 5. In GUI / Mini mode, spawns the updated app and exits cleanly so the new build is live
+//! 5. In the app, spawns the updated app and exits cleanly so the new build is live
 //!    immediately with zero user interaction.
 //!
 //! Only release builds (CI sets `SHHH_BUILD_VERSION`) update themselves; builds from source never do.

@@ -3,8 +3,8 @@
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, Color, Cursor, Curve, Cx, Easing, El, KeyEvent, LoopSpec, Tx, col, el, icon, oklch, oklcha, row,
-    spacer, text, text_input,
+    Align, Color, Cursor, Curve, Cx, Easing, El, KeyEvent, LoopSpec, Shadow, Tx, col, el, icon, oklch, oklcha,
+    row, spacer, text, text_input,
 };
 use shhh_core::Channel;
 
@@ -91,7 +91,49 @@ pub fn view(s: &Notch, _cx: &mut Cx<Notch>) -> El {
     if s.stage {
         root = root.child(stage(s));
     }
-    root.child(island(s))
+    root.child(glow(s)).child(island(s))
+}
+
+/// A soft light spilling out from behind the island: blue and breathing while Shhh listens,
+/// a warm orange while a new message shows. Nothing glows at rest, and the glow only animates
+/// while it shows.
+fn glow(s: &Notch) -> El {
+    let (w, h) = island_size(s);
+    let color = match s.island {
+        Island::Listening => Some(oklcha(0.68, 0.17, 255.0, 0.85)),
+        Island::Arrival { .. } => Some(oklcha(0.76, 0.15, 55.0, 0.6)),
+        _ => None,
+    };
+    let radius = island_radius(s);
+    let mut halo = el()
+        .key("glow")
+        .pin(Some((s.canvas_w - w) / 2.0), Some(0.0), None, None)
+        .w(w)
+        .h(h)
+        .fill(BLACK)
+        .corners([0.0, 0.0, radius, radius])
+        .frame_motion(if matches!(s.island, Island::Rest) { SHRINK } else { GROW })
+        .opacity(if color.is_some() { 1.0 } else { 0.0 })
+        .opacity_motion(if color.is_some() { FADE_IN } else { FADE_OUT })
+        .inert();
+    if let Some(color) = color {
+        halo = halo
+            .box_shadow(Shadow { x: 0.0, y: 6.0, blur: 36.0, spread: 2.0, color, inset: false })
+            .box_shadow(Shadow { x: 0.0, y: 2.0, blur: 12.0, spread: 0.0, color: color.alpha(0.5), inset: false });
+        if matches!(s.island, Island::Listening) {
+            halo = halo.looping(LoopSpec::opacity(2.4, 0.0, 0.55, 1.0));
+        }
+    }
+    halo
+}
+
+fn island_radius(s: &Notch) -> f32 {
+    match s.island {
+        Island::Rest => 10.0,
+        Island::Peek { .. } | Island::Listening => 16.0,
+        Island::Arrival { .. } => 24.0,
+        Island::Open { .. } => 28.0,
+    }
 }
 
 /// A wallpaper and a menu bar, so a headless render reads like a Mac screen.
@@ -119,12 +161,7 @@ fn stage(s: &Notch) -> El {
 fn island(s: &Notch) -> El {
     let (w, h) = island_size(s);
     let open = matches!(s.island, Island::Open { .. });
-    let radius = match s.island {
-        Island::Rest => 10.0,
-        Island::Peek { .. } | Island::Listening => 16.0,
-        Island::Arrival { .. } => 24.0,
-        Island::Open { .. } => 28.0,
-    };
+    let radius = island_radius(s);
     let growing = !matches!(s.island, Island::Rest);
     let mut shape = col()
         .key("island")

@@ -29,10 +29,10 @@ pub const WIDTH: f32 = 480.0;
 pub const BAR: f32 = 48.0;
 /// Clear space around the composer for its shadow.
 const PAD: f32 = 28.0;
-/// Room above the composer for the top drawer at its tallest.
-const TOP_ROOM: f32 = 232.0;
-/// Room below the composer for the bottom drawer at its tallest.
-const BOTTOM_ROOM: f32 = 300.0;
+/// Room above the composer for the top drawer (messages, `/` commands, `@` people).
+const TOP_ROOM: f32 = 360.0;
+/// Room below the composer for short status pills.
+const BOTTOM_ROOM: f32 = 92.0;
 /// How far a drawer tucks behind the composer: half the composer, so its square end hides.
 const TUCK: f32 = BAR / 2.0;
 /// The transparent canvas mini mode draws in. Only the composer and open drawers take clicks.
@@ -1143,6 +1143,7 @@ stroke_icon!(
 stroke_icon!(I_ALERT, "mini-alert", "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 8v4M12 16h.01");
 stroke_icon!(I_OPEN, "mini-open", "M7 7h10v10M7 17 17 7");
 stroke_icon!(I_SPINNER, "mini-spinner", "M12 4a8 8 0 0 1 8 8");
+stroke_icon!(I_GRIP, "mini-grip", "M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01");
 static L_FI: Icon = Icon {
     name: "mini-fi",
     view: 24.0,
@@ -1219,107 +1220,7 @@ fn icon_button(key: &'static str, label: &'static str, g: Glyph, size: f32, ink:
         .child(glyph(g, ink))
 }
 
-fn top_drawer(s: &Mini, k: &Look) -> El {
-    let open = s.top_open && s.top.is_some();
-    let alert = s.top.as_ref().is_some_and(|item| item.kind == Kind::Alert);
-    let (fill, colored) = k.tone(if alert { Tone::Red } else { Tone::Plain });
-    let ink = colored.unwrap_or(k.ink);
-    let mut body = col().key("top-body").w_full();
-    if let Some(item) = &s.top {
-        let lead = match item.kind {
-            Kind::Alert => glyph(Glyph::Alert, ink),
-            Kind::Ai => glyph(Glyph::Ai, k.ai),
-            Kind::Message => logo(item.channel, k),
-        };
-        let mut head = row()
-            .key("top-head")
-            .w_full()
-            .min_h(40.0)
-            .pl(16.0)
-            .pr(8.0)
-            .py(4.0)
-            .gap(8.0)
-            .center_y()
-            .child(lead)
-            .child(text(item.name.clone()).key("top-name").font(ROW_TITLE_STRONG).color(ink).truncate().shrink());
-        if !item.sub.is_empty() {
-            head = head.child(text(item.sub.clone()).font(META).color(k.ink3).truncate().shrink());
-        }
-        head = head.child(spacer());
-        if let Some(action) = item.action {
-            head = head.child(
-                el().pr(8.0).child(link("top-action", action, ink).on_press(|s: &mut Mini, tx: &mut Tx| {
-                    s.dismiss(tx);
-                    s.say(tx, "Opening Google sign-in in your browser.", false, Glyph::Open, Tone::Plain);
-                    tx.focus("input", false);
-                })),
-            );
-        }
-        if !item.time.is_empty() {
-            head = head.child(text(item.time).font(META).color(k.ink3));
-        }
-        head = head.child(
-            icon_button("later", "Later", Glyph::Close, 24.0, colored.unwrap_or(k.ink2), k).on_press(
-                |s: &mut Mini, tx: &mut Tx| {
-                    s.dismiss(tx);
-                    tx.focus("input", false);
-                },
-            ),
-        );
-        body = body.child(head);
-        for (i, line) in item.lines.iter().enumerate() {
-            let mut r = row().key(format!("line-{}-{i}", item.id)).w_full().px(16.0).pb(8.0).gap(8.0);
-            if line.mine {
-                r = r.child(el().pt(2.0).child(glyph(Glyph::Reply, k.ink2)));
-            }
-            r = r.child(
-                text(line.text.clone())
-                    .font(ROW_TITLE)
-                    .color(if line.mine { k.ink2 } else { k.ink })
-                    .wrap()
-                    .grow(1.0)
-                    .shrink(),
-            );
-            if !line.meta.is_empty() {
-                r = r.child(el().pt(2.0).child(text(line.meta).key("line-meta").font(META).color(k.ink3)));
-            }
-            body = body.child(r);
-        }
-        if item.thinking {
-            body = body.child(
-                row()
-                    .key("thinking")
-                    .w_full()
-                    .px(16.0)
-                    .pb(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(glyph(Glyph::Spinner, k.ink2).looping(LoopSpec::rotation(0.8)))
-                    .child(text("Thinking").font(ROW_TITLE).color(k.ink2)),
-            );
-        }
-    }
-    let mut drawer = col()
-        .key("top-drawer")
-        .role("group")
-        .label(if alert { "Alert" } else { "What came to you" })
-        .pin(Some(PAD), None, Some(PAD), Some(SIZE.1 - TOP_ROOM - TUCK))
-        .pb(TUCK)
-        .corners([24.0, 24.0, 0.0, 0.0])
-        .clip_corners([24.0, 24.0, 0.0, 0.0])
-        .fill(fill)
-        .border(0.5, k.line)
-        .box_shadow(k.shadows[0])
-        .box_shadow(k.shadows[1])
-        .opacity(if open { 1.0 } else { 0.0 })
-        .opacity_motion(if open { OPEN } else { CLOSE })
-        .frame_motion(if open { OPEN } else { CLOSE })
-        .child(body);
-    drawer = if open { drawer.hit() } else { drawer.h(TUCK).inert() };
-    drawer
-}
-
-fn option_row(opt: &Opt, index: usize, active: bool, last: bool, k: &Look) -> El {
+fn option_row(opt: &Opt, index: usize, active: bool, first: bool, k: &Look) -> El {
     let lead = match (opt.glyph, opt.channel) {
         (Some(g), _) => glyph(g, if g == Glyph::Ai { k.ai } else { k.ink2 }),
         (None, Some(channel)) => logo(channel, k),
@@ -1335,7 +1236,7 @@ fn option_row(opt: &Opt, index: usize, active: bool, last: bool, k: &Look) -> El
         .pr(8.0)
         .gap(8.0)
         .center_y()
-        .corners(if last { [12.0, 12.0, 20.0, 20.0] } else { [12.0; 4] })
+        .corners(if first { [20.0, 20.0, 12.0, 12.0] } else { [12.0; 4] })
         .cursor(Cursor::Pointer)
         .child(lead)
         .child(text(opt.label.clone()).font(ROW_TITLE_STRONG).color(k.ink))
@@ -1348,6 +1249,127 @@ fn option_row(opt: &Opt, index: usize, active: bool, last: bool, k: &Look) -> El
         s.pick(index, tx);
         tx.focus("input", false);
     })
+}
+
+fn top_drawer(s: &Mini, k: &Look) -> El {
+    let menu = s.menu_open();
+    let msg_open = s.top_open && s.top.is_some();
+    let open = menu || msg_open;
+    let alert = !menu && s.top.as_ref().is_some_and(|item| item.kind == Kind::Alert);
+    let (fill, colored) = k.tone(if alert { Tone::Red } else { Tone::Plain });
+    let ink = colored.unwrap_or(k.ink);
+
+    let body = if menu {
+        let options = s.options();
+        let count = options.len();
+        let mut list = col().key("top-body").role("listbox").label("Commands").w_full().px(4.0).py(4.0);
+        for (i, opt) in options.iter().enumerate() {
+            list = list.child(option_row(opt, i, i == s.sel, i == 0, k));
+        }
+        if count == 0 {
+            list = list.child(
+                row().key("no-match").h(40.0).pl(12.0).center_y().child(text("Nothing matches.").font(ROW_TITLE).color(k.ink3)),
+            );
+        }
+        list
+    } else {
+        let mut body = col().key("top-body").w_full();
+        if let Some(item) = &s.top {
+            let lead = match item.kind {
+                Kind::Alert => glyph(Glyph::Alert, ink),
+                Kind::Ai => glyph(Glyph::Ai, k.ai),
+                Kind::Message => logo(item.channel, k),
+            };
+            let mut head = row()
+                .key("top-head")
+                .w_full()
+                .min_h(40.0)
+                .pl(16.0)
+                .pr(8.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .window_drag_only()
+                .child(lead)
+                .child(text(item.name.clone()).key("top-name").font(ROW_TITLE_STRONG).color(ink).truncate().shrink());
+            if !item.sub.is_empty() {
+                head = head.child(text(item.sub.clone()).font(META).color(k.ink3).truncate().shrink());
+            }
+            head = head.child(spacer());
+            if let Some(action) = item.action {
+                head = head.child(
+                    el().pr(8.0).child(link("top-action", action, ink).on_press(|s: &mut Mini, tx: &mut Tx| {
+                        s.dismiss(tx);
+                        s.say(tx, "Opening Google sign-in in your browser.", false, Glyph::Open, Tone::Plain);
+                        tx.focus("input", false);
+                    })),
+                );
+            }
+            if !item.time.is_empty() {
+                head = head.child(text(item.time).font(META).color(k.ink3));
+            }
+            head = head.child(
+                icon_button("later", "Later", Glyph::Close, 24.0, colored.unwrap_or(k.ink2), k).on_press(
+                    |s: &mut Mini, tx: &mut Tx| {
+                        s.dismiss(tx);
+                        tx.focus("input", false);
+                    },
+                ),
+            );
+            body = body.child(head);
+            for (i, line) in item.lines.iter().enumerate() {
+                let mut r = row().key(format!("line-{}-{i}", item.id)).w_full().px(16.0).pb(8.0).gap(8.0);
+                if line.mine {
+                    r = r.child(el().pt(2.0).child(glyph(Glyph::Reply, k.ink2)));
+                }
+                r = r.child(
+                    text(line.text.clone())
+                        .font(ROW_TITLE)
+                        .color(if line.mine { k.ink2 } else { k.ink })
+                        .wrap()
+                        .grow(1.0)
+                        .shrink(),
+                );
+                if !line.meta.is_empty() {
+                    r = r.child(el().pt(2.0).child(text(line.meta).key("line-meta").font(META).color(k.ink3)));
+                }
+                body = body.child(r);
+            }
+            if item.thinking {
+                body = body.child(
+                    row()
+                        .key("thinking")
+                        .w_full()
+                        .px(16.0)
+                        .pb(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(glyph(Glyph::Spinner, k.ink2).looping(LoopSpec::rotation(0.8)))
+                        .child(text("Thinking").font(ROW_TITLE).color(k.ink2)),
+                );
+            }
+        }
+        body
+    };
+
+    let mut drawer = col()
+        .key("top-drawer")
+        .role("group")
+        .label(if menu { "Commands" } else if alert { "Alert" } else { "What came to you" })
+        .pin(Some(PAD), None, Some(PAD), Some(SIZE.1 - TOP_ROOM - TUCK))
+        .pb(TUCK)
+        .corners([24.0, 24.0, 0.0, 0.0])
+        .clip_corners([24.0, 24.0, 0.0, 0.0])
+        .fill(fill)
+        .border(0.5, k.line)
+        .box_shadow(k.shadows[0])
+        .box_shadow(k.shadows[1])
+        .opacity(if open { 1.0 } else { 0.0 })
+        .opacity_motion(if open { OPEN } else { CLOSE })
+        .frame_motion(if open { OPEN } else { CLOSE })
+        .child(body);
+    drawer = if open { drawer.hit() } else { drawer.h(TUCK).inert() };
+    drawer
 }
 
 fn bottom_drawer(s: &Mini, k: &Look) -> El {
@@ -1375,26 +1397,13 @@ fn bottom_drawer(s: &Mini, k: &Look) -> El {
             }
             col().key("bottom-body").w_full().child(r)
         }
-        None => {
-            let options = s.options();
-            let count = options.len();
-            let mut list = col().key("bottom-body").role("listbox").label("Commands").w_full().px(4.0).py(4.0);
-            for (i, opt) in options.iter().enumerate() {
-                list = list.child(option_row(opt, i, i == s.sel, i + 1 == count, k));
-            }
-            if count == 0 && s.bottom != Bottom::Status {
-                list = list.child(
-                    row().key("no-match").h(40.0).pl(12.0).center_y().child(text("Nothing matches.").font(ROW_TITLE).color(k.ink3)),
-                );
-            }
-            list
-        }
+        None => col().key("bottom-body").w_full(),
     };
-    let open = s.bottom_open;
+    let open = s.bottom_open && status.is_some();
     let mut drawer = col()
         .key("bottom-drawer")
         .role("group")
-        .label(if status.is_some() { "Status" } else { "Commands" })
+        .label("Status")
         .pin(Some(PAD), Some(TOP_ROOM + TUCK), Some(PAD), None)
         .pt(TUCK)
         .corners([0.0, 0.0, 24.0, 24.0])
@@ -1482,6 +1491,19 @@ fn composer(s: &Mini, k: &Look) -> El {
             s.send(tx);
             tx.focus("input", false);
         });
+    let grip = el()
+        .key("drag-grip")
+        .role("group")
+        .label("Move composer")
+        .size(20.0, 32.0)
+        .radius(10.0)
+        .center()
+        .cursor(Cursor::Grab)
+        .hover_fill(k.hover)
+        .child(icon(&I_GRIP, 14.0).color(k.ink3))
+        .on_press(|_: &mut Mini, tx: &mut Tx| {
+            tx.drag_window();
+        });
     let mut bar = row()
         .key("composer")
         .role("group")
@@ -1489,7 +1511,7 @@ fn composer(s: &Mini, k: &Look) -> El {
         .pin(Some(PAD), Some(TOP_ROOM), Some(PAD), None)
         .h(BAR)
         .padding(8.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .radius(BAR / 2.0)
         .fill(k.composer)
@@ -1500,6 +1522,7 @@ fn composer(s: &Mini, k: &Look) -> El {
         .window_drag_only()
         // What is inside the composer swaps in place: nothing in it slides.
         .instant_changes()
+        .child(grip)
         .child(dest)
         .child(input);
     if s.hold {

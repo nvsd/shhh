@@ -15,6 +15,7 @@
 pub mod doc;
 pub mod html;
 pub mod mime;
+pub mod plugin;
 
 use std::sync::Arc;
 use std::time::Duration;

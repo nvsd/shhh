@@ -4,7 +4,8 @@
 //! launch commands from the ACP registry (<https://agentclientprotocol.com/get-started/registry>)
 //! and Antigravity's own docs (<https://antigravity.google/docs/cli/acp>). Discord, Google
 //! Messages and Gmail are the Rust connectors already in this workspace (`shhh-discord`,
-//! `shhh-gm`, `shhh-gmail`); a connector that ships its own `plugin.json` is read from there.
+//! `shhh-gm`, `shhh-gmail`). A connector that ships its own `plugin.json` is read from there
+//! ([`bundled`]), so the catalog and the connector share one manifest.
 
 use crate::contract::ContractVersion;
 use crate::contribute::{Command, Contributions, Drawer, Target, VoiceIntent};
@@ -49,15 +50,7 @@ pub fn official() -> Vec<Manifest> {
             builtin("google-messages"),
             inbox("Google Messages", "texts"),
         ),
-        plugin(
-            "gmail",
-            "Gmail",
-            "Read, search and reply to mail in any number of Gmail accounts.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("gmail"),
-            inbox("Gmail", "gmail"),
-        ),
+        bundled(include_str!("../../shhh-gmail/plugin.json")),
         // Coding
         plugin(
             "antigravity",

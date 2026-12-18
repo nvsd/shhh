@@ -37,7 +37,7 @@ shhh-vault, shhh-web   (standalone)
 | `shhh-vault` | Nucleus | End-to-end encrypted backup. |
 | `shhh-auth`, `shhh-web` | Nucleus | The sign-in keeper (keychain, browser sessions) and the sign-in window. |
 | `shhh-discord` | Plugin: Discord | DMs and group DMs. |
-| `shhh-gm` (+ `bridge/gm`) | Plugin: Google Messages | Texts, including Google Fi, through a Go helper. |
+| `shhh-gm` (+ `bridge/gm`) | Plugin: Google Messages | Texts, including Google Fi, through a Go helper; its `plugin.json` and tools (`shhh_gm::plugin`). |
 | `shhh-gmail` | Plugin: Gmail | Mail, any number of accounts. |
 | `shhh-ai` | Plugins: AI | Claude, ChatGPT, Gemini, Antigravity, and Claude Code / Codex sessions as threads. |
 
@@ -59,7 +59,7 @@ Release infrastructure, not linked by the app yet ([`docs/releasing.md`](docs/re
 | --- | --- |
 | A coding agent | A catalog entry with an `acp` runtime in `crates/shhh-plugin/src/catalog.rs`. |
 | A tool the assistant can use (browser, files, an app) | A catalog entry with an `mcp` runtime, when a good MCP server exists. |
-| A new network or service that needs Rust | A `crates/shhh-<name>` crate implementing `shhh_core::Connector` and `Login`, registered in `apps/desktop/src/backend.rs`, plus a `builtin` catalog entry. |
+| A new network or service that needs Rust | A `crates/shhh-<name>` crate implementing `shhh_core::Connector` and `Login`, registered in `apps/desktop/src/backend.rs`, with its `plugin.json` (`builtin` runtime) beside it and a `plugin` module for its tools, added to the catalog with `bundled(include_str!(...))`. |
 | A dictation or conversation engine | A `Transcriber` or `LiveEngine` in `crates/shhh-voice`. |
 | A plugin with its own drawer, without native code | A `script` plugin (`crates/shhh-plugin-script/sample/counter`). |
 | Something with modes or phases | An explicit state machine (`enum State` + `step`), like `shhh_plugin::lifecycle` ([`AGENTS.md`](AGENTS.md)). |

@@ -13,6 +13,7 @@
 //! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
 //! shhh-cli sandbox say <thread> <text…>
+//! shhh-cli tool <plugin> <tool> [json]   run a built-in plugin's tool
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
 //! ```
 //!
@@ -37,6 +38,7 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
+  tool <plugin> <tool> [json input]   run a built-in plugin's tool (google-messages)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -143,7 +145,7 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     }
     shhh_app::updater::spawn_cli_check();
     // Commands that talk to networks start the accounts; the rest only read the database.
-    let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp");
+    let live = matches!(cmd.as_str(), "sync" | "add" | "send" | "chat" | "older" | "mark-read" | "retry" | "mcp" | "tool");
     if live && cmd != "mcp" && !json && let Some(p) = shhh_app::presence::read(&backend::data_dir()) {
         eprintln!(
             "note: the Shhh app is open (pid {}), so this connects a second copy of your accounts; \
@@ -166,6 +168,7 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
     match cmd {
         "mcp" => return mcp::serve(Ops::new(o.engine.clone())).await,
         "sync" => return sync(o, args.first().and_then(|s| s.parse().ok()), json).await,
+        "tool" => return tool(o, &args).await,
         _ => {}
     }
     let mark = take_flag(&mut args, "--mark-read");
@@ -207,6 +210,25 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
     } else {
         print_human(cmd, &out);
     }
+    Ok(())
+}
+
+/// Runs one tool of a built-in plugin, the way the assistant would, and prints its answer.
+async fn tool(o: &Ops, args: &[String]) -> Result<(), String> {
+    let [plugin, name, input @ ..] = args else {
+        return Err("tool: which plugin and tool?".into());
+    };
+    let input = input.join(" ");
+    let input: Value = if input.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&input).map_err(|e| format!("tool: input isn't JSON: {e}"))?
+    };
+    let out = match plugin.as_str() {
+        "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
+        _ => return Err(format!("tool: no built-in plugin {plugin:?} has tools")),
+    };
+    println!("{}", out.get());
     Ok(())
 }
 

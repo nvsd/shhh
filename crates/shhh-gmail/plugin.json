@@ -1,0 +1,85 @@
+{
+  "contract": "1.0",
+  "id": "gmail",
+  "name": "Gmail",
+  "version": "0.1.0",
+  "description": "Read, search and reply to mail in any number of Gmail accounts.",
+  "category": "communications",
+  "publisher": "official",
+  "stage": "preview",
+  "runtime": { "kind": "builtin", "connector": "gmail" },
+  "contributes": {
+    "drawers": [{ "id": "inbox", "title": "Gmail" }],
+    "commands": [
+      { "id": "open", "title": "Open Gmail", "slash": "gmail", "opens": "inbox" }
+    ],
+    "tools": [
+      {
+        "name": "list_threads",
+        "description": "List Gmail threads in the inbox, newest first. Use it to check mail or find a thread by who it's from or what it's about.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "unread_only": { "type": "boolean", "description": "Only threads with unread mail." },
+            "text": { "type": "string", "description": "Words to match in subjects, people and message text." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many threads (default 10)." }
+          }
+        }
+      },
+      {
+        "name": "read_thread",
+        "description": "Read the newest messages in one Gmail thread.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many of the newest messages (default 10)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "reply",
+        "description": "Reply to everyone on a Gmail thread, in the thread, as plain text.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads." },
+            "body": { "type": "string", "description": "The reply." }
+          },
+          "required": ["thread", "body"]
+        }
+      },
+      {
+        "name": "send_email",
+        "description": "Start a new email to one or more addresses, as plain text.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "to": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Email addresses." },
+            "body": { "type": "string", "description": "The message." },
+            "from": { "type": "string", "description": "Which signed-in Gmail address to send from (default: the first one)." }
+          },
+          "required": ["to", "body"]
+        }
+      },
+      {
+        "name": "mark_read",
+        "description": "Mark a Gmail thread read, here and in Gmail.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads." }
+          },
+          "required": ["thread"]
+        }
+      }
+    ],
+    "voice": [
+      { "phrases": ["open gmail", "open my email"], "run": { "command": "open" } },
+      { "phrases": ["check my email", "any new email", "read my email"], "run": { "tool": "list_threads" } },
+      { "phrases": ["email {person} saying {message}", "send an email to {person}"], "run": { "tool": "send_email" } },
+      { "phrases": ["reply to {person}'s email saying {message}"], "run": { "tool": "reply" } }
+    ]
+  }
+}

@@ -35,6 +35,7 @@ shhh-discord.workspace = true
 shhh-gm.workspace = true
 shhh-ai.workspace = true
 shhh-auth.workspace = true
+shhh-voice.workspace = true
 tokio.workspace = true
 qrcode = { version = "0.14", default-features = false }
 async-trait.workspace = true

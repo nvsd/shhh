@@ -22,6 +22,8 @@ pub enum Call {
     Command { plugin: PluginId, id: LocalId },
     /// A plugin's coding agent, with the call's `prompt` argument as the prompt.
     Agent { plugin: PluginId },
+    /// One of the app's own tools (its inbox, messages, search), run by the app itself.
+    App { name: Box<str> },
 }
 
 /// The functions for one conversation, and what each runs.
@@ -87,6 +89,18 @@ impl Functions {
             );
         }
         out
+    }
+
+    /// Adds one of the app's own tools, under its own name (`[a-z_]`, at most 64 bytes).
+    pub fn add_app(&mut self, name: &str, description: String, parameters: Value) {
+        let name = self.unique(name);
+        self.declarations.push(FunctionDecl {
+            name: name.clone(),
+            description,
+            parameters,
+        });
+        let call = Call::App { name: name.as_str().into() };
+        self.calls.insert(name, call);
     }
 
     /// What the function `name` runs.

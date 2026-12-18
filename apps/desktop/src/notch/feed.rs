@@ -62,6 +62,10 @@ pub struct Got {
     pub alerts: Option<Vec<Alert>>,
     pub agents: Option<Vec<Agent>>,
     pub chat: Option<Vec<Said>>,
+    /// What a voice conversation needs to connect.
+    pub voice_auth: Option<Result<crate::talk::VoiceAuth, String>>,
+    /// Answers to the voice conversation's tool calls, by call id.
+    pub voice_tools: Vec<(String, serde_json::Value)>,
 }
 
 impl Feed {
@@ -144,6 +148,8 @@ impl Feed {
                 },
                 Update::CatchUp(result) => got.notes.push(result.unwrap_or_else(|e| plain(&e))),
                 Update::Error(e) => got.notes.push(e),
+                Update::VoiceAuth(auth) => got.voice_auth = Some(auth),
+                Update::VoiceTool { id, answer } => got.voice_tools.push((id, answer)),
                 _ => {}
             }
         }

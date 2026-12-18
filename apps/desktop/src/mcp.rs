@@ -75,6 +75,25 @@ fn tools() -> Vec<Value> {
     ]
 }
 
+/// The tools a voice conversation may call: reading, searching and sending, but not signing in
+/// or removing accounts. Each is `(name, description, parameters)`.
+pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
+    const VOICE: [&str; 11] = [
+        "status", "inbox", "read_thread", "send_message", "search", "salient", "people", "mark_read",
+        "ai_ask", "ai_draft", "ai_summarise",
+    ];
+    tools().into_iter().filter_map(|mut t| {
+        let name = t["name"].as_str().filter(|n| VOICE.contains(n))?.to_owned();
+        let description = t["description"].as_str().unwrap_or_default().to_owned();
+        Some((name, description, t["inputSchema"].take()))
+    })
+}
+
+/// Runs one of [`voice_tools`] on the app's own engine.
+pub async fn call_tool(ops: Ops, name: &str, args: &Value) -> OpResult {
+    Server { ops, host: "app", flows: Mutex::default() }.call(name, args).await
+}
+
 fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k).and_then(Value::as_str)
 }

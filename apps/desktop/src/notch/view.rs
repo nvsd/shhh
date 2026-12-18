@@ -402,17 +402,16 @@ fn inbox(s: &Notch) -> El {
             .center()
             .fill(live())
             .child(text("Sign in again").font(META).color(INK));
-        list = list.child(
-            line(format!("alert-{i}"), icon(a.brand.mark(), 16.0), &a.name, &a.why, fix)
-                .role("button")
-                .label(format!("Sign {} in again", a.name))
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut Notch, tx: &mut Tx| s.fix_alert(i, tx)),
-        );
+        let item = line(format!("alert-{i}"), icon(a.brand.mark(), 16.0), &a.name, &a.why, fix)
+            .role("button")
+            .label(format!("Sign {} in again", a.name))
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut Notch, tx: &mut Tx| s.fix_alert(i, tx));
+        list = list.child(if s.highlighted(Drawer::Inbox, i) { item.fill(well()) } else { item });
     }
 
     s.inbox.iter().enumerate().fold(list, |list, (i, r)| {
-        let on = s.to.is_reply_to(r);
+        let on = s.to.is_reply_to(r) || s.highlighted(Drawer::Inbox, s.alerts.len() + i);
         let item = line(
             format!("inbox-{i}"),
             icon(r.brand.mark(), 16.0),
@@ -436,13 +435,19 @@ fn agents(s: &Notch) -> El {
     s.agents.iter().enumerate().fold(list, |list, (i, a)| {
         let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.busy { accent() } else { oklch(0.8, 0.15, 85.0) });
         let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
-        list.child(line(
+        let item = line(
             format!("agent-{i}"),
             icon(a.brand.mark_mono(), 16.0).color(INK),
             &a.name,
             &a.task,
             row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2())),
-        ))
+        )
+        .role("button")
+        .label(format!("Write to {}", a.name))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut Notch, tx: &mut Tx| s.write_to_agent(i, tx));
+        let writing = a.thread.is_some() && matches!(&s.to, To::Person { thread, .. } if *thread == a.thread);
+        list.child(if writing || s.highlighted(Drawer::Agents, i) { item.fill(well()) } else { item })
     })
 }
 

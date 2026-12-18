@@ -253,6 +253,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
                 task: task.to_owned(),
                 status: status(activity).to_owned(),
                 busy: activity == Activity::Working,
+                thread: Some(c.id.clone()),
             })
         })
         .collect()

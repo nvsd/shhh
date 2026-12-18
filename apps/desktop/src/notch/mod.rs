@@ -18,6 +18,7 @@
 
 mod compose;
 mod feed;
+mod nav;
 mod sign_in;
 mod view;
 
@@ -209,6 +210,8 @@ pub struct Agent {
     pub task: String,
     pub status: String,
     pub busy: bool,
+    /// The session's conversation: writing to it talks to the agent. Sample agents have none.
+    pub thread: Option<ThreadId>,
 }
 
 /// One line in the Shhh drawer.
@@ -274,6 +277,8 @@ pub struct Notch {
     pub to: To,
     /// The highlighted row of the `/` or `@` list.
     pub sel: usize,
+    /// The highlighted row of the open drawer.
+    pub row: usize,
     pub hold: Hold,
     pub alerts: Vec<Alert>,
     pub inbox: Vec<Row>,
@@ -298,7 +303,7 @@ fn sample_row(channel: Channel, title: &str, body: &str, time: &str) -> Row {
 }
 
 fn sample_agent(name: &str, task: &str, status: &str, busy: bool) -> Agent {
-    Agent { brand: Brand::of(Channel::Ai, ""), name: name.into(), task: task.into(), status: status.into(), busy }
+    Agent { brand: Brand::of(Channel::Ai, ""), name: name.into(), task: task.into(), status: status.into(), busy, thread: None }
 }
 
 impl Notch {
@@ -309,6 +314,7 @@ impl Notch {
             input: TextEdit::default(),
             to: To::Shhh,
             sel: 0,
+            row: 0,
             hold: Hold::Off,
             alerts: Vec::new(),
             inbox: Vec::new(),
@@ -416,6 +422,9 @@ impl Notch {
 
     /// Feed one event through the machine and run what it asks for.
     pub fn on(&mut self, event: Event, tx: &mut Tx) {
+        if matches!(event, Event::Pick(_) | Event::Press) {
+            self.row = 0;
+        }
         for effect in step(&mut self.island, event) {
             match effect {
                 Effect::FocusInput => tx.focus("input", false),
@@ -509,7 +518,7 @@ impl Notch {
     fn submit(&mut self, tx: &mut Tx) {
         if compose::menu(&self.input.text).is_some() {
             self.pick(self.sel, tx);
-        } else {
+        } else if !self.nav_activate(tx) {
             self.send(tx);
         }
     }
@@ -560,9 +569,14 @@ impl Notch {
             self.move_sel(by as isize, tx);
             return true;
         }
+        if !listing && let Some(by) = crate::ctrl_np(ev) {
+            return self.nav_move(by as isize, tx);
+        }
         match ev.key {
             Key::Down if listing => self.move_sel(1, tx),
             Key::Up if listing => self.move_sel(-1, tx),
+            Key::Down if self.nav_move(1, tx) => {}
+            Key::Up if self.nav_move(-1, tx) => {}
             Key::Tab if listing => self.pick(self.sel, tx),
             // Escape backs out one step at a time: the list, the reply, a sign-in waiting
             // for text, then the island.

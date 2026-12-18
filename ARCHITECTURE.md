@@ -37,7 +37,7 @@ shhh-vault, shhh-web   (standalone)
 | `shhh-vault` | Nucleus | End-to-end encrypted backup. |
 | `shhh-auth`, `shhh-web` | Nucleus | The sign-in keeper (keychain, browser sessions) and the sign-in window. |
 | `shhh-discord` | Plugin: Discord | DMs and group DMs. |
-| `shhh-gm` (+ `bridge/gm`) | Plugin: Google Messages | Texts, including Google Fi, through a Go helper. |
+| `shhh-gm` (+ `bridge/gm`) | Plugin: Google Messages | Texts, including Google Fi, through a Go helper; its `plugin.json` and tools (`shhh_gm::plugin`). |
 | `shhh-gmail` | Plugin: Gmail | Mail, any number of accounts. |
 | `shhh-ai` | Plugins: AI | Claude, ChatGPT, Gemini, Antigravity, and Claude Code / Codex sessions as threads. |
 

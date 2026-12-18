@@ -13,7 +13,7 @@
 //! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
 //! shhh-cli sandbox say <thread> <text…>
-//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (gmail)
+//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (gmail, google-messages)
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
 //! ```
 //!
@@ -38,7 +38,7 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  tool <plugin> <tool> [json]   run a built-in plugin's tool (gmail)
+  tool <plugin> <tool> [json]   run a built-in plugin's tool (gmail, google-messages)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -221,6 +221,7 @@ async fn tool(o: &Ops, plugin: &str, name: &str, input: Option<&str>) -> Result<
     };
     let raw = match plugin {
         "gmail" => shhh_gmail::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
+        "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         _ => return Err(format!("no built-in plugin {plugin:?} has tools here")),
     };
     serde_json::from_str(raw.get()).map_err(|e| e.to_string())

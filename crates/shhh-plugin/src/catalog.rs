@@ -41,15 +41,7 @@ pub fn official() -> Vec<Manifest> {
         ),
         // Communications
         bundled(include_str!("../../shhh-discord/plugin.json")),
-        plugin(
-            "google-messages",
-            "Google Messages",
-            "Read and send texts through Google Messages, including Google Fi.",
-            Category::Communications,
-            Stage::Preview,
-            builtin("google-messages"),
-            inbox("Google Messages", "texts"),
-        ),
+        bundled(include_str!("../../shhh-gm/plugin.json")),
         bundled(include_str!("../../shhh-gmail/plugin.json")),
         // Coding
         plugin(
@@ -136,32 +128,6 @@ fn voice(phrases: &[&str], run: Target) -> VoiceIntent {
     VoiceIntent {
         phrases: phrases.iter().map(|&p| p.into()).collect(),
         run,
-    }
-}
-
-/// A messaging plugin: its inbox drawer, a command and `/` word that open it, and the voice
-/// phrases that do the same. Sending goes through the connector's tools, which it lists at
-/// runtime.
-fn inbox(name: &str, word: &str) -> Contributions {
-    let slash: String = word.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    Contributions {
-        drawers: Box::new([Drawer {
-            id: id("inbox"),
-            title: name.into(),
-            icon: None,
-        }]),
-        commands: Box::new([Command {
-            id: id("open"),
-            title: format!("Open {name}").into(),
-            keys: None,
-            slash: Some(slash.into()),
-            opens: Some(id("inbox")),
-        }]),
-        tools: Box::new([]),
-        voice: Box::new([voice(
-            &[&format!("open {word}"), &format!("check my {word}")],
-            Target::Command(id("open")),
-        )]),
     }
 }
 

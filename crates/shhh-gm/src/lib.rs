@@ -10,10 +10,14 @@
 //! Pairing: Google turned off QR pairing, so this uses the Google-account path. The sign-in
 //! sheet opens Google's sign-in in a small window, passes the cookies (and the BotGuard token
 //! the page makes) to the helper, then shows the emoji to tap on the phone.
+//!
+//! Shhh runs all of this as the official `google-messages` plugin: [`plugin`] holds its
+//! manifest (`plugin.json`, beside this crate) and the tools it gives the assistant.
 
 #![forbid(unsafe_code)]
 
 pub mod helper;
+pub mod plugin;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

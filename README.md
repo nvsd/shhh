@@ -1,76 +1,116 @@
-# Shhh
+<p align="center">
+  <a href="https://opencode.ai">
+    <picture>
+      <source srcset=".github/assets/logo-ornate-dark.svg" media="(prefers-color-scheme: dark)">
+      <source srcset=".github/assets/logo-ornate-light.svg" media="(prefers-color-scheme: light)">
+      <img src=".github/assets/logo-ornate-light.svg" alt="OpenCode logo">
+    </picture>
+  </a>
+</p>
+<p align="center">The open source AI coding agent.</p>
+<p align="center">
+  <a href="https://opencode.ai/discord"><img alt="Discord" src="https://img.shields.io/discord/1391832426048651334?style=flat-square&label=discord" /></a>
+  <a href="https://www.npmjs.com/package/@opencode/cli"><img alt="npm" src="https://img.shields.io/npm/v/@opencode/cli?style=flat-square" /></a>
+  <a href="https://github.com/anomalyco/opencode/actions/workflows/release.yml"><img alt="Build status" src="https://img.shields.io/github/actions/workflow/status/anomalyco/opencode/release.yml?style=flat-square&branch=dev" /></a>
+</p>
 
-One app for every way you communicate: Google Messages, Google Fi, Discord, email, AI
-assistants, and whatever comes next, in a single inbox. Built with
-[Rune](https://github.com/anomalyco/rune), the GPU-rendered Rust UI framework behind OpenCode's
-desktop client.
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.zh.md">简体中文</a> |
+  <a href="README.zht.md">繁體中文</a> |
+  <a href="README.ko.md">한국어</a> |
+  <a href="README.de.md">Deutsch</a> |
+  <a href="README.es.md">Español</a> |
+  <a href="README.fr.md">Français</a> |
+  <a href="README.it.md">Italiano</a> |
+  <a href="README.da.md">Dansk</a> |
+  <a href="README.ja.md">日本語</a> |
+  <a href="README.pl.md">Polski</a> |
+  <a href="README.ru.md">Русский</a> |
+  <a href="README.bs.md">Bosanski</a> |
+  <a href="README.ar.md">العربية</a> |
+  <a href="README.no.md">Norsk</a> |
+  <a href="README.br.md">Português (Brasil)</a> |
+  <a href="README.th.md">ไทย</a> |
+  <a href="README.tr.md">Türkçe</a> |
+  <a href="README.uk.md">Українська</a> |
+  <a href="README.bn.md">বাংলা</a> |
+  <a href="README.gr.md">Ελληνικά</a> |
+  <a href="README.vi.md">Tiếng Việt</a>
+</p>
 
-![Inbox, dark](docs/screenshots/inbox-dark.png)
+[![OpenCode Terminal UI](services/site/public/v1/docs/assets/lander/screenshot.png)](https://opencode.ai)
 
-## What's here
+---
 
-- **One list** of every conversation from every channel, pinned first, then newest. Each row has
-  the channel's mark, the name, the age, a one-line preview and the unread count. The title is a
-  scope control (Inbox, Unread, one channel, one account, Archived; ⌘1 to ⌘8), and search covers
-  every channel, archived included.
-- **The conversation**: your messages sit right in a soft bubble, theirs are plain text, AI text
-  is amber. Day dividers, a New marker, delivery state, Retry or Delete on a failed send, and a
-  composer that says where the message goes. Email replies unfold From, To, Cc and Subject.
-- **Palette** (⌘K, ⌘N for a new message), **settings** (⌘,), connecting accounts, first run, Ask
-  AI (a summary, after a one-time consent), ⌘J for an AI draft, and Hold (⌘⇧H).
-- Keyboard first: J and K (or arrows) move, R replies, E archives, U marks unread, P pins, M mutes,
-  ⌘Z undoes, Escape steps back. Below 900 points wide it shows one region at a time.
-- **Mini mode** (`--mini`): a composer that floats above your other windows. A drawer grows up
-  from behind it when something arrives (a message, an AI result, an alert) so you can reply in
-  place, and one grows down under it for `/` commands, the `@` picker and status. It runs on sample
-  data for now.
-- Light and dark themes follow the system, or pick one in settings.
+### Installation
 
-The window runs on the backend that connects real accounts (Gmail, Discord, Google Messages and
-Fi, Claude, ChatGPT, Gemini); see [docs/backend.md](docs/backend.md). `--demo` opens it on the
-design's sample inbox instead, and headless renders always use the sample.
+```bash
+# YOLO
+curl -fsSL https://opencode.ai/v2/install | bash
 
-The look is Seven Years, Zack's design system: its tokens converted to Rune in `ui/theme.rs`
-(surfaces, inks, hairlines, the purple accent, type scale, shadows; Inter and JetBrains Mono), and
-its components rebuilt in `crates/shhh-app/src/ui/comp.rs` (composer, two-line row, message, panel
-header, buttons, banner, menu, dialog, switch, shortcut, count, tag). Change one and every screen
-follows. Rows carry each source's logo; Shhh never uses sparkles.
-
-![The window, dark](docs/screenshots/window-dark.png)
-
-![Mini mode, light](docs/screenshots/mini-light.png)
-
-## Layout
-
-| Crate | What it holds |
-| --- | --- |
-| `crates/shhh-core` | Model, the `Connector` and `Login` traits, events. `mock` is the sample network `shhh-cli add sandbox` uses. |
-| `crates/shhh-store` | Encrypted SQLite (SQLCipher) with full-text search and the outbox. |
-| `crates/shhh-sync` | The engine: single writer, per-account supervisor, outbox, sign-in, OAuth. |
-| `crates/shhh-gmail`, `shhh-discord`, `shhh-gm`, `shhh-ai` | One connector per network. |
-| `bridge/gm` | Go helper embedding libgm for Google Messages and Fi (AGPL-3.0). |
-| `crates/shhh-app` | The Rune window, the `shhh` and `shhh-cli` binaries. |
-
-### Adding a channel
-
-1. Add a variant to `Channel` (name, glyph, colour, reply hint).
-2. Write a crate with a `Connector` (streams events, sends) and a `Login` (the sign-in steps).
-3. Register its factory in `crates/shhh-app/src/backend.rs`.
-
-## Run it
-
-Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`, rustup installs it).
-
-```sh
-cargo run -p shhh-app                      # open the window on your accounts
-cargo run -p shhh-app -- --demo            # open it on the sample inbox
-cargo run -p shhh-app -- --mini            # mini mode, floating over your desktop
-cargo test --workspace                     # backend + headless UI tests
-cargo run -p shhh-app --bin shhh-cli -- accounts   # the backend from a terminal
-# render headless, no display needed:
-cargo run -p shhh-app -- --snap target/shhh.png --theme dark
-cargo run -p shhh-app -- --snap target/shhh.png --scene email   # also: group, ai, palette, settings, connect, first…
-cargo run -p shhh-app -- --mini --snap target/mini.png --scene both   # --list-scenes names the rest
+# Package managers
+npm i -g @opencode/cli@latest      # or bun/pnpm/yarn
+brew install anomalyco/tap/opencode-v2 # macOS and Linux (recommended, always up to date)
+brew install opencode              # macOS and Linux (official brew formula, updated less)
+sudo pacman -S opencode            # Arch Linux (Stable)
+paru -S opencode-beta              # Arch Linux (Latest from AUR)
+mise use -g opencode               # Any OS
+nix run github:anomalyco/opencode  # Nix
 ```
 
-On Linux, opening a window needs `libxkbcommon0` and `libwayland-client0` (see Rune's README).
+> [!TIP]
+> Remove versions older than 0.1.x before installing.
+
+### Desktop App (BETA)
+
+OpenCode is also available as a desktop application. Download it from [opencode.ai/download](https://opencode.ai/download).
+
+| Platform              | Download                           |
+| --------------------- | ---------------------------------- |
+| macOS (Apple Silicon) | `opencode-desktop-mac-arm64.dmg`   |
+| macOS (Intel)         | `opencode-desktop-mac-x64.dmg`     |
+| Windows               | `opencode-desktop-win-x64.exe`     |
+| Linux                 | `.deb`, `.rpm`, or `.AppImage`     |
+
+```bash
+# macOS (Homebrew)
+brew install --cask opencode-desktop
+```
+
+To build OpenCode (Rune) from source or try `dev` desktop builds, see [`packages/desktop`](./packages/desktop).
+
+#### Installation Directory
+
+The install script installs OpenCode to `$HOME/.opencode/bin`.
+
+### Agents
+
+OpenCode includes two built-in agents you can switch between with the `Tab` key.
+
+- **build** - Default, full-access agent for development work
+- **plan** - Read-only agent for analysis and code exploration
+  - Denies file edits by default
+  - Asks permission before running bash commands
+  - Ideal for exploring unfamiliar codebases or planning changes
+
+Also included is a **general** subagent for complex searches and multistep tasks.
+This is used internally and can be invoked using `@general` in messages.
+
+Learn more about [agents](https://opencode.ai/docs/agents).
+
+### Documentation
+
+For more info on how to configure OpenCode, [**head over to our docs**](https://opencode.ai/docs).
+
+### Contributing
+
+If you're interested in contributing to OpenCode, please read our [contributing docs](./CONTRIBUTING.md) before submitting a pull request.
+
+### Building on OpenCode
+
+If you are working on a project that's related to OpenCode and is using "opencode" as part of its name, for example "opencode-dashboard" or "opencode-mobile", please add a note to your README to clarify that it is not built by the OpenCode team and is not affiliated with us in any way.
+
+---
+
+**Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)

@@ -493,6 +493,7 @@ impl Notch {
             Key::Down if self.nav_move(1, tx) => {}
             Key::Up if self.nav_move(-1, tx) => {}
             Key::Tab if listing => self.pick(self.sel, tx),
+            Key::Backspace if self.nav_archive() => {}
             // Escape backs out one step at a time: the list, the reply, a sign-in waiting
             // for text, then the island.
             Key::Escape if listing => {

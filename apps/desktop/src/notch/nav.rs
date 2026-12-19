@@ -3,7 +3,7 @@
 
 use rune::Tx;
 
-use super::{Drawer, Island, Notch};
+use super::{Drawer, Island, Notch, Source};
 
 impl Notch {
     /// The drawer whose rows the keyboard moves through, if one is open.
@@ -50,6 +50,30 @@ impl Notch {
     /// Whether the drawer's `index`th row is the highlighted one.
     pub(super) fn highlighted(&self, drawer: Drawer, index: usize) -> bool {
         self.nav_drawer() == Some(drawer) && self.row % self.nav_len(drawer).max(1) == index
+    }
+
+    /// Backspace on an empty composer: archive the highlighted conversation or agent session,
+    /// which leaves the list now (the next snapshot agrees). Sign-in alerts stay. Returns
+    /// whether a row took it.
+    pub(super) fn nav_archive(&mut self) -> bool {
+        let Some(drawer) = self.nav_drawer() else { return false };
+        let n = self.nav_len(drawer);
+        if n == 0 || !self.input.text.is_empty() {
+            return false;
+        }
+        let i = self.row % n;
+        let thread = match drawer {
+            Drawer::Inbox if i < self.alerts.len() => return true,
+            Drawer::Inbox => self.inbox.remove(i - self.alerts.len()).thread,
+            Drawer::Agents => self.agents.remove(i).thread,
+            Drawer::Chat => return false,
+        };
+        if let (Some(thread), Source::Live(feed)) = (thread, &self.source) {
+            feed.cmd(crate::live::Cmd::Archive(thread, true));
+        }
+        // The highlight stays in place: on the next row, or the last one.
+        self.row = i.min(self.nav_len(drawer).saturating_sub(1));
+        true
     }
 
     /// Return on an empty composer: sign in the highlighted alert, reply to the highlighted

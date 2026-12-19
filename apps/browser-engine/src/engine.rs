@@ -460,6 +460,16 @@ fn shortcut(browser: &Browser, key: i32, shift: bool) -> bool {
     true
 }
 
+/// The browser's own app bundle. Left to itself CEF takes the outermost one, which is Shhh.app
+/// when the browser ships inside it, and crashes looking for the browser's helpers there. Empty
+/// (CEF's own guess) when it isn't running from a bundle.
+fn bundle() -> String {
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default();
+    // shhh-browser.app/Contents/MacOS/shhh-browser
+    let app = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app"));
+    app.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 /// Starts CEF in this, the browser process, and runs it until the browser quits.
 pub fn run_browser(args: &args::Args) {
     let cache = std::env::var("SHHH_BROWSER_DATA").unwrap_or_default();
@@ -468,6 +478,7 @@ pub fn run_browser(args: &args::Args) {
         // Sign-ins and cookies outlive the browser, in Shhh's data folder.
         root_cache_path: CefString::from(cache.as_str()),
         cache_path: CefString::from(cache.as_str()),
+        main_bundle_path: CefString::from(bundle().as_str()),
         persist_session_cookies: 1,
         background_color: 0xFF00_0000,
         ..Default::default()

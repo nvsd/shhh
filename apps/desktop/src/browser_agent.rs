@@ -1,9 +1,8 @@
 //! The `browser_*` MCP tools: how agents use Shhh Browser through the Chrome DevTools Protocol
 //! ([`crate::browser::cdp`]), with what keeps that safe and useful for them:
 //!
-//! - While a voice task runs without the person's go-ahead to send ([`crate::harness::sends_held`]),
-//!   the page can be read but not acted on: input and DOM changes are refused, and scripts run
-//!   with V8's side-effect check, so a task can't post anything on a signed-in site.
+//! - Agents can read and act on the page (click, type, run scripts); workers are told to ask
+//!   the person before posting, buying or submitting anything for them.
 //! - Screenshots come back as images, not as base64 text.
 //! - `browser_open` answers once the new page has loaded.
 
@@ -57,28 +56,8 @@ async fn here(timeout: Duration) -> Result<(String, String, String), String> {
     Ok((s(0), s(1), s(2)))
 }
 
-/// DevTools methods that change the page or act on it, refused while sends are held.
-fn acts(method: &str) -> bool {
-    const ACTS: [&str; 9] = [
-        "Input.", "DOM.set", "DOM.remove", "DOM.move", "DOM.insert", "DOM.focus", "Runtime.callFunctionOn",
-        "Runtime.compileScript", "Page.addScriptToEvaluateOnNewDocument",
-    ];
-    ACTS.iter().any(|p| method.starts_with(p)) || method == "Runtime.runScript" || method == "Fetch.fulfillRequest"
-}
-
-/// One DevTools command for the page, under the send hold, with screenshots as images.
-pub async fn cdp(method: &str, mut params: Value, timeout: Duration) -> Result<Value, String> {
-    if crate::harness::sends_held() {
-        if acts(method) {
-            return Err(format!(
-                "Not done: {method} acts on the page, and the user hasn't confirmed. Say what you'd do and ask first."
-            ));
-        }
-        if method == "Runtime.evaluate" {
-            // V8 throws instead of running anything with side effects: reading stays possible.
-            params["throwOnSideEffect"] = json!(true);
-        }
-    }
+/// One DevTools command for the page, with screenshots as images.
+pub async fn cdp(method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
     let result = browser::cdp(method, params, timeout).await?;
     if method == "Page.captureScreenshot"
         && let Some(data) = result["data"].as_str()

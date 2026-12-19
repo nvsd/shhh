@@ -20,7 +20,7 @@
           "properties": {
             "unread_only": { "type": "boolean", "description": "Only threads with unread mail." },
             "text": { "type": "string", "description": "Words to match in subjects, people and message text." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many threads (default 10)." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many threads (default 10)." },
             "archived": { "type": "boolean", "description": "List archived threads instead of the inbox." }
           }
         }
@@ -32,7 +32,7 @@
           "type": "object",
           "properties": {
             "thread": { "type": "string", "description": "The thread id from list_threads." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many of the newest messages (default 10)." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many of the newest messages (default 10)." },
             "mark_read": { "type": "boolean", "description": "Also mark it read in Gmail (default false)." }
           },
           "required": ["thread"]
@@ -45,7 +45,7 @@
           "type": "object",
           "properties": {
             "query": { "type": "string", "description": "What to look for." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many matches (default 10)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "How many matches (default 10)." }
           },
           "required": ["query"]
         }
@@ -204,7 +204,7 @@
           "type": "object",
           "properties": {
             "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many (default 50)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "How many (default 50)." }
           },
           "required": ["thread"]
         }

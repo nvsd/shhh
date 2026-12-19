@@ -73,7 +73,7 @@ async fn run_inner(engine: &EngineHandle, thread: &ThreadId, tool: &str, input: 
             Ok(json!({ "conversation": id, "pinned": pinned }))
         }
         "load_older" => {
-            let limit = input.get("limit").and_then(Value::as_u64).map_or(50, |n| n.clamp(1, 100)) as u32;
+            let limit = input.get("limit").and_then(Value::as_u64).map_or(50, |n| n.clamp(1, 1000)) as u32;
             let more = engine.backfill(thread, limit).await.map_err(text)?;
             Ok(json!({ "conversation": id, "more": more }))
         }

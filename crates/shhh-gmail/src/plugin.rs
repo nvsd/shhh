@@ -26,7 +26,7 @@ pub const MANIFEST: &str = include_str!("../plugin.json");
 pub const CONNECTOR: &str = "gmail";
 
 const DEFAULT_LIMIT: u32 = 10;
-const MAX_LIMIT: u32 = 50;
+const MAX_LIMIT: u32 = 500;
 
 /// The parsed manifest.
 pub fn manifest() -> Manifest {

@@ -28,7 +28,13 @@ struct Server {
     /// Who's serving: "app" (inside the running window) or "cli" (shhh-cli's own engine).
     host: &'static str,
     flows: Mutex<HashMap<String, LoginFlow>>,
+    /// The delegated run this connection serves, if any ([`RUN_NOTE`]): its sends may be held.
+    run: std::sync::OnceLock<Box<str>>,
 }
+
+/// The note `shhh-cli mcp` sends first when it serves a delegated run
+/// ([`crate::harness::RUN_ENV`]), so a hold on that run's sends covers this connection alone.
+const RUN_NOTE: &str = "notifications/shhh/run";
 
 fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
     json!({
@@ -46,7 +52,7 @@ fn tools() -> Vec<Value> {
         tool("browser_open", "Shows Shhh Browser (the browser that drops from the notch), goes to `url` when given (an address or words to search) and answers with the page's address and title once it has loaded. Only while the Shhh app runs.", json!({
             "url": {"type": "string"}, "size": {"type": "string", "enum": ["half", "most", "full"], "description": "Half, 80% or all of the screen; as it was when left out"},
         }), &[]),
-        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot (returned as an image) and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: while they haven't confirmed a send, commands that act on the page are refused and scripts can only read.", json!({
+        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot (returned as an image) and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: ask before posting, buying or submitting anything for them.", json!({
             "method": {"type": "string"}, "params": {"type": "object"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
         }), &["method"]),
         tool("browser_events", "The page's DevTools events since the last call (oldest first, at most 500 kept): turn a domain on first with browser_cdp (Runtime.enable for console, Network.enable, Log.enable).", json!({
@@ -129,27 +135,22 @@ fn parse_raw(raw: &serde_json::value::RawValue) -> OpResult {
 }
 
 /// Whether a call reaches other people or changes what they see (a send, a reaction, an
-/// edit or delete), or opens a lock: held while a voice task runs without the person's
-/// go-ahead ([`crate::harness::sends_held`]).
-fn reaches_out(name: &str, a: &Value) -> bool {
+/// edit or delete), opens a lock, or deletes an account's messages: held for a voice task the
+/// person hasn't given the go-ahead for ([`crate::harness::held`]).
+pub(crate) fn reaches_out(name: &str, a: &Value) -> bool {
     let tool = name.rsplit_once("__").map_or(name, |(_, t)| t);
     matches!(
         tool,
         "send_message" | "send_text" | "send_email" | "reply" | "forward" | "retry_send" | "react" | "edit_message" | "delete_message"
     ) || (name == "home_control" && a["action"] == "unlock")
+        || (name == "remove_account" && a["delete_data"] == true)
 }
 
-/// The tools a voice conversation's workers may call: reading, searching and sending, and every
-/// plugin's tools ([`crate::plugins`]), but not signing in or removing accounts. Each is
-/// `(name, description, parameters)`.
+/// The tools a voice conversation's workers may call: every tool Shhh has, and every plugin's
+/// ([`crate::plugins`]). Each is `(name, description, parameters)`.
 pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
-    const VOICE: [&str; 18] = [
-        "status", "inbox", "read_thread", "send_message", "retry_send", "search", "salient", "people", "mark_read",
-        "pin_thread", "load_older", "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines",
-        "home_run_routine",
-    ];
     tools().into_iter().filter_map(|mut t| {
-        let name = t["name"].as_str().filter(|n| VOICE.contains(n) || n.contains("__"))?.to_owned();
+        let name = t["name"].as_str()?.to_owned();
         let description = t["description"].as_str().unwrap_or_default().to_owned();
         Some((name, description, t["inputSchema"].take()))
     })
@@ -157,7 +158,7 @@ pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
 
 /// Runs one of [`voice_tools`] on the app's own engine.
 pub async fn call_tool(ops: Ops, name: &str, args: &Value) -> OpResult {
-    Server { ops, host: "app", flows: Mutex::default() }.call(name, args).await
+    Server { ops, host: "app", flows: Mutex::default(), run: std::sync::OnceLock::new() }.call(name, args).await
 }
 
 fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -186,7 +187,7 @@ impl Server {
             }
             "read_thread" => o.read(need(a, "thread")?, n(a, "limit", 40) as u32, a["mark_read"].as_bool().unwrap_or(false)).await,
             // A voice task the user hasn't confirmed a send for may be what is calling.
-            n if reaches_out(n, a) && crate::harness::sends_held() => {
+            n if reaches_out(n, a) && crate::harness::held(self.run.get().map(|r| &**r)) => {
                 Err("Not done: the user hasn't confirmed. Answer with what you would send or do, and to whom, instead.".into())
             }
             "send_message" => o.send(need(a, "thread")?, need(a, "text")?, s(a, "reply_to"), wait).await,
@@ -198,7 +199,7 @@ impl Server {
             "load_older" => o.backfill(need(a, "thread")?, n(a, "limit", 50) as u32).await,
             "mark_read" => o.mark_read(need(a, "thread")?).await,
             "pin_thread" => o.pin(need(a, "thread")?, a["pinned"].as_bool().unwrap_or(true)).await,
-            "wait_for_events" => o.events(n(a, "seconds", 10).min(120), n(a, "max_batches", 1000) as usize).await,
+            "wait_for_events" => o.events(n(a, "seconds", 10).min(600), n(a, "max_batches", 1000) as usize).await,
             "remove_account" => o.remove(need(a, "account")?, a["delete_data"].as_bool().unwrap_or(false)).await,
             "ai_ask" => o.ask(need(a, "question")?, s(a, "provider")).await,
             "ai_draft" => o.draft(need(a, "thread")?, s(a, "instruction"), s(a, "provider")).await,
@@ -328,7 +329,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let server = std::sync::Arc::new(Server { ops, host, flows: Mutex::default() });
+    let server = std::sync::Arc::new(Server { ops, host, flows: Mutex::default(), run: std::sync::OnceLock::new() });
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut out = writer;
@@ -353,6 +354,13 @@ where
                 continue;
             }
         };
+        // Read in order, before any call on this connection is answered.
+        if req["method"] == RUN_NOTE {
+            if let Some(run) = req["params"]["run"].as_str() {
+                let _ = server.run.set(run.into());
+            }
+            continue;
+        }
         let (server, tx) = (server.clone(), tx.clone());
         tokio::spawn(async move {
             if let Some(resp) = server.handle(req).await {
@@ -420,6 +428,13 @@ pub async fn proxy_to_app() -> Option<Result<(), String>> {
     let stream = tokio::net::UnixStream::connect(socket_path()).await.ok()?;
     tracing::info!("mcp: relaying to the running app");
     let (mut r, mut w) = stream.into_split();
+    // Serving a delegated run: tell the app which, so a hold on its sends covers it alone.
+    if let Ok(run) = std::env::var(crate::harness::RUN_ENV) {
+        let note = json!({"jsonrpc": "2.0", "method": RUN_NOTE, "params": {"run": run}});
+        if w.write_all(format!("{note}\n").as_bytes()).await.is_err() {
+            return Some(Err("the app closed the connection".into()));
+        }
+    }
     let up = async move {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
         let _ = w.shutdown().await;

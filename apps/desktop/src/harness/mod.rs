@@ -12,17 +12,16 @@
 //!   quick inbox questions.
 //!
 //! `SHHH_VOICE_WORKER` sets the default. Each tool a worker starts is reported for the Shhh
-//! drawer. Sends are held unless the voice model said the user confirmed the recipient and the
-//! exact words: rig tools check it directly, and agents' tools come through Shhh's MCP server,
-//! which checks [`sends_held`]. A run gets [`RUN_LIMIT`], and hanging up (or the model dropping
-//! the call) aborts it, killing an agent's process.
+//! drawer. A run's sends are held unless the voice model said the user confirmed the recipient
+//! and the exact words: rig tools check it directly, and an agent's tools come through Shhh's
+//! MCP server, which checks [`held`] for that run alone. A run has no time limit and outlives
+//! a hang-up; the voice model's stop_work stops it, killing an agent's process.
 
 pub mod acp;
 pub mod models;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use shhh_ai::{AiSecret, Provider};
@@ -31,8 +30,6 @@ use shhh_sync::EngineHandle;
 
 /// The function the live model calls.
 pub const DELEGATE: &str = "delegate";
-/// The longest one delegated task may take.
-pub const RUN_LIMIT: Duration = Duration::from_secs(180);
 /// Sets the default worker, by its [`Choice::key`].
 const WORKER_ENV: &str = "SHHH_VOICE_WORKER";
 
@@ -99,28 +96,41 @@ pub fn agents_here() -> Vec<(&'static str, &'static str)> {
     Choice::ALL.into_iter().filter_map(|c| c.agent().filter(|a| a.present()).map(|a| (c.key(), a.name()))).collect()
 }
 
-/// How many runs are going whose sends the user hasn't confirmed.
-static HELD: AtomicUsize = AtomicUsize::new(0);
+/// Names a delegated run to Shhh's MCP server, so a hold covers that run's calls alone
+/// (`shhh-cli mcp` reads it and passes it on).
+pub const RUN_ENV: &str = "SHHH_RUN";
 
-/// Whether sends through Shhh's tools must wait: a delegated run is going that the user hasn't
-/// confirmed a send for.
-pub fn sends_held() -> bool {
-    HELD.load(Ordering::Acquire) > 0
+/// The runs going whose sends the user hasn't confirmed. One entry per running task.
+static HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
+/// Whether `run`'s sends must wait: it's a delegated run the user hasn't confirmed a send for.
+/// Calls from outside a run (the person's own agents on `shhh-cli mcp`) are never held.
+pub fn held(run: Option<&str>) -> bool {
+    let Some(run) = run.and_then(|r| r.parse::<u64>().ok()) else { return false };
+    let runs = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    runs.contains(&run)
 }
 
-/// Holds sends for as long as it lives.
-struct Hold;
+/// Holds one run's sends for as long as it lives.
+struct Hold(u64);
 
 impl Hold {
-    fn new() -> Hold {
-        HELD.fetch_add(1, Ordering::AcqRel);
-        Hold
+    fn new(id: u64) -> Hold {
+        let mut runs = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        runs.push(id);
+        drop(runs);
+        Hold(id)
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        HELD.fetch_sub(1, Ordering::AcqRel);
+        let mut runs = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        runs.retain(|r| *r != self.0);
+        if runs.is_empty() {
+            runs.shrink_to(4);
+        }
     }
 }
 
@@ -129,15 +139,19 @@ pub fn declaration() -> (&'static str, String, Value) {
     let workers: Vec<&str> = Choice::ALL.iter().map(|c| c.key()).collect();
     (
         DELEGATE,
-        "Hand a task to a worker, which can search, read and summarise the user's messages on \
-         every account, draft replies, send them, control Google Home (lights, plugs, thermostats, \
-         speakers, routines), and (coding agents) do any coding: write, fix, review or explain code, \
-         run builds, tests and git in a project folder. \
-         Use it for real work the app's quick tools (look, show, open_message...) can't do. Describe the task fully in plain words, with \
-         names and details the user gave. Workers: agy (Antigravity, on the user's Google \
-         subscription), claude-code, codex and opencode (coding agents on the user's \
-         subscriptions), claude, gemini and openai (direct models, fastest for quick questions \
-         about messages). Leave worker out to use the user's default, unless they name one."
+        "Hand any task to a worker: anything the user asks for that takes more than the app's \
+         quick tools (look, show, open_message...). Workers have every tool Shhh has: the user's \
+         messages on every account (search, read, summarise, draft, send, react, edit), Shhh \
+         Browser (open sites, read, click, type, fill forms), Google Home, AI chats and every \
+         plugin, and coding agents can also do anything on the Mac a developer would: write, fix, \
+         review or explain code, run builds, tests, git and other commands, work with files. If \
+         you're not sure a worker can do something, delegate it and let the worker try. Tasks \
+         run as long as they need and keep going after the call ends. Describe the task fully in \
+         plain words, with names and details the user gave. Workers: agy (Antigravity, on the \
+         user's Google subscription), claude-code, codex and opencode (coding agents on the \
+         user's subscriptions), claude, gemini and openai (direct models, fastest for quick \
+         questions about messages). Leave worker out to use the user's default, unless they \
+         name one."
             .to_owned(),
         json!({
             "type": "object",
@@ -145,6 +159,7 @@ pub fn declaration() -> (&'static str, String, Value) {
                 "task": { "type": "string", "description": "What to do, in full." },
                 "worker": { "type": "string", "enum": workers, "description": "Who does it; leave out for the default." },
                 "hard": { "type": "boolean", "description": "True for tasks that need careful reasoning over many messages." },
+                "model": { "type": "string", "description": "Direct models only (claude, gemini, openai): the exact model id to use when the user names one. Leave out for the default." },
                 "folder": { "type": "string", "description": "Coding agents only: the folder to work in (absolute or ~/...). It becomes the working folder from now on. Leave out to use the current one (look shows it)." },
                 "confirmed_send": { "type": "boolean", "description": "True only when the user said yes to sending this exact message to this recipient." },
             },
@@ -155,13 +170,17 @@ pub fn declaration() -> (&'static str, String, Value) {
 
 /// What every worker is told.
 const BRIEF: &str = "You are a worker behind Shhh, a voice assistant on the user's Mac. A voice \
-model is talking with the user and handed you this task. Shhh's tools reach the user's messages \
-on every account (email, Google Messages, Discord, AI chats); use them for anything about \
-messages or people, and its home_ tools for Google Home: lights, plugs, thermostats, speakers \
-and routines. Coding agents run in the user's project folder: do coding tasks there as you \
-always would (read and change files, run builds, tests and git), then say what you did. Sending only works when the user confirmed it; otherwise answer with who \
-it would go to and what it says, so the voice model can read it back. Finish with one to three \
-short sentences meant to be spoken: no lists, no markdown, no ids.";
+model is talking with the user and handed you this task. Do it fully, with every tool you have: \
+Shhh's tools reach the user's messages on every account (email, Google Messages, Discord, AI \
+chats), Shhh Browser (browser_open, browser_cdp: read, click, type, fill in forms), Google Home \
+(home_ tools) and every plugin (plugin__tool). Coding agents run in the user's project folder: \
+work there as you always would (read and change files, run builds, tests, git and any other \
+command), then say what you did. Take as long as the task needs. Sending a message, reacting, \
+editing or deleting one only works once the user confirmed it; otherwise answer with who it \
+would go to and what it says, so the voice model can read it back. Likewise ask before you \
+post, buy or submit anything on a website for the user. Finish with a short answer meant to be \
+spoken (no lists, no markdown), and add any thread ids, links or file paths the voice model \
+may need to open what you found.";
 
 /// Runs one delegated task to its end and returns what the voice model should say, as
 /// `{ "answer": … }` or `{ "error": … }`.
@@ -175,8 +194,10 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
         Err(why) => return json!({ "error": why }),
     };
     let confirmed = args["confirmed_send"].as_bool().unwrap_or(false);
-    let _hold = (!confirmed).then(Hold::new);
+    let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+    let _hold = (!confirmed).then(|| Hold::new(run));
     let hard = args["hard"].as_bool().unwrap_or(false);
+    let model = args["model"].as_str().map(str::trim).filter(|m| !m.is_empty());
     tracing::info!(worker = choice.key(), "delegating a voice task");
     // Plugins never seen before start once, so the worker gets their tools.
     crate::plugins::warm().await;
@@ -188,18 +209,17 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
                 None => crate::choices::folder(),
             };
             progress(format!("{} is working in {}", agent.name(), folder.display()));
-            return acp::run(agent, task, &folder, &progress).await;
+            return acp::run(agent, task, &folder, run, &progress).await;
         }
         let provider = choice.provider().ok_or("No such worker")?;
         let key = api_key(&engine, provider)
             .await
             .ok_or_else(|| format!("The {} worker needs an API key: add one with /connect {}.", choice.key(), provider.name()))?;
-        models::run(engine.clone(), provider, key, hard, confirmed, task, progress.clone()).await
+        models::run(engine.clone(), provider, key, models::Pick { hard, model }, confirmed, task, progress.clone()).await
     };
-    match tokio::time::timeout(RUN_LIMIT, run).await {
-        Ok(Ok(answer)) => json!({ "answer": answer }),
-        Ok(Err(why)) => json!({ "error": why }),
-        Err(_) => json!({ "error": "That's taking too long; it was stopped." }),
+    match run.await {
+        Ok(answer) => json!({ "answer": answer }),
+        Err(why) => json!({ "error": why }),
     }
 }
 

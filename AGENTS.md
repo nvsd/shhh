@@ -24,7 +24,9 @@ for the crates. All commands run from the repository root.
     keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.
     Coding agents work in the folder picked with `/folder <path>` (or `set_folder`, or
     delegate's `folder`), kept in `choices.json`; home until one is picked.
-    Sends are blocked until the user confirms.
+    Workers get every tool, no turn or time limit, and keep running after a hang-up
+    (`stop_work` stops them). A run's sends are held until the user confirms, for that run
+    alone (`harness::held`, the run named to `shhh-cli mcp` through `SHHH_RUN`).
   - `src/plugins`: the plugin host. Every `mcp` and `script` plugin that is on (official ones
     not planned, plus `<data folder>/plugins/<id>` and `$SHHH_PLUGINS_DIR`) registers its
     tools as `<plugin>__<tool>`: declared ones, and what an MCP server lists (kept in
@@ -41,7 +43,7 @@ for the crates. All commands run from the repository root.
   (needs `brew install cmake ninja`), and `scripts/bundle-mac.sh` puts it in `Shhh.app`. Shhh
   starts it on `/browse` and drives it over stdin (`apps/desktop/src/browser.rs`,
   `notch/web.rs`); put away for two minutes, it quits. Agents drive the page through CDP with
-  the `browser_open` / `browser_cdp` / `browser_events` / `browser_close` MCP tools (`browser_agent.rs`: read-only while sends are held, screenshots as images), carried over that same stdin
+  the `browser_open` / `browser_cdp` / `browser_events` / `browser_close` MCP tools (`browser_agent.rs`: full input and scripts, screenshots as images), carried over that same stdin
   (CEF's `SendDevToolsMessage`): never open a remote-debugging port. Type-check it from anywhere with
   `cargo check --features check --target aarch64-apple-darwin` in its folder.
 - **`crates/shhh-*`**: the nucleus and the built-in plugins.
@@ -82,6 +84,15 @@ There is no plugin permission system. Voice engines are not plugins: add one as 
 
 Add an official plugin to `crates/shhh-plugin/src/catalog.rs`. Prefer ACP or MCP over a new
 built-in connector when a good agent or server already exists.
+
+## No preemptive limits
+
+Give the person and their agents the full capability first (see
+[nerfing](https://zack.md/agents/nerfing.md)). Don't add a cap, timeout, turn limit, tool
+allowlist, cooldown, size limit or approval step on your own, and don't write closed lists of
+what the voice model or workers "can do" in prompts. If you see a risk, write it down for Zack
+to decide; a limit goes in only when real use shows it's needed. Memory bounds (below) and the
+confirm-before-send hold stay.
 
 ## No tests
 

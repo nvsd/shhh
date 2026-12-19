@@ -152,7 +152,7 @@
               "type": "string",
               "description": "A conversation id from list_conversations, or the name of the person or group."
             },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many (default 50)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "How many (default 50)." }
           },
           "required": ["conversation"]
         }

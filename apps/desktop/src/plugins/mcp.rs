@@ -18,8 +18,6 @@ use shhh_plugin::contribute::Tool;
 const PROTOCOL: &str = "2025-06-18";
 /// How long the server has to finish its handshake (npx may download the package first).
 const START_LIMIT: Duration = Duration::from_secs(90);
-/// How long one tool call may take.
-const CALL_LIMIT: Duration = Duration::from_secs(120);
 /// The most of one line from the server that is read; a longer answer is an error.
 const LINE_CAP: usize = 8 * 1024 * 1024;
 
@@ -62,7 +60,7 @@ impl Client {
             "capabilities": {},
             "clientInfo": { "name": "shhh", "version": env!("CARGO_PKG_VERSION") },
         });
-        client.request("initialize", hello, START_LIMIT).await?;
+        client.request("initialize", hello, Some(START_LIMIT)).await?;
         client.notify("notifications/initialized").await?;
         let tools = client.list().await?;
         Ok((client, tools))
@@ -78,7 +76,7 @@ impl Client {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, START_LIMIT).await?;
+            let page = self.request("tools/list", params, Some(START_LIMIT)).await?;
             for t in page["tools"].as_array().into_iter().flatten() {
                 let Some(name) = t["name"].as_str() else { continue };
                 tools.push(Tool {
@@ -97,7 +95,7 @@ impl Client {
 
     /// Calls tool `name`. A tool's own failure (`isError`) comes back as `Err` with its text.
     pub async fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
-        let result = self.request("tools/call", json!({ "name": name, "arguments": args }), CALL_LIMIT).await?;
+        let result = self.request("tools/call", json!({ "name": name, "arguments": args }), None).await?;
         let text: Vec<&str> = result["content"]
             .as_array()
             .into_iter()
@@ -115,22 +113,25 @@ impl Client {
         Ok(answer)
     }
 
-    async fn request(&self, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
+    /// Sends one request and waits for its answer: up to `limit`, or (a tool call) for as long
+    /// as it takes. Dropping the future (the run was stopped) forgets the request.
+    async fn request(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
             let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
             waiting.insert(id, tx);
         }
+        let _forget = Forget { client: self, id };
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await?;
-        let answer = tokio::time::timeout(limit, rx).await;
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        waiting.remove(&id);
-        drop(waiting);
+        let answer = match limit {
+            Some(limit) => tokio::time::timeout(limit, rx).await,
+            None => Ok(rx.await),
+        };
         match answer {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("the plugin stopped".into()),
-            Err(_) => Err(format!("the plugin didn't answer {method} in {} s", limit.as_secs())),
+            Err(_) => Err(format!("the plugin didn't answer {method} in {} s", limit.unwrap_or_default().as_secs())),
         }
     }
 
@@ -185,4 +186,20 @@ fn shell_word(word: &str) -> String {
         return word.to_owned();
     }
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Takes a request off [`Client::waiting`] when its caller stops waiting for any reason.
+struct Forget<'a> {
+    client: &'a Client,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.client.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.remove(&self.id);
+        if waiting.is_empty() {
+            waiting.shrink_to(8);
+        }
+    }
 }

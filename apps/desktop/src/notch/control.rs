@@ -22,7 +22,7 @@ pub fn declarations() -> Vec<(&'static str, &'static str, Value)> {
         ("set_folder", "Set the folder coding agents (agy, Claude Code, Codex, OpenCode) work in, such as ~/Projects/shhh. look shows the current one.", json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] })),
         ("hold", "Hold new messages quietly in the inbox (on), or let them drop down again (off).", json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] })),
         ("write", "Put text in the composer for the user to edit or send themselves. Sends nothing.", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] })),
-        ("stop_work", "Stop every task handed to the worker that is still running.", none.clone()),
+        ("stop_work", "Stop every task handed to a worker that is still running, including ones from earlier conversations.", none.clone()),
         ("hang_up", "End this conversation. Say goodbye first.", none),
     ]
 }

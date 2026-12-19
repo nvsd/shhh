@@ -2,11 +2,11 @@
 //! [Agent Client Protocol](https://agentclientprotocol.com): Antigravity (`agy acp`), Claude
 //! Code, Codex and OpenCode. Each runs its own agent loop; Shhh's tools reach it as an MCP
 //! server (`shhh-cli mcp`, which talks to the running app), so it can read, search and send,
-//! with the same hold on sends ([`super::sends_held`]).
+//! with the same hold on sends for this run alone ([`super::held`]).
 //!
-//! One run is one short-lived agent process: initialize, open a session with Shhh's MCP
-//! server, send the task, read updates until the prompt's answer, done. Dropping the run (a
-//! hang-up) kills the process.
+//! One run is one agent process: initialize, open a session with Shhh's MCP server, send the
+//! task, read updates until the prompt's answer, done. Dropping the run (stop_work) kills the
+//! process.
 
 use std::path::PathBuf;
 
@@ -78,7 +78,7 @@ struct Process {
 }
 
 /// Does `task` with `agent` in `folder` and returns what it answered.
-pub async fn run(agent: Agent, task: &str, folder: &std::path::Path, progress: &super::Progress) -> Result<String, String> {
+pub async fn run(agent: Agent, task: &str, folder: &std::path::Path, run: u64, progress: &super::Progress) -> Result<String, String> {
     let name = agent.name();
     let mut child = command(agent).current_dir(folder).spawn().map_err(|e| format!("Couldn't start {name}: {e}"))?;
     let stdin = child.stdin.take().ok_or("The agent has no input")?;
@@ -138,7 +138,7 @@ pub async fn run(agent: Agent, task: &str, folder: &std::path::Path, progress: &
             Phase::Initializing => {
                 phase = Phase::Opening;
                 send(p, name, json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
-                    "cwd": folder, "mcpServers": mcp_servers(),
+                    "cwd": folder, "mcpServers": mcp_servers(run),
                 }}))
                 .await?;
             }
@@ -183,11 +183,12 @@ fn permit(params: &Value) -> Value {
     }
 }
 
-/// Shhh's own tools for agy: `shhh-cli mcp` beside this app, which pipes to the running app.
-fn mcp_servers() -> Value {
+/// Shhh's own tools for the agent: `shhh-cli mcp` beside this app, which pipes to the running
+/// app, told which run it serves so a hold on sends covers this run alone.
+fn mcp_servers(run: u64) -> Value {
     let cli = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("shhh-cli"))).filter(|p| p.is_file());
     match cli {
-        Some(cli) => json!([{ "name": "shhh", "command": cli, "args": ["mcp"], "env": [] }]),
+        Some(cli) => json!([{ "name": "shhh", "command": cli, "args": ["mcp"], "env": [{ "name": super::RUN_ENV, "value": run.to_string() }] }]),
         None => {
             tracing::warn!("shhh-cli isn't next to the app; the agent runs without Shhh's tools");
             json!([])

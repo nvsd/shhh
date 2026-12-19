@@ -1,6 +1,6 @@
 //! Model workers through [rig](https://rig.rs): Claude, Gemini or OpenAI on an API key, with
 //! Shhh's tools as rig tools. rig's agent runtime runs the tool loop (its sans-I/O
-//! `AgentRun` state machine, capped at [`MAX_TURNS`]).
+//! `AgentRun` state machine, with no turn cap: stop_work ends a run).
 
 use std::sync::Arc;
 
@@ -17,22 +17,30 @@ use shhh_sync::EngineHandle;
 use super::{BRIEF, Progress, describe};
 use crate::ops::Ops;
 
-/// The most model turns one task gets.
-const MAX_TURNS: usize = 12;
-/// The most of one tool's answer a model is shown.
-const RESULT_CAP: usize = 24 * 1024;
+/// Turns one task gets: as many as it needs. The user stops a run with stop_work.
+const MAX_TURNS: usize = usize::MAX;
+/// The most of one tool's answer a model is shown: about a long context window's worth, so
+/// whole threads come through and only a result no model could take is cut.
+const RESULT_CAP: usize = 1024 * 1024;
+
+/// Which model runs the task: the one the user named, else the provider's default (its
+/// strongest when `hard`).
+pub struct Pick<'a> {
+    pub hard: bool,
+    pub model: Option<&'a str>,
+}
 
 /// Does `task` with `provider`'s model and returns what it answered.
 pub async fn run(
     engine: EngineHandle,
     provider: Provider,
     key: String,
-    hard: bool,
+    pick: Pick<'_>,
     confirmed: bool,
     task: &str,
     progress: Progress,
 ) -> Result<String, String> {
-    let mut builder = AgentBuilder::new(model(provider, key, hard)).preamble(BRIEF).default_max_turns(MAX_TURNS);
+    let mut builder = AgentBuilder::new(model(provider, key, pick)).preamble(BRIEF).default_max_turns(MAX_TURNS);
     for (name, description, parameters) in crate::mcp::voice_tools() {
         builder = builder.dynamic_tool(tool(&engine, name, description, parameters, confirmed, &progress)?);
     }
@@ -41,20 +49,20 @@ pub async fn run(
     Ok(response.output())
 }
 
-/// The model for `provider`: Sonnet (Opus when `hard`), Gemini Flash, or GPT.
-fn model(provider: Provider, key: String, hard: bool) -> DynModel<Completion> {
+/// The model for `provider`: the one named, else Sonnet (Opus when `hard`), Gemini Flash, or GPT.
+fn model(provider: Provider, key: String, pick: Pick<'_>) -> DynModel<Completion> {
     match provider {
         Provider::Claude => {
-            let name = if hard { anthropic::CLAUDE_OPUS_5_5 } else { anthropic::CLAUDE_SONNET_5_5 };
-            anthropic::Anthropic::new(key).completion(name).into()
+            let default = if pick.hard { anthropic::CLAUDE_OPUS_5_5 } else { anthropic::CLAUDE_SONNET_5_5 };
+            anthropic::Anthropic::new(key).completion(pick.model.unwrap_or(default)).into()
         }
-        Provider::Gemini => gemini::Gemini::new(key).completion(gemini::completion::GEMINI_3_8_FLASH).into(),
-        Provider::OpenAi => openai::OpenAI::new(key).completion(openai::GPT_5_6).into(),
+        Provider::Gemini => gemini::Gemini::new(key).completion(pick.model.unwrap_or(gemini::completion::GEMINI_3_8_FLASH)).into(),
+        Provider::OpenAi => openai::OpenAI::new(key).completion(pick.model.unwrap_or(openai::GPT_5_6)).into(),
     }
 }
 
-/// One of Shhh's tools as a rig tool: it reports itself for the drawer, holds sends the user
-/// hasn't confirmed, and caps what it hands back.
+/// One of Shhh's tools as a rig tool: it reports itself for the drawer, holds sends (and
+/// reactions, edits, deletes, unlocks) the user hasn't confirmed, and caps what it hands back.
 fn tool(
     engine: &EngineHandle,
     name: String,
@@ -69,7 +77,7 @@ fn tool(
         let (engine, progress, name) = (engine.clone(), progress.clone(), name.clone());
         Box::pin(async move {
             progress(describe(&name));
-            if &*name == "send_message" && !confirmed {
+            if !confirmed && crate::mcp::reaches_out(&name, &args) {
                 return Err(ToolExecutionError::refused(
                     "Not sent: the user hasn't confirmed. Answer with the draft and who it goes to instead.",
                 ));

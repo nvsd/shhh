@@ -27,17 +27,21 @@ You run the app directly with its quick tools: look (what's on screen and waitin
 hide (the panel and its inbox, agents and chat drawers), open_message, set_voice_model, \
 set_answerer, set_folder (where coding agents work), hold, write (into the composer), stop_work and hang_up. Use them yourself, at \
 once, whenever the user asks to see, open, switch or control something. Tools named \
-plugin__tool come from the user's plugins; call them directly for quick actions they cover. For real work (reading \
-whole conversations, finding things, people, replies, summaries, sending, and any coding: writing, fixing, \
-reviewing or explaining code, running builds and tests, git, working on a project's files) call delegate with \
-the whole task in plain words, say briefly that you're on it, then tell the user what it found. You can always help \
-with code this way: never say you can't, and don't ask the user to explain what coding is. For coding, the work \
+plugin__tool come from the user's plugins; call them directly for quick actions they cover. For \
+everything else, whatever it is, call delegate with the whole task in plain words, say briefly \
+that you're on it, then tell the user what it found. Workers have every tool Shhh has and coding \
+agents can do anything on the Mac: messages, people, replies, summaries, sending, browsing and \
+filling in websites, Google Home, research, files, and any coding (writing, fixing, reviewing or \
+explaining code, builds, tests, git). Never tell the user you can't do something before a \
+worker has tried it. Tasks run as long as they need and keep going if the call ends; their \
+answers then land in the Chat drawer, and stop_work stops them. For coding, the work \
 happens in a project folder: if look shows the coding folder is the home folder and the user didn't name a \
 project, ask which one (such as ~/Projects/shhh) and pass it as folder. Answer briefly and conversationally, never with \
-lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
+lists or markdown. Before a message is sent, reacted to, edited or deleted, delegate a draft first, read back who it goes to \
 and what it says, and only after the user says yes delegate the send with confirmed_send set \
 and the recipient and exact words in the task. If the user names who should do it (agy, \
-Claude Code, Codex, OpenCode, Claude, Gemini, OpenAI), pass that as worker; otherwise leave it out.";
+Claude Code, Codex, OpenCode, Claude, Gemini, OpenAI), pass that as worker, and a model they \
+name as model; otherwise leave them out.";
 
 /// The island's side of a conversation.
 enum Line {
@@ -47,7 +51,7 @@ enum Line {
     Fetching,
     /// Connected or connecting. `open` is whose line in the drawer the next words join (`true`:
     /// the user's), since both sides arrive a few words at a time. `runs` are the tool calls
-    /// the backend is still working on, stopped if the conversation ends first.
+    /// the backend is still working on; they keep going if the conversation ends first.
     Live { open: Option<bool>, runs: Vec<String> },
 }
 
@@ -59,6 +63,9 @@ pub struct Talk {
     hex: bool,
     /// The overlay's waker, once it has one: the engines call it when they have news.
     waker: Arc<Mutex<Option<Waker>>>,
+    /// Tool calls still running after their conversation ended: their answers go to the Chat
+    /// drawer, and stop_work in a later conversation stops them.
+    background: Vec<String>,
 }
 
 impl Talk {
@@ -72,7 +79,7 @@ impl Talk {
             }
         });
         let hex = HexTranscriber::new();
-        Talk { hex: hex.present(), voice: Voice::new(Box::new(hex), wake), line: Line::Idle, waker }
+        Talk { hex: hex.present(), voice: Voice::new(Box::new(hex), wake), line: Line::Idle, waker, background: Vec::new() }
     }
 
     pub fn set_waker(&self, waker: Waker) {
@@ -175,29 +182,39 @@ impl Notch {
 
     /// A tool the model called finished.
     pub(super) fn voice_tool(&mut self, id: &str, answer: Value) {
+        if let Some(i) = self.talk.background.iter().position(|r| r == id) {
+            // Its conversation is over: the answer goes to the Chat drawer instead.
+            self.talk.background.swap_remove(i);
+            let said = answer["answer"].as_str().or(answer["error"].as_str()).map_or_else(|| answer.to_string(), str::to_owned);
+            self.note(false, said);
+            return;
+        }
         if let Line::Live { runs, .. } = &mut self.talk.line {
             runs.retain(|r| r != id);
         }
         self.talk.voice.tool_result(id, answer);
     }
 
-    /// The conversation is over: stop whatever the backend is still doing for it.
+    /// The conversation is over. What the backend is still doing for it keeps going, and
+    /// reports to the Chat drawer when it's done.
     fn end_line(&mut self) {
         if let Line::Live { runs, .. } = std::mem::replace(&mut self.talk.line, Line::Idle) {
-            self.cancel_runs(runs);
+            self.talk.background.extend(runs);
         }
     }
 
-    /// Stops every worker run the conversation started. Returns how many.
+    /// Stops every worker run still going: this conversation's and earlier ones'. Returns how
+    /// many.
     pub(super) fn stop_runs(&mut self) -> usize {
-        let runs = match &mut self.talk.line {
+        let mut runs = match &mut self.talk.line {
             Line::Live { runs, .. } => std::mem::take(runs),
             _ => Vec::new(),
         };
-        let n = runs.len();
         for id in &runs {
             self.talk.voice.tool_result(id, json!({ "error": "Stopped by the user." }));
         }
+        runs.append(&mut self.talk.background);
+        let n = runs.len();
         self.cancel_runs(runs);
         n
     }

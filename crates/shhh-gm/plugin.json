@@ -126,7 +126,7 @@
           "type": "object",
           "properties": {
             "conversation": { "type": "string", "description": "The conversation's id from list_texts, or the person's or group's name." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many (default 50)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "How many (default 50)." }
           },
           "required": ["conversation"]
         }

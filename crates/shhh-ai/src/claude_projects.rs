@@ -338,17 +338,17 @@ pub struct ChannelProject {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub topic: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub channel_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub overview_session_id: Option<String>,
     #[serde(default)]
     pub membership: Option<ChannelMembership>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub last_activity_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub last_message_at: Option<String>,
     #[serde(default, deserialize_with = "lenient_bool")]
     pub has_unread: Option<bool>,
@@ -356,9 +356,9 @@ pub struct ChannelProject {
     pub has_working_session: Option<bool>,
     #[serde(default, deserialize_with = "lenient_u32")]
     pub needs_attention_thread_count: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub archived_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub disabled_at: Option<String>,
 }
 
@@ -406,7 +406,7 @@ impl ChannelProject {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChannelMembership {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub account_id: Option<String>,
 }
 
@@ -415,6 +415,14 @@ fn lenient_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D:
     Ok(match Value::deserialize(d)? {
         Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
         Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+/// Text the API may send as something else (`true` where a reason would go): only text is kept.
+fn lenient_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
         _ => None,
     })
 }
@@ -461,36 +469,36 @@ struct ChannelsPage {
 #[derive(Clone, Debug, Deserialize)]
 pub struct BoundSession {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub status: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChannelMessage {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub body: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub display_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub author_account_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub author_session_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub author_agent_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub created_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub edited_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub thread_root_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub thread_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_str")]
     pub server_notice: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub bound_sessions: Vec<BoundSession>,
 }
 

@@ -60,6 +60,13 @@ if [[ -x "$GM" ]]; then
   echo "Google Messages helper: $GM_FROM ($(stat -f '%Sm' "$GM" 2>/dev/null || date -r "$GM"), sha256 $(shasum -a 256 "$GM" | cut -c1-12))"
 fi
 
+# The browser that drops from the notch (apps/browser-engine). It needs CMake and Ninja the
+# first time; without them Shhh still builds, and /browse says how to get it.
+BROWSER="$ROOT/target/browser/shhh-browser.app"
+if [[ "${SHHH_NO_BROWSER:-0}" == "0" ]]; then
+  "$ROOT/scripts/build-browser.sh" || echo "warning: Shhh Browser didn't build, so /browse won't work in this bundle." >&2
+fi
+
 if [[ ! -x "$GM" ]]; then
   echo "warning: there's no Google Messages helper (shhh-gm), so Google Messages won't connect. Install Go (brew install go) or check your network, and run this again." >&2
 fi
@@ -74,6 +81,10 @@ cp "$WEB" "$APP/Contents/MacOS/shhh-web"
 # The sign-in keeper. A copy that is already running keeps running (and keeps everyone signed in).
 cp "$AUTH" "$APP/Contents/MacOS/shhh-auth"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
+if [[ -d "$BROWSER" ]]; then
+  mkdir -p "$APP/Contents/Helpers"
+  ditto "$BROWSER" "$APP/Contents/Helpers/shhh-browser.app"
+fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

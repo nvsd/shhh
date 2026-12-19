@@ -1,0 +1,61 @@
+# Shhh Browser: the CEF browser that drops from the notch. Its own workspace, kept out of the
+# main one, because CEF is a ~300 MB download and a CMake build that the app and CI don't need.
+# Build and bundle it with `scripts/build-browser.sh`; Shhh starts it when you browse.
+[workspace]
+
+[package]
+name = "shhh-browser"
+description = "Shhh's browser: CEF in a frameless window that drops from the MacBook notch."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+default-run = "shhh-browser"
+
+[[bin]]
+name = "shhh-browser"
+path = "src/main.rs"
+
+# The renderer, GPU and other child processes CEF starts from `Shhh Browser.app`'s helpers.
+[[bin]]
+name = "shhh-browser-helper"
+path = "src/bin/helper.rs"
+
+# Builds `Shhh Browser.app` from the two binaries above and the CEF framework.
+[[bin]]
+name = "shhh-browser-bundle"
+path = "src/bin/bundle.rs"
+
+[features]
+# Type-check without downloading or building CEF (`cargo check --features check`), for example
+# for macOS from Linux: `cargo check --features check --target aarch64-apple-darwin`.
+check = ["cef/dox"]
+
+[dependencies]
+cef = { version = "=158.1.1", default-features = false, features = ["build-util"] }
+semver = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSGeometry", "NSString", "NSThread"] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3.2", features = ["CALayer", "CATransaction", "CAMediaTimingFunction", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGColor"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

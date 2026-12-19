@@ -28,6 +28,9 @@ members = [
     "crates/ureq-web",
     "crates/win-install",
 ]
+# Shhh Browser builds on its own (scripts/build-browser.sh): CEF is a large download and a CMake
+# build that nothing else needs.
+exclude = ["apps/browser-engine"]
 
 [workspace.package]
 edition = "2024"

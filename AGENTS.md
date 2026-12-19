@@ -20,6 +20,13 @@ for the crates. All commands run from the repository root.
     [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the
     keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.
     Sends are blocked until the user confirms.
+- **`apps/browser-engine`** (`shhh-browser`): the browser that drops from the notch, CEF through
+  [cef-rs](https://github.com/tauri-apps/cef-rs) in a frameless window at 50%, 80% or full screen.
+  Its own workspace (CEF is a large download and a CMake build): `scripts/build-browser.sh`
+  (needs `brew install cmake ninja`), and `scripts/bundle-mac.sh` puts it in `Shhh.app`. Shhh
+  starts it on `/browse` and drives it over stdin (`apps/desktop/src/browser.rs`,
+  `notch/web.rs`); put away for two minutes, it quits. Type-check it from anywhere with
+  `cargo check --features check --target aarch64-apple-darwin` in its folder.
 - **`crates/shhh-*`**: the nucleus and the built-in plugins.
   - `shhh-plugin`: the plugin system (manifest, contract version, contributions, registry,
     categories, official catalog, lifecycle). `shhh-plugin-script` runs `script` plugins.

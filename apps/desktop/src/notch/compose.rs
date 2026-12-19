@@ -21,6 +21,10 @@ pub enum Command {
     Voice(usize),
     /// Answer typed questions with this one of the feed's AI accounts.
     Ask(usize),
+    /// Drop the browser out of the notch, going where `/browse` is followed by.
+    Browse,
+    BrowserSize(crate::browser::Size),
+    CloseBrowser,
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +65,11 @@ impl Notch {
     pub(super) fn options(&self) -> Vec<Opt> {
         let Some(menu) = menu(&self.input.text) else { return Vec::new() };
         match menu {
+            Menu::Slash(_) if super::web::typed(&self.input.text).is_some() => self
+                .web_options()
+                .into_iter()
+                .map(|(label, sub, cmd)| Opt { label, sub, brand: None, pick: Pick::Run(cmd) })
+                .collect(),
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
@@ -72,6 +81,7 @@ impl Notch {
                     ("Draft a reply".into(), "AI writes it, you send it".into(), None, Command::Draft),
                     ("New message".into(), "Pick who it goes to".into(), None, Command::New),
                 ];
+                all.extend(self.web_options().into_iter().map(|(label, sub, cmd)| (label, sub, None, cmd)));
                 all.extend(self.model_options());
                 for spec in connectors::prompt_specs() {
                     all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Some(spec.brand), Command::Connect(spec)));
@@ -111,6 +121,11 @@ impl Notch {
         let Some(opt) = self.options().into_iter().nth(index) else { return };
         self.sel = 0;
         match opt.pick {
+            Pick::Run(Command::Browse) => {
+                let to = super::web::typed(&self.input.text).map(str::to_owned);
+                self.input.replace_text("");
+                self.browse(to, tx);
+            }
             Pick::Run(cmd) => {
                 self.input.replace_text("");
                 self.run(cmd, tx);
@@ -184,6 +199,9 @@ impl Notch {
             Command::Connect(spec) => self.start_sign_in(spec, tx),
             Command::Voice(i) => self.pick_voice(i, tx),
             Command::Ask(i) => self.pick_ask(i, tx),
+            Command::Browse => self.browse(None, tx),
+            Command::BrowserSize(size) => self.browser_size(size, tx),
+            Command::CloseBrowser => self.close_browser(tx),
         }
     }
 

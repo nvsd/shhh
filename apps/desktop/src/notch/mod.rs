@@ -26,6 +26,7 @@ mod nav;
 mod sign_in;
 mod view;
 mod voice;
+mod web;
 
 use rune::{
     Align, App, AppSpec, DisplayTarget, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel,
@@ -138,6 +139,8 @@ pub enum Event {
     Fail { now: f64 },
     /// A timer came due. `typing` says whether the composer holds text.
     Tick { now: f64, typing: bool },
+    /// Something else took the keyboard (the browser dropped down): fold away.
+    Dismiss,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +224,7 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         }
         (Open { drawer: Some(_), pointer }, Event::Escape) => Open { drawer: None, pointer },
         (Open { drawer: None, .. }, Event::Escape) => Rest,
+        (Open { .. } | Peek { .. }, Event::Dismiss) => Rest,
         (Open { drawer, pointer }, Event::Pick(pick)) => {
             fx.push(Effect::FocusInput);
             Open { drawer: if drawer == Some(pick) { None } else { Some(pick) }, pointer }
@@ -360,6 +364,8 @@ pub struct Notch {
     pub problem: Box<str>,
     /// Dictation and conversation.
     talk: voice::Talk,
+    /// The browser that drops from the notch.
+    web: web::Web,
     /// Paint a menu bar and wallpaper behind the island, for headless renders.
     pub stage: bool,
     /// The width of the canvas the island is centred in.
@@ -387,6 +393,7 @@ impl Notch {
             source,
             problem: "".into(),
             talk: voice::Talk::new(),
+            web: web::Web::new(),
             stage: false,
             canvas_w: SIZE.0,
         }
@@ -689,6 +696,7 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
         s.voice_tool(&id, answer);
     }
     changed |= s.poll_voice(tx);
+    changed |= s.poll_web(tx);
     for step in login {
         let fx = sign_in::advance(&mut s.sign_in, sign_in::Event::Step(step));
         s.sign_in_effects(fx);
@@ -816,6 +824,7 @@ fn open(make: fn((f32, f32)) -> Notch) {
             })
             .setup(|s: &mut Notch, waker| {
                 s.talk.set_waker(waker.clone());
+                s.web.set_waker(waker.clone());
                 crate::problems::set_waker(waker.clone());
                 if let Source::Live(feed) = &s.source {
                     feed.set_waker(waker);

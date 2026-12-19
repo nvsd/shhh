@@ -3,11 +3,14 @@
 
 use rune::Tx;
 
-use super::{Drawer, Island, Notch, To};
+use super::{Drawer, Island, Notch};
 
 impl Notch {
     /// The drawer whose rows the keyboard moves through, if one is open.
     fn nav_drawer(&self) -> Option<Drawer> {
+        if self.open_panel().is_some() {
+            return None;
+        }
         match self.island {
             Island::Open { drawer: Some(d @ (Drawer::Inbox | Drawer::Agents)), .. } => Some(d),
             _ => None,
@@ -60,17 +63,10 @@ impl Notch {
         let i = self.row % n;
         match drawer {
             Drawer::Inbox if i < self.alerts.len() => self.fix_alert(i, tx),
-            Drawer::Inbox => self.reply_to(i - self.alerts.len(), tx),
-            Drawer::Agents => self.write_to_agent(i, tx),
+            Drawer::Inbox => self.open_detail(Drawer::Inbox, i - self.alerts.len(), tx),
+            Drawer::Agents => self.open_detail(Drawer::Agents, i, tx),
             Drawer::Chat => return false,
         }
         true
-    }
-
-    /// The composer now sends to a coding agent's session.
-    pub(super) fn write_to_agent(&mut self, index: usize, tx: &mut Tx) {
-        let Some(agent) = self.agents.get(index) else { return };
-        self.to = To::Person { name: agent.name.clone(), thread: agent.thread.clone() };
-        tx.focus("input", false);
     }
 }

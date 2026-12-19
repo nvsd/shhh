@@ -39,7 +39,8 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  tool <plugin> <tool> [json]   run a built-in plugin's tool (discord, gmail, google-messages, google-home)
+  plugins                      MCP and script plugins that are on, and their tools
+  tool <plugin> <tool> [json]   run a plugin's tool (built-in, MCP or script)
   google-home [sign-out]  sign in to Google Home in a window (or forget the sign-in)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
@@ -212,6 +213,10 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
             println!("Sign in to your Google account in the window that opens…");
             json!({"devices": shhh_google_home::sign_in(&o.engine).await?})
         }
+        "plugins" => {
+            shhh_app::plugins::warm().await;
+            shhh_app::plugins::list()
+        }
         "tool" => tool(o, &arg(0, "plugin")?, &arg(1, "tool")?, args.get(2).map(String::as_str)).await?,
         "sandbox" if args.first().map(String::as_str) == Some("say") => o.sandbox_say(&arg(1, "thread")?, &rest(2), None).await?,
         _ => return Err(USAGE.into()),
@@ -238,7 +243,15 @@ async fn tool(o: &Ops, plugin: &str, name: &str, input: Option<&str>) -> Result<
         "google-home" => return shhh_google_home::plugin::call(&o.engine, name, &input).await,
         "gmail" => shhh_gmail::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
-        _ => return Err(format!("no built-in plugin {plugin:?} has tools here")),
+        // Any other plugin's tools run through the plugin host (MCP and script plugins).
+        other => {
+            let full = format!("{}__{}", other.replace('-', "_"), name);
+            shhh_app::plugins::warm().await;
+            return match shhh_app::plugins::call(&full, &input).await {
+                Some(answer) => answer,
+                None => Err(format!("no plugin tool {full}; `shhh-cli plugins` lists them")),
+            };
+        }
     };
     serde_json::from_str(raw.get()).map_err(|e| e.to_string())
 }

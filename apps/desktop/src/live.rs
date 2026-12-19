@@ -460,7 +460,11 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         Ok(())
                     }
                     Cmd::VoiceAuth => {
-                        tokio::spawn(async move { o.send(Update::VoiceAuth(crate::talk::auth(&e).await)) });
+                        tokio::spawn(async move {
+                            // New plugins list their tools first (bounded), so the voice model gets them.
+                            crate::plugins::warm().await;
+                            o.send(Update::VoiceAuth(crate::talk::auth(&e).await))
+                        });
                         Ok(())
                     }
                     Cmd::VoiceTool { id, name, args } => {

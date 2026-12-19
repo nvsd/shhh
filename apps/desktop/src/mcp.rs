@@ -86,18 +86,20 @@ fn tools() -> Vec<Value> {
     ]
     .into_iter()
     .chain(shhh_google_home::plugin::tools().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
+    .chain(crate::plugins::tools().into_iter().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
     .collect()
 }
 
-/// The tools a voice conversation may call: reading, searching and sending, but not signing in
-/// or removing accounts. Each is `(name, description, parameters)`.
+/// The tools a voice conversation's workers may call: reading, searching and sending, and every
+/// plugin's tools ([`crate::plugins`]), but not signing in or removing accounts. Each is
+/// `(name, description, parameters)`.
 pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
     const VOICE: [&str; 15] = [
         "status", "inbox", "read_thread", "send_message", "search", "salient", "people", "mark_read",
         "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines", "home_run_routine",
     ];
     tools().into_iter().filter_map(|mut t| {
-        let name = t["name"].as_str().filter(|n| VOICE.contains(n))?.to_owned();
+        let name = t["name"].as_str().filter(|n| VOICE.contains(n) || n.contains("__"))?.to_owned();
         let description = t["description"].as_str().unwrap_or_default().to_owned();
         Some((name, description, t["inputSchema"].take()))
     })
@@ -208,7 +210,10 @@ impl Server {
                 }
                 Ok(json!({"flow": id, "step": out}))
             }
-            _ => Err(format!("no tool called {name}")),
+            _ => match crate::plugins::call(name, a).await {
+                Some(answer) => answer,
+                None => Err(format!("no tool called {name}")),
+            },
         }
     }
 

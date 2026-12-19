@@ -25,6 +25,7 @@ pub mod model;
 pub mod notch;
 pub mod ops;
 pub mod plain;
+pub mod plugins;
 pub mod presence;
 pub mod problems;
 pub mod rank;

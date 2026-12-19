@@ -23,6 +23,11 @@ for the crates. All commands run from the repository root.
     [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the
     keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.
     Sends are blocked until the user confirms.
+  - `src/plugins`: the plugin host. Every `mcp` and `script` plugin that is on (official ones
+    not planned, plus `<data folder>/plugins/<id>` and `$SHHH_PLUGINS_DIR`) registers its
+    tools as `<plugin>__<tool>`: declared ones, and what an MCP server lists (kept in
+    `plugin-tools.json`). The voice model, delegate workers and `shhh-cli mcp` all call them.
+    MCP plugins start on first use and stop after 10 idle minutes. `shhh-cli plugins` lists them.
 - **`apps/browser-engine`** (`shhh-browser`): the browser that drops from the notch, CEF through
   [cef-rs](https://github.com/tauri-apps/cef-rs) in a frameless window at 50%, 80% or full screen.
   Its own workspace (CEF is a large download and a CMake build): `scripts/build-browser.sh`

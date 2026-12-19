@@ -4219,6 +4219,8 @@ dependencies = [
  "psychoscript",
  "rune",
  "rune-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5054,6 +5056,7 @@ dependencies = [
  "rune",
  "rune-kit-core",
  "rune-notify",
+ "rune-psychoscript",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -5066,6 +5069,8 @@ dependencies = [
  "shhh-gmail",
  "shhh-google-home",
  "shhh-index",
+ "shhh-plugin",
+ "shhh-plugin-script",
  "shhh-store",
  "shhh-sync",
  "shhh-voice",

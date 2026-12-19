@@ -119,6 +119,10 @@ impl Server {
                     .await
             }
             "read_thread" => o.read(need(a, "thread")?, n(a, "limit", 40) as u32, a["mark_read"].as_bool().unwrap_or(false)).await,
+            // A voice task the user hasn't confirmed a send for may be what is calling.
+            "send_message" if crate::harness::sends_held() => {
+                Err("Not sent: the user hasn't confirmed. Answer with the draft and who it goes to instead.".into())
+            }
             "send_message" => o.send(need(a, "thread")?, need(a, "text")?, s(a, "reply_to"), wait).await,
             "retry_send" => o.retry(need(a, "local_id")?).await,
             "search" => o.search(need(a, "text")?, n(a, "limit", 20) as u32).await,

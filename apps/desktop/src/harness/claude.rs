@@ -80,7 +80,7 @@ impl Claude {
 
 #[async_trait]
 impl Worker for Claude {
-    async fn turn(&mut self) -> Reply {
+    async fn turn(&mut self, _progress: &(dyn Fn(String) + Sync)) -> Reply {
         if !self.results.is_empty() {
             let results = std::mem::take(&mut self.results);
             self.messages.push(json!({ "role": "user", "content": results }));

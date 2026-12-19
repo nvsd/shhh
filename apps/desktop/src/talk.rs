@@ -15,8 +15,10 @@ use shhh_voice::GeminiCredential;
 
 use crate::ops::Ops;
 
-/// The Live model conversations use: fast, natural turn-taking, and it only has to coordinate.
-const GEMINI_LIVE: &str = "models/gemini-4-live";
+/// The Live model conversations use: Gemini Live Duplex 1, which talks and listens at once
+/// and keeps talking while the worker runs. `gemini-4-live` (cheaper, turn-based) is the
+/// alternative.
+const GEMINI_LIVE: &str = "models/gemini-live-duplex-1";
 /// Overrides [`GEMINI_LIVE`].
 const MODEL_ENV: &str = "SHHH_GEMINI_LIVE_MODEL";
 /// The most of a tool's answer the model is sent, so one long thread can't flood the session.
@@ -26,6 +28,19 @@ const ANSWER_CAP: usize = 24 * 1024;
 pub struct VoiceAuth {
     pub credential: GeminiCredential,
     pub model: Box<str>,
+}
+
+impl VoiceAuth {
+    /// The engine for [`Self::model`]: Live Interactions models (Duplex 1, Live 1) on their own
+    /// API, the rest on `BidiGenerateContent`.
+    pub fn engine(self) -> Box<dyn shhh_voice::LiveEngine> {
+        let model = self.model.trim_start_matches("models/");
+        if model.starts_with("gemini-live-duplex") || model == "gemini-live-1" {
+            Box::new(shhh_voice::GeminiDuplex::new(self.credential).with_model(model))
+        } else {
+            Box::new(shhh_voice::GeminiLive::with_credential(self.credential).with_model(&self.model))
+        }
+    }
 }
 
 impl std::fmt::Debug for VoiceAuth {
@@ -73,7 +88,7 @@ pub async fn auth(engine: &EngineHandle) -> Result<VoiceAuth, String> {
     .to_owned())
 }
 
-/// The Live model to use: `SHHH_GEMINI_LIVE_MODEL`, else Gemini 4 Live.
+/// The Live model to use: `SHHH_GEMINI_LIVE_MODEL` (such as `gemini-4-live`), else Duplex 1.
 fn live_model() -> Box<str> {
     match std::env::var(MODEL_ENV) {
         Ok(model) if !model.trim().is_empty() => {

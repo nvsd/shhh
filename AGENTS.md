@@ -10,8 +10,9 @@ for the crates. All commands run from the repository root.
 
 - **`apps/desktop`** (`shhh-app`): the app. Binary `shhh` (the window) and `shhh-cli` (the
   backend from a terminal).
-  - `src/notch`: the island UI. `notch/voice.rs` wires dictation (Hex) and `/talk` (Gemini 4
-    Live) into it.
+  - `src/notch`: the island UI. `notch/voice.rs` wires dictation (Hex) and `/talk` (Gemini
+    Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
+    it. With nothing typed, the composer's round button starts talking instead of sending.
   - `src/harness`: the harness behind voice. The live model only coordinates; its one
     `delegate` tool hands work to a `Worker` (Claude Sonnet 5.5, or Opus 5.5 for hard tasks)
     that runs the app's tools through the explicit run machine in `harness/machine.rs`.

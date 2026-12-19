@@ -30,6 +30,6 @@ pub use engine::{
     AudioSink, Dictation, FunctionDecl, Heard, LiveEngine, LiveEvent, LiveSession, LiveSetup,
     Transcriber, Wake,
 };
-pub use gemini::{Credential as GeminiCredential, DEFAULT_MODEL as GEMINI_DEFAULT_MODEL, GeminiLive};
+pub use gemini::{Credential as GeminiCredential, DEFAULT_MODEL as GEMINI_DEFAULT_MODEL, DUPLEX_MODEL as GEMINI_DUPLEX_MODEL, GeminiDuplex, GeminiLive};
 pub use hex::HexTranscriber;
 pub use voice::{Output, Voice};

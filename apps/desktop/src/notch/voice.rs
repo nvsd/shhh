@@ -1,6 +1,7 @@
 //! Voice in the island. The mic dictates through [Hex](https://github.com/anomalyco/hex): press
 //! it, talk, press again, and the words land in the composer. `/talk` holds a conversation
-//! through Gemini Live: Shhh answers out loud and both sides are written into the Shhh drawer.
+//! through Gemini Live Duplex 1 (or Gemini 4 Live; [`crate::talk`]), also started by the round
+//! button when nothing is typed: Shhh answers out loud and both sides are written into the Shhh drawer.
 //! The live model only coordinates: its one tool hands work to Claude ([`crate::harness`]),
 //! which uses the app's own tools (inbox, read, search, send) and reports back.
 //!
@@ -13,7 +14,7 @@ use rune::{Tx, Waker};
 use serde_json::{Value, json};
 use shhh_voice::machine::State;
 use shhh_voice::tools::{Call, Functions};
-use shhh_voice::{GeminiLive, HexTranscriber, Output, Voice};
+use shhh_voice::{HexTranscriber, Output, Voice};
 
 use super::{Event, Island, Notch, Source};
 use crate::live::Cmd;
@@ -143,9 +144,8 @@ impl Notch {
                 return;
             }
         };
-        tracing::info!(model = %auth.model, "starting a Gemini Live conversation");
-        let engine = GeminiLive::with_credential(auth.credential).with_model(&auth.model);
-        self.talk.voice.set_live_engine(Some(Box::new(engine)));
+        tracing::info!(model = %auth.model, "starting a live conversation");
+        self.talk.voice.set_live_engine(Some(auth.engine()));
         self.talk.voice.set_persona(PERSONA.into(), None);
         let mut functions = Functions::default();
         let (name, description, parameters) = crate::harness::declaration();

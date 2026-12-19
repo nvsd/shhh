@@ -7,7 +7,10 @@
 //! [`AudioSink`]; it sends 50 ms batches, reads with a short timeout in between, and reports what
 //! it reads on the conversation's channel.
 
+mod duplex;
 mod wire;
+
+pub use duplex::{DUPLEX_MODEL, GeminiDuplex};
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -29,9 +32,9 @@ const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.Bi
 /// The Live model used when the caller doesn't pick one from the API's model list.
 pub const DEFAULT_MODEL: &str = "models/gemini-3.1-flash-live-preview";
 /// 50 ms of 16 kHz audio: how much the session gathers before it sends.
-const BATCH: usize = 800;
+pub(super) const BATCH: usize = 800;
 /// How long one read waits before the session looks at what it has to send.
-const READ_WAIT: Duration = Duration::from_millis(15);
+pub(super) const READ_WAIT: Duration = Duration::from_millis(15);
 
 /// How Shhh proves who it is to Gemini. Both come from the keychain through the caller.
 #[derive(Clone)]
@@ -47,7 +50,7 @@ pub enum Credential {
 
 impl Credential {
     /// What must never show in an error or a log.
-    fn secret(&self) -> &str {
+    pub(super) fn secret(&self) -> &str {
         match self {
             Credential::Key(key) => key,
             Credential::Bearer { token, .. } => token,
@@ -132,7 +135,7 @@ impl LiveEngine for GeminiLive {
 }
 
 /// What the app sends the session's thread.
-enum Up {
+pub(super) enum Up {
     Audio(Vec<i16>),
     Text(String),
     ToolResult {
@@ -143,9 +146,9 @@ enum Up {
     Close,
 }
 
-struct GeminiSession {
-    tx: Sender<Up>,
-    audio: AudioSink,
+pub(super) struct GeminiSession {
+    pub(super) tx: Sender<Up>,
+    pub(super) audio: AudioSink,
 }
 
 impl LiveSession for GeminiSession {
@@ -170,7 +173,7 @@ impl LiveSession for GeminiSession {
     }
 }
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(super) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// Where the session's link is.
 enum Link {
@@ -189,7 +192,7 @@ fn run(
     events: &Sender<LiveEvent>,
     wake: &Wake,
 ) -> String {
-    let mut socket = match open(credential) {
+    let mut socket = match open(credential, PATH, true) {
         Ok(socket) => socket,
         Err(why) => return why,
     };
@@ -281,14 +284,20 @@ fn deliver(text: &str, read: &mut Vec<LiveEvent>, events: &Sender<LiveEvent>, wa
 }
 
 /// Connects the WebSocket with the app's shared TLS roots (`net-trust`).
-fn open(credential: &Credential) -> Result<Socket, String> {
+/// `path` is the endpoint on [`HOST`]. An API key goes in the query when `key_in_query`, else
+/// in the `x-goog-api-key` header.
+pub(super) fn open(credential: &Credential, path: &str, key_in_query: bool) -> Result<Socket, String> {
     let url = match credential {
-        Credential::Key(key) => format!("wss://{HOST}{PATH}?key={key}"),
-        Credential::Bearer { .. } => format!("wss://{HOST}{PATH}"),
+        Credential::Key(key) if key_in_query => format!("wss://{HOST}{path}?key={key}"),
+        _ => format!("wss://{HOST}{path}"),
     };
     let mut request = url
         .into_client_request()
         .map_err(|e| format!("Couldn't connect to Gemini Live: {e}"))?;
+    if let (Credential::Key(key), false) = (credential, key_in_query) {
+        let key = HeaderValue::try_from(&**key).map_err(|_| "Gemini: the API key is malformed".to_owned())?;
+        request.headers_mut().insert("x-goog-api-key", key);
+    }
     if let Credential::Bearer { token, project } = credential {
         let headers = request.headers_mut();
         let bearer = HeaderValue::try_from(format!("Bearer {token}"))
@@ -317,7 +326,7 @@ fn open(credential: &Credential) -> Result<Socket, String> {
 }
 
 /// Keeps the API key out of anything the user sees or the log keeps.
-fn scrub(text: &str, key: &str) -> String {
+pub(super) fn scrub(text: &str, key: &str) -> String {
     if key.is_empty() {
         text.to_owned()
     } else {

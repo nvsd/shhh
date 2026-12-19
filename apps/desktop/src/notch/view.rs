@@ -340,6 +340,21 @@ fn composer(s: &Notch) -> El {
         .child(icon(&I_MIC, 18.0).color(INK))
         .on_press(|s: &mut Notch, tx: &mut Tx| s.on(Event::Mic, tx));
     let empty = !s.typing();
+    // Nothing typed: the round button starts a conversation instead of sending.
+    if empty && s.sign_in.secret_label().is_none() {
+        let talk = el()
+            .key("send")
+            .role("button")
+            .label("Talk")
+            .size(32.0, 32.0)
+            .radius(16.0)
+            .center()
+            .fill(INK)
+            .cursor(Cursor::Pointer)
+            .child(icon(&I_WAVE, 16.0).color(BLACK))
+            .on_press(|s: &mut Notch, tx: &mut Tx| s.on(Event::Talk, tx));
+        return composer_row(input, if s.can_listen() { mic } else { el().key("mic") }, talk);
+    }
     let send = el()
         .key("send")
         .role("button")
@@ -353,6 +368,10 @@ fn composer(s: &Notch) -> El {
         .cursor(if empty { Cursor::Default } else { Cursor::Pointer })
         .child(icon(&I_SEND, 16.0).color(BLACK))
         .on_press(|s: &mut Notch, tx: &mut Tx| s.send(tx));
+    composer_row(input, if s.can_listen() { mic } else { el().key("mic") }, send)
+}
+
+fn composer_row(input: El, mic: El, button: El) -> El {
     row()
         .key("composer")
         .w_full()
@@ -364,8 +383,8 @@ fn composer(s: &Notch) -> El {
         .radius(BAR / 2.0)
         .fill(well())
         .child(input)
-        .child(if s.can_listen() { mic } else { el().key("mic") })
-        .child(send)
+        .child(mic)
+        .child(button)
 }
 
 fn tabs(s: &Notch, open: Option<Drawer>) -> El {
@@ -555,6 +574,7 @@ macro_rules! stroke_icon {
 }
 
 stroke_icon!(I_SEND, "notch-send", "M12 19V5M5 12l7-7 7 7");
+stroke_icon!(I_WAVE, "notch-wave", "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4");
 stroke_icon!(
     I_MIC,
     "notch-mic",

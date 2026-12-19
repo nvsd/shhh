@@ -78,7 +78,7 @@ impl Notch {
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
-                let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk out loud (Gemini Live)") };
+                let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk out loud with Shhh") };
                 let mut all = vec![
                     (talk.0.to_owned(), talk.1.to_owned(), None, Command::Talk),
                     (hold.0.to_owned(), hold.1.to_owned(), None, Command::Hold),

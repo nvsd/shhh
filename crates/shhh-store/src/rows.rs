@@ -70,8 +70,8 @@ pub struct ThreadSummary {
     pub last_activity: u64,
     pub preview: String,
     pub preview_from_me: bool,
-    /// Archived: out of the Inbox until a new message brings it back (unless muted).
-    pub archived: bool,
+    /// Where it stands with the person: untouched, kept in the Inbox, or archived.
+    pub triage: Triage,
     /// The unsent text in its composer, if any.
     pub draft: Option<String>,
     /// Whether one of my messages in it failed to send.
@@ -125,6 +125,43 @@ pub struct OutboxItem {
     pub reply_to: Option<String>,
     pub attempts: u32,
     pub attachments: Vec<shhh_core::connector::OutgoingAttachment>,
+}
+
+/// Where a thread stands with the person, kept in `threads.archived` (0, 1, 2).
+///
+/// Touching a thread in Shhh (opening it, replying, a draft, a reaction) keeps it in the Inbox
+/// until the person archives it. A new message brings an archived thread back as untouched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Triage {
+    /// Never acted on here: in the Inbox only while it has something unread.
+    #[default]
+    Untouched,
+    /// Archived: out of the Inbox until a new message brings it back (unless muted).
+    Archived,
+    /// Acted on here: in the Inbox until archived.
+    Kept,
+}
+
+impl Triage {
+    pub(crate) fn from_column(v: i64) -> Self {
+        match v {
+            1 => Triage::Archived,
+            2 => Triage::Kept,
+            _ => Triage::Untouched,
+        }
+    }
+
+    pub(crate) fn column(self) -> i64 {
+        match self {
+            Triage::Untouched => 0,
+            Triage::Archived => 1,
+            Triage::Kept => 2,
+        }
+    }
+
+    pub fn archived(self) -> bool {
+        self == Triage::Archived
+    }
 }
 
 /// Which threads the list shows.

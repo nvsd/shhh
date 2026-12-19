@@ -445,12 +445,9 @@ impl Notch {
         self.input.replace_text("");
         // A reply from an open panel keeps replying there; elsewhere it's a one-off.
         let to = if self.open_panel().is_some() { self.to.clone() } else { std::mem::replace(&mut self.to, To::Shhh) };
+        // Answered, it stays in the inbox until archived.
         if let To::Person { .. } = &to {
             self.detail_said(&said);
-            if self.open_panel().is_none() {
-                // Answered: it leaves the inbox now, and the next snapshot agrees.
-                self.inbox.retain(|row| !to.is_reply_to(row));
-            }
         } else if let To::New { name, .. } = &to {
             self.note(true, format!("To {name}: {said}"));
         } else {

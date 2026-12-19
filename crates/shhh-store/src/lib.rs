@@ -12,6 +12,8 @@
 pub mod directory;
 mod rows;
 mod schema;
+mod triage;
+use triage::keep;
 pub use rows::*;
 
 use std::path::{Path, PathBuf};
@@ -282,6 +284,7 @@ impl Store {
             params![thread.0, now as i64],
         )?;
         tx.execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
+        keep(&tx, &thread.0)?;
         tx.commit()?;
         Ok((local, id))
     }
@@ -551,7 +554,7 @@ impl Store {
             sql.push_str(" AND t.unread > 0");
         }
         if let Some(a) = q.archived {
-            sql.push_str(if a { " AND t.archived = 1" } else { " AND t.archived = 0" });
+            sql.push_str(if a { " AND t.archived = 1" } else { " AND t.archived != 1" });
         }
         if let Some(c) = q.channel {
             sql.push_str(" AND t.channel = ?");
@@ -763,6 +766,7 @@ impl Store {
             "UPDATE threads SET unread = 0, read_at = max(read_at, ?2) WHERE id = ?1",
             params![thread.0, newest.as_ref().map_or(0, |n| n.1)],
         )?;
+        keep(&self.conn, &thread.0)?;
         let remote: Option<String> = self
             .conn
             .query_row("SELECT remote_id FROM threads WHERE id = ?1", params![thread.0], |r| {
@@ -770,39 +774,6 @@ impl Store {
             })
             .optional()?;
         Ok(remote.zip(newest.map(|n| n.0)))
-    }
-
-    pub fn set_pinned(&self, thread: &ThreadId, pinned: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET pinned = ?2 WHERE id = ?1",
-            params![thread.0, pinned],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_muted(&self, thread: &ThreadId, muted: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET muted = ?2 WHERE id = ?1",
-            params![thread.0, muted],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET archived = ?2 WHERE id = ?1",
-            params![thread.0, archived],
-        )?;
-        Ok(())
-    }
-
-    /// "Mark unread": the thread counts as one unread until it is opened again.
-    pub fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET unread = max(unread, 1) WHERE id = ?1",
-            params![thread.0],
-        )?;
-        Ok(())
     }
 
     /// Drops a failed send: the message and its outbox row (the Delete action on "Not sent").
@@ -835,6 +806,7 @@ impl Store {
                  ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3",
                 params![thread.0, body, ai],
             )?;
+            keep(&self.conn, &thread.0)?;
         }
         Ok(())
     }
@@ -856,6 +828,7 @@ impl Store {
                  ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3, spans = ?4",
                 params![thread.0, body, ai, spans_json],
             )?;
+            keep(&self.conn, &thread.0)?;
         }
         Ok(())
     }
@@ -1098,7 +1071,7 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         last_activity: r.get::<_, i64>(10)? as u64,
         preview: r.get(11)?,
         preview_from_me: r.get(12)?,
-        archived: r.get(13)?,
+        triage: Triage::from_column(r.get(13)?),
         draft: r.get(14)?,
         failed: r.get(15)?,
         sender: r.get(16)?,
@@ -1494,7 +1467,7 @@ fn upsert_message(
         )?;
         if n > 0 {
             tx.execute(
-                "UPDATE threads SET archived = 0 WHERE id = ?1 AND muted = 0",
+                "UPDATE threads SET archived = 0 WHERE id = ?1 AND archived = 1 AND muted = 0",
                 params![thread.0],
             )?;
             return Ok(Some(id));

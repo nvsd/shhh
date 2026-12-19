@@ -86,7 +86,7 @@ impl C<'_> {
             unread: self.unread,
             pinned: self.pinned,
             muted: self.muted,
-            archived: false,
+            triage: shhh_store::Triage::Untouched,
             last_activity: now.saturating_sub(self.ago),
             preview: self.preview.into(),
             preview_from_me: false,

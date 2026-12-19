@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use rune::Waker;
 use shhh_core::model::AccountState;
 use shhh_core::{AccountId, Channel, LoginStep, ThreadId};
+use shhh_store::Triage;
 
 use super::{Agent, AgentKind, Alert, CHAT_CAP, Project, ProjectThread, Row, Said, ThreadState, To};
 use crate::directory::Go;
@@ -15,7 +16,8 @@ use crate::model::{Activity, AccountView, Convo, Msg};
 /// The most inbox rows or agent sessions kept from a snapshot.
 const KEEP: usize = 20;
 
-/// Which unread conversations the inbox has shown, so a newer message can drop the island.
+/// Which unread conversations the inbox has shown, so a newer message can drop the island (a
+/// conversation you just acted on is no arrival).
 enum Seen {
     /// No snapshot yet: the first one fills the inbox without any arrivals.
     Nothing,
@@ -285,7 +287,7 @@ impl Feed {
     fn arrived(&mut self, rows: &[Row], convos: &[Convo]) -> bool {
         let unread: HashMap<ThreadId, u64> = convos
             .iter()
-            .filter(|c| rows.iter().any(|r| r.thread.as_ref() == Some(&c.id)))
+            .filter(|c| waiting(c) && rows.iter().any(|r| r.thread.as_ref() == Some(&c.id)))
             .map(|c| (c.id.clone(), c.last_activity))
             .collect();
         let new = match &self.seen {
@@ -328,17 +330,23 @@ fn first_ai(accounts: &[AccountView]) -> Option<AccountId> {
 }
 
 fn newest_first(convos: &[Convo], keep: impl Fn(&Convo) -> bool) -> Vec<&Convo> {
-    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived && keep(c)).collect();
+    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived() && keep(c)).collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
     list.truncate(KEEP);
     list
 }
 
-/// Unread conversations whose last word wasn't yours, newest first.
+/// Waiting on you: unread with the last word not yours.
+fn waiting(c: &Convo) -> bool {
+    c.unread > 0 && !c.preview_from_me
+}
+
+/// Conversations waiting on you, and the ones you acted on until you archive them, newest
+/// first.
 fn inbox(convos: &[Convo]) -> Vec<Row> {
     let now = shhh_core::now_unix();
     newest_first(convos, |c| {
-        c.unread > 0 && !c.muted && !c.preview_from_me && c.channel != Channel::Ai && c.agent.is_none()
+        (waiting(c) || c.triage == Triage::Kept) && !c.muted && c.channel != Channel::Ai && c.agent.is_none()
     })
     .into_iter()
     .map(|c| {
@@ -366,7 +374,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
     // Each project's coordinator conversation and threads, in first-seen order.
     let mut projects: Vec<(&str, Option<&Convo>, Vec<&Convo>)> = Vec::new();
     let mut sessions: Vec<(u64, Agent)> = Vec::new();
-    for c in convos.iter().filter(|c| !c.archived) {
+    for c in convos.iter().filter(|c| !c.archived()) {
         if let Some(key) = c.claude_project.as_deref() {
             let i = match projects.iter().position(|(k, ..)| *k == key) {
                 Some(i) => i,

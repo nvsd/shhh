@@ -275,7 +275,7 @@ fn archive_hides_from_inbox_until_something_new_arrives() {
     s.set_muted(&id, false).unwrap();
 
     s.apply(&[env(msg("t1", "m2", 200, "you there?", false))]).unwrap();
-    assert!(!s.thread(&id).unwrap().unwrap().archived, "a new message brings it back");
+    assert!(!s.thread(&id).unwrap().unwrap().triage.archived(), "a new message brings it back");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! engine's store (a real run).
 
 use shhh_core::{AccountId, AccountState, Channel, MessageStatus, Part, ThreadId, ThreadKind};
-use shhh_store::{StoredMessage, ThreadSummary};
+use shhh_store::{StoredMessage, ThreadSummary, Triage};
 
 pub use shhh_ai::agents::Activity;
 
@@ -20,7 +20,8 @@ pub struct Convo {
     pub unread: u32,
     pub pinned: bool,
     pub muted: bool,
-    pub archived: bool,
+    /// Untouched, kept in the Inbox after the person acted on it, or archived.
+    pub triage: Triage,
     pub last_activity: u64,
     pub preview: String,
     pub preview_from_me: bool,
@@ -40,6 +41,10 @@ pub struct Convo {
 }
 
 impl Convo {
+    pub fn archived(&self) -> bool {
+        self.triage.archived()
+    }
+
     /// The logo this conversation shows: its channel, or for AI threads the provider.
     pub fn brand(&self) -> crate::ui::icons::Brand {
         crate::ui::icons::Brand::of(self.channel, self.account.as_str())
@@ -58,7 +63,7 @@ impl Convo {
     /// Whether the Inbox (and Unread) show it. Coding sessions live under AI and come to the
     /// Inbox only while they wait on you, so a busy day of agents doesn't bury people.
     pub fn in_inbox(&self) -> bool {
-        !self.archived && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
+        !self.archived() && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
     }
 
     /// Unread and not muted: what the list marks in signal colour.
@@ -100,7 +105,7 @@ impl From<ThreadSummary> for Convo {
             unread: s.unread,
             pinned: s.pinned,
             muted: s.muted,
-            archived: s.archived,
+            triage: s.triage,
             last_activity: s.last_activity,
             preview: preview.split_whitespace().collect::<Vec<_>>().join(" "),
             preview_from_me: s.preview_from_me,
@@ -480,12 +485,12 @@ impl Scope {
             Scope::Unread => c.in_inbox() && c.unread > 0,
             Scope::People => c.in_inbox() && c.channel != Channel::Ai,
             Scope::Channel(Channel::GoogleFi) => {
-                !c.archived && matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
+                !c.archived() && matches!(c.channel, Channel::GoogleFi | Channel::GoogleMessages)
             }
-            Scope::Channel(ch) => !c.archived && c.channel == *ch,
-            Scope::Account(a) => !c.archived && &c.account == a,
-            Scope::Project(p) => !c.archived && c.project().is_some_and(|x| x.eq_ignore_ascii_case(p)),
-            Scope::Archived => c.archived,
+            Scope::Channel(ch) => !c.archived() && c.channel == *ch,
+            Scope::Account(a) => !c.archived() && &c.account == a,
+            Scope::Project(p) => !c.archived() && c.project().is_some_and(|x| x.eq_ignore_ascii_case(p)),
+            Scope::Archived => c.archived(),
         }
     }
 }
@@ -651,7 +656,7 @@ impl Action {
             Action::Mute if c.muted => "Unmute",
             Action::Mute => "Mute",
             Action::MarkUnread => "Mark unread",
-            Action::Archive if c.archived => "Move to Inbox",
+            Action::Archive if c.archived() => "Move to Inbox",
             Action::Archive => "Archive",
         }
     }
@@ -794,7 +799,7 @@ impl Convo {
             unread: 0,
             pinned: false,
             muted: false,
-            archived: false,
+            triage: Triage::Untouched,
             last_activity: now,
             preview: String::new(),
             preview_from_me: false,

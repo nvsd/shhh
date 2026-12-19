@@ -69,7 +69,7 @@ fn sign_in_send_and_receive_through_the_bridge() {
 
     b.send(Cmd::Archive(alex.clone(), true));
     assert!(
-        wait(&b, 10, |u| matches!(u, Update::Data { convos, .. } if convos.iter().any(|c| c.id == alex && c.archived))),
+        wait(&b, 10, |u| matches!(u, Update::Data { convos, .. } if convos.iter().any(|c| c.id == alex && c.archived()))),
         "archive reaches the store"
     );
     let _ = std::fs::remove_dir_all(&dir);

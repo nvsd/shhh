@@ -817,7 +817,7 @@ impl EngineHandle {
     pub async fn set_pinned(&self, thread: &ThreadId, pinned: bool) -> Result<()> {
         let t = thread.clone();
         self.write(move |s| {
-            let r = s.set_pinned(&t, pinned);
+            let r = s.set_pinned(&t, pinned).and_then(|()| if pinned { s.keep(&t) } else { Ok(()) });
             let mut ch = Changes::default();
             ch.threads.insert(t);
             (r, ch)
@@ -863,6 +863,11 @@ impl EngineHandle {
             .ok_or_else(|| EngineError::Store(StoreError::NotFound(thread.0.clone())))?;
         let connector = self.connector(&account).ok_or(EngineError::Connector(ConnectorError::Transient("not connected".into())))?;
         connector.act(remote, action).await?;
+        use shhh_core::Action;
+        let dismissed = matches!(action, Action::Archive(true) | Action::Mute(true) | Action::Trash(true) | Action::Spam(true));
+        if !dismissed {
+            self.thread_write(thread, |s, t| s.keep(t)).await?;
+        }
         Ok(())
     }
 

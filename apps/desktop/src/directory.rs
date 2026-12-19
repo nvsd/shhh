@@ -164,7 +164,7 @@ fn build(accounts: &[AccountView], convos: &[Convo], places: &[PlaceRow], contac
     // Conversations, newest first: people you talk with one to one, groups, AI chats.
     // Server channels are listed with their server below.
     let mut list: Vec<&Convo> = convos.iter().filter(|c| c.agent.is_none() && c.kind != ThreadKind::Channel).collect();
-    list.sort_by_key(|c| (c.archived, std::cmp::Reverse(c.last_activity)));
+    list.sort_by_key(|c| (c.archived(), std::cmp::Reverse(c.last_activity)));
     for c in list {
         let brand = c.brand();
         let what = match c.kind {

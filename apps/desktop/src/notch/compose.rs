@@ -172,7 +172,7 @@ impl Notch {
     pub(super) fn run(&mut self, cmd: Command, tx: &mut Tx) {
         match cmd {
             // Hanging up goes through the island like the mic does.
-            Command::Talk if self.talk.talking() => self.on(Event::Escape, tx),
+            Command::Talk if self.talk.talking() => self.on(Event::Hangup, tx),
             Command::Talk => self.on(Event::Talk, tx),
             Command::Hold => {
                 self.hold = match self.hold {

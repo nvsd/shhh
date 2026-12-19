@@ -371,7 +371,7 @@ fn composer(s: &Notch) -> El {
         let talk = el()
             .key("send")
             .role("button")
-            .label(if matches!(s.island, Island::Open { call: OnCall::Yes, .. }) { "Hang up" } else { "Talk" })
+            .label(if matches!(s.island, Island::Open { call: OnCall::Yes | OnCall::Connecting, .. }) { "Hang up" } else { "Talk" })
             .size(32.0, 32.0)
             .radius(16.0)
             .center()

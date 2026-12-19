@@ -6,7 +6,7 @@
 use rune::Tx;
 use serde_json::{Value, json};
 
-use super::{Drawer, Event, Hold, Island, Notch, OnCall, Source};
+use super::{Drawer, Event, Hold, Notch, Source};
 
 /// Each control tool as (name, what it does, JSON Schema of its arguments).
 pub fn declarations() -> Vec<(&'static str, &'static str, Value)> {
@@ -69,9 +69,7 @@ impl Notch {
             }
             "stop_work" => json!({ "stopped": self.stop_runs() }),
             "hang_up" => {
-                // The pill, or the panel on a call: either way this hangs up.
-                let event = if matches!(self.island, Island::Open { call: OnCall::Yes, .. }) { Event::Talk } else { Event::Escape };
-                self.on(event, tx);
+                self.on(Event::Hangup, tx);
                 json!({ "ok": true })
             }
             _ => return None,

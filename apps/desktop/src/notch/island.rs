@@ -30,11 +30,14 @@ pub enum Pointer {
     Gone { at: f64 },
 }
 
-/// Whether a connected conversation goes on while the island is open. Folding goes back to
-/// the talking pill instead of the notch, and the mic or the talk button hangs up.
+/// Whether a spoken conversation goes on while the island is open. Using the app never ends
+/// it: folding goes back to the pill instead of the notch, and only hanging up (the round
+/// button, `/talk`, or the voice model's own hang_up) stops it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnCall {
     No,
+    /// Still connecting: it can't hear yet.
+    Connecting,
     Yes,
 }
 
@@ -74,6 +77,8 @@ pub enum Event {
     VoiceReady,
     /// Dictation or the conversation stopped on its own (an error, the other side hung up).
     VoiceEnded,
+    /// The person (or the voice model) ended the conversation.
+    Hangup,
     /// The voice model opened a drawer while talking.
     Show(Drawer),
     /// The voice model put the island away: back to the talking pill, or into the notch.
@@ -126,12 +131,13 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
             fx.push(Effect::FocusInput);
             open(Drawer::Inbox)
         }
-        // On a call, the mic and the talk button hang up.
-        (Open { drawer, pointer, call: OnCall::Yes }, Event::Mic | Event::Talk) => {
+        // On a call, the round button hangs up; dictating waits until the call is over.
+        (Open { drawer, pointer, call: OnCall::Connecting | OnCall::Yes }, Event::Talk | Event::Hangup) => {
             fx.push(Effect::Hangup);
             fx.push(Effect::FocusInput);
             Open { drawer: drawer.or(Some(Drawer::Chat)), pointer, call: OnCall::No }
         }
+        (Open { call: OnCall::Connecting | OnCall::Yes, .. }, Event::Mic) => *island,
         (Rest | Peek { .. } | Arrival { .. } | Problem { .. } | Open { .. }, Event::Mic) => {
             fx.push(Effect::Listen);
             Listening
@@ -182,8 +188,10 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         }
         (Open { pointer, call, .. }, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer, call },
         (Talking, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer: Pointer::Inside, call: OnCall::Yes },
+        (Connecting, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer: Pointer::Inside, call: OnCall::Connecting },
+        (Open { drawer, pointer, call: OnCall::Connecting }, Event::VoiceReady) => Open { drawer, pointer, call: OnCall::Yes },
         (Open { call, .. }, Event::Fold) => folded(call),
-        (Open { drawer, pointer, call: OnCall::Yes }, Event::VoiceEnded) => Open { drawer, pointer, call: OnCall::No },
+        (Open { drawer, pointer, call: OnCall::Connecting | OnCall::Yes }, Event::VoiceEnded) => Open { drawer, pointer, call: OnCall::No },
         (Listening, Event::Mic | Event::Press) => {
             fx.push(Effect::Transcribe);
             fx.push(Effect::FocusInput);
@@ -193,7 +201,16 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
             fx.push(Effect::CancelListen);
             Rest
         }
-        (Connecting | Talking, Event::Mic | Event::Press | Event::Escape) => {
+        // Pressing the pill opens the app around the call; it goes on.
+        (Connecting, Event::Press) => {
+            fx.push(Effect::FocusInput);
+            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::Connecting }
+        }
+        (Talking, Event::Press) => {
+            fx.push(Effect::FocusInput);
+            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::Yes }
+        }
+        (Connecting | Talking, Event::Talk | Event::Hangup) => {
             fx.push(Effect::Hangup);
             fx.push(Effect::FocusInput);
             open(Drawer::Chat)
@@ -208,6 +225,7 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
 /// Where an open island goes when it folds: the talking pill on a call, else the notch.
 fn folded(call: OnCall) -> Island {
     match call {
+        OnCall::Connecting => Island::Connecting,
         OnCall::Yes => Island::Talking,
         OnCall::No => Island::Rest,
     }

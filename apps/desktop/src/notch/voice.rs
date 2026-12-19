@@ -213,14 +213,15 @@ impl Notch {
         let mut changed = !out.is_empty();
         self.absorb(out, tx);
         // Green and moving only once the conversation is connected and the mic feeds it.
-        if self.island == Island::Connecting && matches!(self.talk.voice.state(), State::Conversing { .. }) {
+        let connecting = matches!(self.island, Island::Connecting | Island::Open { call: super::OnCall::Connecting, .. });
+        if connecting && matches!(self.talk.voice.state(), State::Conversing { .. }) {
             self.on(Event::VoiceReady, tx);
             changed = true;
         }
         let idle = matches!(self.talk.voice.state(), State::Idle { .. });
         let live = matches!(self.source, Source::Live(_));
         let waiting = matches!(self.talk.line, Line::Fetching);
-        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Connecting | Island::Talking | Island::Open { call: super::OnCall::Yes, .. }) {
+        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Connecting | Island::Talking | Island::Open { call: super::OnCall::Yes | super::OnCall::Connecting, .. }) {
             self.end_line();
             self.on(Event::VoiceEnded, tx);
             return true;

@@ -30,6 +30,11 @@ for the crates. All commands run from the repository root.
     tools as `<plugin>__<tool>`: declared ones, and what an MCP server lists (kept in
     `plugin-tools.json`). The voice model, delegate workers and `shhh-cli mcp` all call them.
     MCP plugins start on first use and stop after 10 idle minutes. `shhh-cli plugins` lists them.
+    The built-in messaging plugins (Discord, Google Messages, Gmail) are named the same way
+    but run in `src/mcp.rs` on the app's engine; the conversation tools they share (read
+    state, archive, mute, pin, drafts, attachments, react, edit, delete) live in
+    `shhh_sync::thread_tools`, and network-side changes go through `Connector::act`. Sends,
+    reactions, edits, deletes and unlocking are held until the user confirms.
 - **`apps/browser-engine`** (`shhh-browser`): the browser that drops from the notch, CEF through
   [cef-rs](https://github.com/tauri-apps/cef-rs) in a frameless window at 50%, 80% or full screen.
   Its own workspace (CEF is a large download and a CMake build): `scripts/build-browser.sh`

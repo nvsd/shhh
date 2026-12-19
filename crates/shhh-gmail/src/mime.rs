@@ -356,6 +356,26 @@ pub fn first_line_subject(body: &str) -> String {
     format!("{}…", cut.trim_end_matches([',', ';', ':', ' ']))
 }
 
+/// A new email's recipients, split by the `cc:` and `bcc:` marks a tool call puts on them.
+fn split_copies(all: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut to, mut cc, mut bcc) = (Vec::new(), Vec::new(), Vec::new());
+    for r in all {
+        if let Some(a) = r.strip_prefix("cc:") {
+            cc.push(a.to_owned());
+        } else if let Some(a) = r.strip_prefix("bcc:") {
+            bcc.push(a.to_owned());
+        } else {
+            to.push(r.clone());
+        }
+    }
+    (to, cc, bcc)
+}
+
+/// Whether a title is only a list of addresses (`a@x.com, cc:b@y.com`).
+fn is_address_list(title: &str) -> bool {
+    title.split(',').all(|part| part.contains('@') && !part.trim().contains(' '))
+}
+
 /// A plain-text reply as RFC 822, base64url-encoded for `messages.send`.
 pub fn build_reply(
     me: &str,
@@ -381,11 +401,18 @@ pub fn build_reply_with_attachments(
     local_id: &str,
     attachments: &[(String, String, Vec<u8>)],
 ) -> String {
-    let (to, cc) = match last {
-        Some(m) => reply_recipients(m, me),
-        None => (fallback_to.to_vec(), Vec::new()),
+    let (to, cc, bcc) = match last {
+        Some(m) => {
+            let (to, cc) = reply_recipients(m, me);
+            (to, cc, Vec::new())
+        }
+        None => split_copies(fallback_to),
     };
-    let subject = match last.and_then(|m| m.header("Subject")).or((!subject.is_empty()).then_some(subject)) {
+    // A first email's title is its subject, unless it's only the people it goes to (the title
+    // a new conversation gets when nobody gave it one).
+    let own_subject = last.is_none() && !subject.is_empty() && !is_address_list(subject);
+    let subject = match last.and_then(|m| m.header("Subject")).or((!subject.is_empty() && last.is_some()).then_some(subject)) {
+        _ if own_subject => subject.to_owned(),
         Some(s) if s.to_ascii_lowercase().starts_with("re:") => s.to_owned(),
         Some(s) => format!("Re: {s}"),
         // A first email: its first line is the subject (or first attachment's name).
@@ -408,6 +435,10 @@ pub fn build_reply_with_attachments(
     h.push_str(&format!("To: {}\r\n", to.join(", ")));
     if !cc.is_empty() {
         h.push_str(&format!("Cc: {}\r\n", cc.join(", ")));
+    }
+    // Gmail takes Bcc from the message and strips it before sending.
+    if !bcc.is_empty() {
+        h.push_str(&format!("Bcc: {}\r\n", bcc.join(", ")));
     }
     h.push_str(&format!("Subject: {}\r\n", encode_header(&subject)));
     h.push_str(&format!("Message-ID: <{local_id}@shhh.app>\r\n"));

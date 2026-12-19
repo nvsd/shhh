@@ -76,8 +76,25 @@ pub async fn call(engine: &EngineHandle, tool: &str, input: &Value) -> ToolResul
         "list_texts" => list(engine, parse(input)?).await,
         "read_texts" => read(engine, parse(input)?).await,
         "search_texts" => search(engine, parse(input)?).await,
-        "send_text" => send(engine, parse(input)?).await,
+        "send_text" => send(engine, parse(input)?, input).await,
+        _ if shhh_sync::thread_tools::NAMES.contains(&tool) && tool != "edit_message" => common(engine, tool, input).await,
         _ => Err(unknown_tool(tool)),
+    }
+}
+
+/// One of the tools every messaging plugin shares ([`shhh_sync::thread_tools`]), on the
+/// conversation `input` names.
+async fn common(engine: &EngineHandle, tool: &str, input: &Value) -> ToolResult {
+    let wanted = input.get("conversation").and_then(Value::as_str).unwrap_or_default();
+    let thread = match find(engine, wanted).await? {
+        Found::One(t) => t,
+        Found::None => return Err(no_conversation(wanted)),
+        Found::Many(names) => return Err(ambiguous(wanted, &names)),
+    };
+    match shhh_sync::thread_tools::run(engine, &thread, tool, input).await {
+        Some(Ok(v)) => answer(&v),
+        Some(Err(e)) => Err(ToolError::new(e)),
+        None => Err(unknown_tool(tool)),
     }
 }
 
@@ -219,6 +236,17 @@ async fn read(engine: &EngineHandle, input: ReadInput<'_>) -> ToolResult {
     let texts: Vec<Text<'_>> = messages
         .iter()
         .map(|m| Text {
+            id: &m.remote_id,
+            local_id: matches!(m.status, MessageStatus::Failed(_)).then_some(m.local_id.as_deref()).flatten(),
+            files: m
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    shhh_core::Part::Attachment { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            reply_to: m.reply_to.as_deref(),
             from: if m.from_me { "me" } else { &m.sender_name },
             sent_at: m.sent_at,
             text: &m.text,
@@ -236,6 +264,13 @@ struct ReadOutput<'a> {
 
 #[derive(Serialize)]
 struct Text<'a> {
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<&'a str>,
     from: &'a str,
     sent_at: u64,
     text: &'a str,
@@ -306,12 +341,15 @@ struct Match<'a> {
 struct SendInput<'a> {
     #[serde(borrow)]
     to: Cow<'a, str>,
-    #[serde(borrow)]
+    #[serde(borrow, default)]
     text: Cow<'a, str>,
+    #[serde(borrow, default)]
+    reply_to: Option<Cow<'a, str>>,
 }
 
-async fn send(engine: &EngineHandle, input: SendInput<'_>) -> ToolResult {
-    if input.text.trim().is_empty() {
+async fn send(engine: &EngineHandle, input: SendInput<'_>, raw: &Value) -> ToolResult {
+    let files = shhh_sync::thread_tools::files(raw).map_err(ToolError::new)?;
+    if input.text.trim().is_empty() && files.is_empty() {
         return Err(ToolError::new("there's no text to send".into()));
     }
     let thread = match find(engine, &input.to).await? {
@@ -326,7 +364,11 @@ async fn send(engine: &EngineHandle, input: SendInput<'_>) -> ToolResult {
         }
         Found::None => return Err(no_conversation(&input.to)),
     };
-    let message = engine.send(&thread, &input.text, None).await.map_err(ToolError::from_display)?;
+    let reply_to = input.reply_to.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let message = engine
+        .send_with_attachments(&thread, &input.text, reply_to, files)
+        .await
+        .map_err(ToolError::from_display)?;
     // Queued: the outbox sends it, and retries while the phone is offline.
     answer(&SendOutput { conversation: thread.as_str(), message: &message.0, status: "sending" })
 }

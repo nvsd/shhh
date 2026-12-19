@@ -85,18 +85,68 @@ fn tools() -> Vec<Value> {
         tool("sandbox_say", "On the offline sandbox network, makes the other person in a thread send a message, as if it arrived from the network.", json!({"thread": thread, "text": {"type": "string"}, "from": {"type": "string"}}), &["thread", "text"]),
     ]
     .into_iter()
+    .chain(builtin_tools().iter().cloned())
     .chain(shhh_google_home::plugin::tools().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
     .chain(crate::plugins::tools().into_iter().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
     .collect()
+}
+
+/// The built-in messaging plugins' own tools (Discord, Google Messages, Gmail), named
+/// `<plugin>__<tool>` like every other plugin's, from their `plugin.json`.
+fn builtin_tools() -> &'static [Value] {
+    static TOOLS: std::sync::OnceLock<Box<[Value]>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(|| {
+        [shhh_discord::plugin::manifest(), shhh_gm::plugin::manifest(), shhh_gmail::plugin::manifest()]
+            .iter()
+            .flat_map(|m| {
+                let prefix = m.id.as_str().replace('-', "_");
+                m.contributes.tools.iter().map(move |t| {
+                    json!({
+                        "name": format!("{prefix}__{}", t.name),
+                        "description": format!("[{}] {}", m.name, t.description),
+                        "inputSchema": t.input.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    })
+                })
+            })
+            .collect()
+    })
+}
+
+/// Runs a built-in messaging plugin's tool. `None` when `name` isn't one.
+async fn builtin_call(engine: &shhh_sync::EngineHandle, name: &str, a: &Value) -> Option<OpResult> {
+    let (plugin, tool) = name.split_once("__")?;
+    let raw = match plugin {
+        "discord" => shhh_discord::plugin::call(engine, tool, a).await.map(|v| *v).map_err(|e| e.to_string()),
+        "google_messages" => shhh_gm::plugin::call(engine, tool, a).await.map_err(|e| e.to_string()).and_then(|r| parse_raw(&r)),
+        "gmail" => shhh_gmail::plugin::call(engine, tool, a).await.map_err(|e| e.to_string()).and_then(|r| parse_raw(&r)),
+        _ => return None,
+    };
+    Some(raw)
+}
+
+fn parse_raw(raw: &serde_json::value::RawValue) -> OpResult {
+    serde_json::from_str(raw.get()).map_err(|e| e.to_string())
+}
+
+/// Whether a call reaches other people or changes what they see (a send, a reaction, an
+/// edit or delete), or opens a lock: held while a voice task runs without the person's
+/// go-ahead ([`crate::harness::sends_held`]).
+fn reaches_out(name: &str, a: &Value) -> bool {
+    let tool = name.rsplit_once("__").map_or(name, |(_, t)| t);
+    matches!(
+        tool,
+        "send_message" | "send_text" | "send_email" | "reply" | "forward" | "retry_send" | "react" | "edit_message" | "delete_message"
+    ) || (name == "home_control" && a["action"] == "unlock")
 }
 
 /// The tools a voice conversation's workers may call: reading, searching and sending, and every
 /// plugin's tools ([`crate::plugins`]), but not signing in or removing accounts. Each is
 /// `(name, description, parameters)`.
 pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
-    const VOICE: [&str; 15] = [
-        "status", "inbox", "read_thread", "send_message", "search", "salient", "people", "mark_read",
-        "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines", "home_run_routine",
+    const VOICE: [&str; 18] = [
+        "status", "inbox", "read_thread", "send_message", "retry_send", "search", "salient", "people", "mark_read",
+        "pin_thread", "load_older", "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines",
+        "home_run_routine",
     ];
     tools().into_iter().filter_map(|mut t| {
         let name = t["name"].as_str().filter(|n| VOICE.contains(n) || n.contains("__"))?.to_owned();
@@ -136,8 +186,8 @@ impl Server {
             }
             "read_thread" => o.read(need(a, "thread")?, n(a, "limit", 40) as u32, a["mark_read"].as_bool().unwrap_or(false)).await,
             // A voice task the user hasn't confirmed a send for may be what is calling.
-            "send_message" if crate::harness::sends_held() => {
-                Err("Not sent: the user hasn't confirmed. Answer with the draft and who it goes to instead.".into())
+            n if reaches_out(n, a) && crate::harness::sends_held() => {
+                Err("Not done: the user hasn't confirmed. Answer with what you would send or do, and to whom, instead.".into())
             }
             "send_message" => o.send(need(a, "thread")?, need(a, "text")?, s(a, "reply_to"), wait).await,
             "retry_send" => o.retry(need(a, "local_id")?).await,
@@ -210,6 +260,7 @@ impl Server {
                 }
                 Ok(json!({"flow": id, "step": out}))
             }
+            n if n.contains("__") && let Some(answer) = builtin_call(&o.engine, n, a).await => answer,
             _ => match crate::plugins::call(name, a).await {
                 Some(answer) => answer,
                 None => Err(format!("no tool called {name}")),

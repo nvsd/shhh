@@ -202,6 +202,11 @@ impl Rest {
         self.call(reqwest::Method::GET, path, None).await
     }
 
+    /// Any other method (`PUT`, `PATCH`, `DELETE`).
+    pub async fn send(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, ConnectorError> {
+        self.call(method, path, body).await
+    }
+
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, ConnectorError> {
         self.call(reqwest::Method::POST, path, Some(body)).await
     }

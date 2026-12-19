@@ -506,6 +506,7 @@ impl Connector for GmConnector {
                     "text": out.body,
                     "tmp_id": out.local_id,
                     "reply_to": out.reply_to.unwrap_or_default(),
+                    "files": out.attachments,
                 }),
             )
             .await
@@ -516,6 +517,24 @@ impl Connector for GmConnector {
             remote_id: None,
             sent_at: shhh_core::now_unix(),
         })
+    }
+
+    async fn act(&self, thread: &str, action: &shhh_core::Action) -> Result<(), ConnectorError> {
+        use shhh_core::Action;
+        let (name, message, emoji) = match action {
+            Action::React { message, emoji } => ("react", message.as_str(), emoji.as_str()),
+            Action::Unreact { message, emoji } => ("unreact", message.as_str(), emoji.as_str()),
+            Action::Delete { message } => ("delete", message.as_str(), ""),
+            Action::Mute(true) => ("mute", "", ""),
+            Action::Mute(false) => ("unmute", "", ""),
+            Action::MarkUnread => ("mark_unread", "", ""),
+            _ => return Err(ConnectorError::Unsupported),
+        };
+        self.helper()?
+            .call("act", json!({ "conversation_id": thread, "action": name, "message_id": message, "emoji": emoji }))
+            .await
+            .map(|_| ())
+            .map_err(ConnectorError::Fatal)
     }
 
     async fn mark_read(&self, thread: &str, up_to: &str) -> Result<(), ConnectorError> {

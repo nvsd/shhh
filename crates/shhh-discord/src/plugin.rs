@@ -89,7 +89,15 @@ pub async fn call(engine: &EngineHandle, tool: &str, input: &Value) -> Out<Box<V
     let out = match tool {
         "list_conversations" => list(engine, input).await,
         "read_conversation" => read(engine, input).await,
+        "search_messages" => search(engine, input).await,
         "send_message" => send(engine, input).await,
+        _ if shhh_sync::thread_tools::NAMES.contains(&tool) => {
+            let id = resolve(engine, input).await?;
+            match shhh_sync::thread_tools::run(engine, &id, tool, input).await {
+                Some(answer) => answer.map_err(ToolError::new),
+                None => Err(ToolError::new(format!("Discord has no tool called {tool}"))),
+            }
+        }
         _ => Err(ToolError::new(format!("Discord has no tool called {tool}"))),
     };
     out.map(Box::new)
@@ -176,10 +184,21 @@ async fn read(engine: &EngineHandle, input: &Value) -> Out<Value> {
                     _ => None,
                 })
                 .collect();
-            json!({
+            let mut row = json!({
                 "id": m.remote_id, "from": if m.from_me { "Me" } else { m.sender_name.as_str() },
                 "sent_at": m.sent_at, "text": m.text, "files": files, "reply_to": m.reply_to,
-            })
+            });
+            if !m.reactions.is_empty() {
+                row["reactions"] = json!(m.reactions.iter().map(|r| json!({ "emoji": r.emoji, "count": r.by.len() })).collect::<Vec<_>>());
+            }
+            if m.edited_at.is_some() {
+                row["edited"] = json!(true);
+            }
+            if let MessageStatus::Failed(why) = &m.status {
+                row["failed"] = json!(why);
+                row["local_id"] = json!(m.local_id);
+            }
+            row
         })
         .collect();
     if input.get("mark_read").and_then(Value::as_bool).unwrap_or(false) {
@@ -192,12 +211,32 @@ async fn read(engine: &EngineHandle, input: &Value) -> Out<Value> {
     }))
 }
 
+async fn search(engine: &EngineHandle, input: &Value) -> Out<Value> {
+    let query = text(input, "query").ok_or("say what to look for")?.to_owned();
+    let n = limit(input, 10, 50);
+    // The store searches every network; ask for more so enough are Discord's after filtering.
+    let hits = engine.query(move |s| s.search(&query, n.saturating_mul(4))).await?;
+    Ok(json!(hits
+        .iter()
+        .filter(|h| h.channel == Channel::Discord)
+        .take(n as usize)
+        .map(|h| json!({
+            "conversation": h.thread.as_str(), "name": h.thread_title, "from": if h.from_me { "Me" } else { h.sender_name.as_str() },
+            "sent_at": h.sent_at, "snippet": h.snippet,
+        }))
+        .collect::<Vec<_>>()))
+}
+
 async fn send(engine: &EngineHandle, input: &Value) -> Out<Value> {
-    let body = text(input, "text").ok_or("nothing to send")?;
+    let files = shhh_sync::thread_tools::files(input).map_err(ToolError::new)?;
+    let body = text(input, "text").unwrap_or_default();
+    if body.is_empty() && files.is_empty() {
+        return Err("nothing to send".into());
+    }
     let id = resolve(engine, input).await?;
     // Listen before queueing, so the outbox's answer can't slip past.
     let mut changes = engine.subscribe();
-    let sent = engine.send(&id, body, text(input, "reply_to")).await?;
+    let sent = engine.send_with_attachments(&id, body, text(input, "reply_to"), files).await?;
     // The message's own id changes once Discord assigns one, so follow it by its outbox id.
     let local = engine.query(move |s| s.message(&sent).ok().flatten().and_then(|m| m.local_id)).await;
     let status = match local {

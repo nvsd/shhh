@@ -16,6 +16,7 @@
 
 pub mod browser_sign_in;
 pub mod oauth;
+pub mod thread_tools;
 pub mod web_window;
 
 use std::collections::HashMap;
@@ -576,6 +577,12 @@ impl EngineHandle {
     /// doesn't have yet. The first send creates it there, and the thread moves to the
     /// network's id ([`Changes::moved`]).
     pub async fn start_conversation(&self, account: &AccountId, to: &[String]) -> Result<ThreadId> {
+        self.start_conversation_titled(account, to, None).await
+    }
+
+    /// [`start_conversation`](Self::start_conversation) with a title of its own (a new email's
+    /// subject) instead of the people's names.
+    pub async fn start_conversation_titled(&self, account: &AccountId, to: &[String], title: Option<&str>) -> Result<ThreadId> {
         let kind = match account.channel() {
             Some(Channel::Email) => shhh_core::ThreadKind::EmailThread,
             _ if to.len() > 1 => shhh_core::ThreadKind::Group,
@@ -585,7 +592,11 @@ impl EngineHandle {
             .iter()
             .map(|t| shhh_core::Participant { remote_id: t.clone(), name: t.clone(), handle: Some(t.clone()), ..Default::default() })
             .collect();
-        self.start(account, shhh_core::new_thread_id(), kind, &to.join(", "), people).await
+        let title = match title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => t.to_owned(),
+            None => to.join(", "),
+        };
+        self.start(account, shhh_core::new_thread_id(), kind, &title, people).await
     }
 
     /// The conversation for a server channel (`remote`, from [`shhh_core::Place`]), made
@@ -842,6 +853,17 @@ impl EngineHandle {
 
     pub async fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
         self.thread_write(thread, |s, t| s.mark_unread(t)).await
+    }
+
+    /// Does `action` to `thread` on its network ([`Connector::act`]). The store catches up when
+    /// the network echoes the change back.
+    pub async fn act(&self, thread: &ThreadId, action: &shhh_core::Action) -> Result<()> {
+        let (account, remote) = thread
+            .split()
+            .ok_or_else(|| EngineError::Store(StoreError::NotFound(thread.0.clone())))?;
+        let connector = self.connector(&account).ok_or(EngineError::Connector(ConnectorError::Transient("not connected".into())))?;
+        connector.act(remote, action).await?;
+        Ok(())
     }
 
     /// Deletes a message that failed to send (never one that went out).

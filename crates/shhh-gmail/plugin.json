@@ -3,64 +3,95 @@
   "id": "gmail",
   "name": "Gmail",
   "version": "0.1.0",
-  "description": "Read, search and reply to mail in any number of Gmail accounts.",
+  "description": "Read, search, send, reply, forward, label, archive and trash mail in any number of Gmail accounts.",
   "category": "communications",
   "publisher": "official",
   "stage": "preview",
   "runtime": { "kind": "builtin", "connector": "gmail" },
   "contributes": {
     "drawers": [{ "id": "inbox", "title": "Gmail" }],
-    "commands": [
-      { "id": "open", "title": "Open Gmail", "slash": "gmail", "opens": "inbox" }
-    ],
+    "commands": [{ "id": "open", "title": "Open Gmail", "slash": "gmail", "opens": "inbox" }],
     "tools": [
       {
         "name": "list_threads",
-        "description": "List Gmail threads in the inbox, newest first. Use it to check mail or find a thread by who it's from or what it's about.",
+        "description": "List Gmail threads, newest first: the inbox, or archived mail with archived true. Use it to check mail or find a thread by who it's from or what it's about.",
         "input": {
           "type": "object",
           "properties": {
             "unread_only": { "type": "boolean", "description": "Only threads with unread mail." },
             "text": { "type": "string", "description": "Words to match in subjects, people and message text." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many threads (default 10)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many threads (default 10)." },
+            "archived": { "type": "boolean", "description": "List archived threads instead of the inbox." }
           }
         }
       },
       {
         "name": "read_thread",
-        "description": "Read the newest messages in one Gmail thread.",
+        "description": "Read the newest messages in one Gmail thread, with its subject and people, each message's id, its attachments, and local_id when it failed to send.",
         "input": {
           "type": "object",
           "properties": {
             "thread": { "type": "string", "description": "The thread id from list_threads." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many of the newest messages (default 10)." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many of the newest messages (default 10)." },
+            "mark_read": { "type": "boolean", "description": "Also mark it read in Gmail (default false)." }
           },
           "required": ["thread"]
         }
       },
       {
+        "name": "search_mail",
+        "description": "Search every Gmail message for words or a phrase, archived mail included.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string", "description": "What to look for." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many matches (default 10)." }
+          },
+          "required": ["query"]
+        }
+      },
+      {
         "name": "reply",
-        "description": "Reply to everyone on a Gmail thread, in the thread, as plain text.",
+        "description": "Reply to everyone on a Gmail thread, in the thread, as plain text, with files if asked. Only send what the person asked to send.",
         "input": {
           "type": "object",
           "properties": {
             "thread": { "type": "string", "description": "The thread id from list_threads." },
-            "body": { "type": "string", "description": "The reply." }
+            "body": { "type": "string", "description": "The reply." },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Paths of files on the Mac to attach." }
           },
           "required": ["thread", "body"]
         }
       },
       {
         "name": "send_email",
-        "description": "Start a new email to one or more addresses, as plain text.",
+        "description": "Send a new email, as plain text, with a subject, Cc, Bcc and files if asked. Only send what the person asked to send.",
         "input": {
           "type": "object",
           "properties": {
             "to": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Email addresses." },
+            "subject": { "type": "string", "description": "The subject (default: the first line of the body)." },
             "body": { "type": "string", "description": "The message." },
+            "cc": { "type": "array", "items": { "type": "string" }, "description": "Addresses to copy." },
+            "bcc": { "type": "array", "items": { "type": "string" }, "description": "Addresses to blind-copy." },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Paths of files on the Mac to attach." },
             "from": { "type": "string", "description": "Which signed-in Gmail address to send from (default: the first one)." }
           },
           "required": ["to", "body"]
+        }
+      },
+      {
+        "name": "forward",
+        "description": "Forward a message from a Gmail thread, with its attachments, to new people. Only when the person asked to.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "message": { "type": "string", "description": "The message's id from read_thread (default: the newest)." },
+            "to": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Email addresses." },
+            "note": { "type": "string", "description": "A note above the forwarded message." }
+          },
+          "required": ["thread", "to"]
         }
       },
       {
@@ -68,10 +99,164 @@
         "description": "Mark a Gmail thread read, here and in Gmail.",
         "input": {
           "type": "object",
+          "properties": { "thread": { "type": "string", "description": "The thread id from list_threads." } },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "star",
+        "description": "Star a Gmail thread, or unstar it with starred false.",
+        "input": {
+          "type": "object",
           "properties": {
-            "thread": { "type": "string", "description": "The thread id from list_threads." }
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "starred": { "type": "boolean", "description": "False to unstar (default true)." }
           },
           "required": ["thread"]
+        }
+      },
+      {
+        "name": "trash",
+        "description": "Move a Gmail thread to the trash, or take it back out with trashed false. Only when the person asked to.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "trashed": { "type": "boolean", "description": "False to restore it (default true)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "spam",
+        "description": "Report a Gmail thread as spam, or say it isn't with spam false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "spam": { "type": "boolean", "description": "False to move it back to the inbox (default true)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "label",
+        "description": "Add or remove Gmail labels on a thread, by name. A label that doesn't exist yet is made.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "add": { "type": "array", "items": { "type": "string" }, "description": "Label names to add." },
+            "remove": { "type": "array", "items": { "type": "string" }, "description": "Label names to remove." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "mark_unread",
+        "description": "Mark a Gmail conversation unread (on Gmail too where it keeps unread state).",
+        "input": {
+          "type": "object",
+          "properties": { "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." } },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "archive",
+        "description": "Archive a Gmail conversation, or bring it back with archived false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "archived": { "type": "boolean", "description": "False to unarchive (default true)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "mute",
+        "description": "Mute a Gmail conversation, or unmute it with muted false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "muted": { "type": "boolean", "description": "False to unmute (default true)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "pin",
+        "description": "Pin a Gmail conversation to the top of the inbox, or unpin it with pinned false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "pinned": { "type": "boolean", "description": "False to unpin (default true)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "load_older",
+        "description": "Fetch older messages of a Gmail conversation from Gmail, before reading it again.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many (default 50)." }
+          },
+          "required": ["thread"]
+        }
+      },
+      {
+        "name": "save_draft",
+        "description": "Save (or clear, with empty text) the draft in a Gmail conversation without sending it.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "text": { "type": "string", "description": "The draft." }
+          },
+          "required": ["thread", "text"]
+        }
+      },
+      {
+        "name": "save_attachment",
+        "description": "Save a file or photo from a Gmail message to the Mac and answer with its path.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "message": { "type": "string", "description": "The message's id, from read_thread." },
+            "name": { "type": "string", "description": "The attachment's name (default: the message's first)." },
+            "folder": { "type": "string", "description": "Where to save it (default ~/Downloads)." }
+          },
+          "required": ["thread", "message"]
+        }
+      },
+      {
+        "name": "retry_send",
+        "description": "Send a Gmail message that failed again.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "local_id": { "type": "string", "description": "The failed message's local_id, from read_thread." }
+          },
+          "required": ["thread", "local_id"]
+        }
+      },
+      {
+        "name": "discard_send",
+        "description": "Throw away a Gmail message that failed to send.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "thread": { "type": "string", "description": "The thread id from list_threads or search_mail." },
+            "local_id": { "type": "string", "description": "The failed message's local_id, from read_thread." }
+          },
+          "required": ["thread", "local_id"]
         }
       }
     ],
@@ -79,7 +264,9 @@
       { "phrases": ["open gmail", "open my email"], "run": { "command": "open" } },
       { "phrases": ["check my email", "any new email", "read my email"], "run": { "tool": "list_threads" } },
       { "phrases": ["email {person} saying {message}", "send an email to {person}"], "run": { "tool": "send_email" } },
-      { "phrases": ["reply to {person}'s email saying {message}"], "run": { "tool": "reply" } }
+      { "phrases": ["reply to {person}'s email saying {message}"], "run": { "tool": "reply" } },
+      { "phrases": ["search my email for {query}", "find the email about {query}"], "run": { "tool": "search_mail" } },
+      { "phrases": ["archive that email", "archive the email from {person}"], "run": { "tool": "archive" } }
     ]
   }
 }

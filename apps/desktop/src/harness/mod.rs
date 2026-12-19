@@ -229,6 +229,8 @@ async fn api_key(engine: &EngineHandle, provider: Provider) -> Option<String> {
 
 /// A line for the Shhh drawer saying what a tool is doing.
 fn describe(tool: &str) -> String {
+    // A built-in plugin's tool reads like the app's own (`gmail__reply` is replying).
+    let tool = tool.rsplit_once("__").map_or(tool, |(_, t)| t);
     let what = match tool {
         "status" => "Checking your accounts",
         "inbox" | "salient" => "Looking through your inbox",
@@ -243,6 +245,25 @@ fn describe(tool: &str) -> String {
         "home_devices" => "Checking the house",
         "home_control" => "Controlling the house",
         "home_routines" | "home_run_routine" => "Running a routine",
+        "list_conversations" | "list_texts" | "list_threads" => "Looking through your inbox",
+        "read_conversation" | "read_texts" => "Reading a conversation",
+        "search_messages" | "search_texts" | "search_mail" => "Searching your messages",
+        "send_text" | "send_email" | "reply" | "forward" | "retry_send" => "Sending",
+        "mark_unread" => "Marking it unread",
+        "archive" => "Archiving",
+        "mute" => "Muting",
+        "pin" | "pin_thread" => "Pinning",
+        "load_older" => "Loading older messages",
+        "save_draft" => "Saving a draft",
+        "save_attachment" => "Saving the attachment",
+        "discard_send" => "Throwing away the failed message",
+        "react" => "Reacting",
+        "edit_message" => "Editing the message",
+        "delete_message" => "Deleting the message",
+        "star" => "Starring",
+        "trash" => "Moving it to the trash",
+        "spam" => "Reporting spam",
+        "label" => "Labelling",
         other => other,
     };
     format!("{what}…")

@@ -24,7 +24,7 @@ pub mod model;
 pub mod secrets;
 mod time;
 
-pub use connector::{Backfill, Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
+pub use connector::{Action, Backfill, Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
 pub use event::{Envelope, Event, MessageUpsert, Place, PlaceKind, ThreadUpsert};
 pub use inbox::{Filter, Inbox};
 pub use login::{Login, LoginInput, LoginStep, NewAccount};

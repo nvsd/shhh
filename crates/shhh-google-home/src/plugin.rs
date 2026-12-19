@@ -87,7 +87,7 @@ fn needs(action: &str) -> Option<&'static str> {
         "brightness" => "brightness",
         "color_temperature" => "color_temperature",
         "volume" | "mute" | "unmute" => "volume",
-        "lock" => "lock",
+        "lock" | "unlock" => "lock",
         "play" | "pause" | "stop" => "media",
         "thermostat" => "thermostat",
         _ => return None,
@@ -105,10 +105,15 @@ async fn control(client: &Client, input: &Value) -> Result<Value, String> {
         let names: Vec<&str> = chosen.iter().map(|d| d.name.as_str()).collect();
         return Err(format!("None of {} can do {action}.", names.join(", ")));
     }
+    // Opening a door is one named lock at a time, never a room's or every lock.
+    if action == "unlock" && able.len() != 1 {
+        let names: Vec<&str> = able.iter().map(|d| d.name.as_str()).collect();
+        return Err(format!("Unlock one lock at a time, by name: {}.", names.join(", ")));
+    }
     let mut done = Vec::new();
     let mut failed = Vec::new();
     for device in able {
-        let outcome = match change(client, device, action, value, input["mode"].as_str()).await {
+        let outcome = match change(client, device, action, value, input["mode"].as_str(), input["pin"].as_str()).await {
             Ok(change) => client.update(device, &change).await,
             Err(e) => Err(e),
         };
@@ -120,7 +125,14 @@ async fn control(client: &Client, input: &Value) -> Result<Value, String> {
     Ok(json!({ "done": done, "failed": failed }))
 }
 
-async fn change(client: &Client, device: &Device, action: &str, value: Option<f64>, mode: Option<&str>) -> Result<Change, String> {
+async fn change(
+    client: &Client,
+    device: &Device,
+    action: &str,
+    value: Option<f64>,
+    mode: Option<&str>,
+    pin: Option<&str>,
+) -> Result<Change, String> {
     let need_value = || value.ok_or_else(|| format!("{action} needs a value."));
     let one = |trait_name, field, v| Change { trait_name, fields: vec![(field, v)] };
     Ok(match action {
@@ -130,6 +142,15 @@ async fn change(client: &Client, device: &Device, action: &str, value: Option<f6
         "volume" => one("volume", "currentVolume", foyer::number(need_value()?.clamp(0.0, 100.0).round())),
         "mute" | "unmute" => one("volume", "isMuted", foyer::flag(action == "mute")),
         "lock" => one("lockUnlock", "isLocked", foyer::flag(true)),
+        // A lock with a PIN in Google Home answers a bare unlock with a challenge; the PIN goes
+        // beside it. Never kept or logged.
+        "unlock" => {
+            let mut fields = vec![("isLocked", foyer::flag(false))];
+            if let Some(pin) = pin.map(str::trim).filter(|p| !p.is_empty()) {
+                fields.push(("pin", foyer::text(pin)));
+            }
+            Change { trait_name: "lockUnlock", fields }
+        }
         "play" | "pause" | "stop" => {
             let state = match action {
                 "play" => "playing",

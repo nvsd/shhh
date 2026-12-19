@@ -3,16 +3,14 @@
   "id": "discord",
   "name": "Discord",
   "version": "0.1.0",
-  "description": "Read and send Discord DMs and group DMs.",
+  "description": "Read, search, send, react to, edit and delete Discord DMs and group DMs.",
   "category": "communications",
   "publisher": "official",
   "stage": "preview",
   "runtime": { "kind": "builtin", "connector": "discord" },
   "contributes": {
     "drawers": [{ "id": "inbox", "title": "Discord", "icon": "discord" }],
-    "commands": [
-      { "id": "open", "title": "Open Discord", "slash": "discord", "opens": "inbox" }
-    ],
+    "commands": [{ "id": "open", "title": "Open Discord", "slash": "discord", "opens": "inbox" }],
     "tools": [
       {
         "name": "list_conversations",
@@ -28,11 +26,14 @@
       },
       {
         "name": "read_conversation",
-        "description": "The latest messages in one Discord conversation, oldest first.",
+        "description": "The latest messages in one Discord conversation, oldest first, with each message's id, reactions, files, and local_id and status when it failed to send.",
         "input": {
           "type": "object",
           "properties": {
-            "conversation": { "type": "string", "description": "A conversation id from list_conversations, or the name of the person or group." },
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
             "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "At most this many messages (default 30)." },
             "mark_read": { "type": "boolean", "description": "Also mark it read on Discord (default false)." }
           },
@@ -40,24 +41,245 @@
         }
       },
       {
-        "name": "send_message",
-        "description": "Send a Discord message in an existing DM or group DM. Only send what the person asked to send.",
+        "name": "search_messages",
+        "description": "Search every Discord message for words or a phrase.",
         "input": {
           "type": "object",
           "properties": {
-            "conversation": { "type": "string", "description": "A conversation id from list_conversations, or the name of the person or group." },
-            "text": { "type": "string", "description": "The message, in Discord markdown." },
-            "reply_to": { "type": "string", "description": "The id of the message this replies to, from read_conversation." }
+            "query": { "type": "string", "description": "What to look for." },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "How many matches (default 10)." }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "name": "send_message",
+        "description": "Send a Discord message, with files if asked, in an existing DM or group DM. Only send what the person asked to send.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "text": { "type": "string", "description": "The message, in Discord markdown (may be empty when sending files)." },
+            "reply_to": { "type": "string", "description": "The id of the message this replies to, from read_conversation." },
+            "files": { "type": "array", "items": { "type": "string" }, "description": "Paths of files on the Mac to attach." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "mark_read",
+        "description": "Mark a Discord conversation read, here and on Discord.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "mark_unread",
+        "description": "Mark a Discord conversation unread (on Discord too where it keeps unread state).",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "archive",
+        "description": "Archive a Discord conversation, or bring it back with archived false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "archived": { "type": "boolean", "description": "False to unarchive (default true)." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "mute",
+        "description": "Mute a Discord conversation, or unmute it with muted false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "muted": { "type": "boolean", "description": "False to unmute (default true)." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "pin",
+        "description": "Pin a Discord conversation to the top of the inbox, or unpin it with pinned false.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "pinned": { "type": "boolean", "description": "False to unpin (default true)." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "load_older",
+        "description": "Fetch older messages of a Discord conversation from Discord, before reading it again.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many (default 50)." }
+          },
+          "required": ["conversation"]
+        }
+      },
+      {
+        "name": "save_draft",
+        "description": "Save (or clear, with empty text) the draft in a Discord conversation without sending it.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "text": { "type": "string", "description": "The draft." }
           },
           "required": ["conversation", "text"]
+        }
+      },
+      {
+        "name": "save_attachment",
+        "description": "Save a file or photo from a Discord message to the Mac and answer with its path.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "message": { "type": "string", "description": "The message's id, from read_conversation." },
+            "name": { "type": "string", "description": "The attachment's name (default: the message's first)." },
+            "folder": { "type": "string", "description": "Where to save it (default ~/Downloads)." }
+          },
+          "required": ["conversation", "message"]
+        }
+      },
+      {
+        "name": "retry_send",
+        "description": "Send a Discord message that failed again.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "local_id": { "type": "string", "description": "The failed message's local_id, from read_conversation." }
+          },
+          "required": ["conversation", "local_id"]
+        }
+      },
+      {
+        "name": "discard_send",
+        "description": "Throw away a Discord message that failed to send.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "local_id": { "type": "string", "description": "The failed message's local_id, from read_conversation." }
+          },
+          "required": ["conversation", "local_id"]
+        }
+      },
+      {
+        "name": "react",
+        "description": "React to a Discord message with an emoji, or take the reaction off with remove true. Only react when the person asked to.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "message": { "type": "string", "description": "The message's id, from read_conversation." },
+            "emoji": { "type": "string", "description": "The emoji, e.g. 👍." },
+            "remove": { "type": "boolean", "description": "Take the reaction off instead." }
+          },
+          "required": ["conversation", "message", "emoji"]
+        }
+      },
+      {
+        "name": "edit_message",
+        "description": "Change the text of one of the person's own Discord messages. Only when the person asked to.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "message": { "type": "string", "description": "The message's id, from read_conversation." },
+            "text": { "type": "string", "description": "The new text." }
+          },
+          "required": ["conversation", "message", "text"]
+        }
+      },
+      {
+        "name": "delete_message",
+        "description": "Delete one of the person's own Discord messages for everyone. Only when the person asked to.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "conversation": {
+              "type": "string",
+              "description": "A conversation id from list_conversations, or the name of the person or group."
+            },
+            "message": { "type": "string", "description": "The message's id, from read_conversation." }
+          },
+          "required": ["conversation", "message"]
         }
       }
     ],
     "voice": [
       { "phrases": ["open discord", "check my discord", "show me discord"], "run": { "command": "open" } },
-      { "phrases": ["what's new on discord", "any new discord messages", "who messaged me on discord"], "run": { "tool": "list_conversations" } },
+      {
+        "phrases": ["what's new on discord", "any new discord messages", "who messaged me on discord"],
+        "run": { "tool": "list_conversations" }
+      },
       { "phrases": ["read my discord messages from {person}", "what did {person} say on discord"], "run": { "tool": "read_conversation" } },
-      { "phrases": ["message {person} on discord", "tell {person} on discord {text}", "reply to {person} on discord"], "run": { "tool": "send_message" } }
+      {
+        "phrases": ["message {person} on discord", "tell {person} on discord {text}", "reply to {person} on discord"],
+        "run": { "tool": "send_message" }
+      },
+      { "phrases": ["search discord for {query}", "find the discord message about {query}"], "run": { "tool": "search_messages" } }
     ]
   }
 }

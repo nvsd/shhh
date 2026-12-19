@@ -261,8 +261,11 @@ impl Client {
             .flat_map(|r| list(at(r, 1)))
             .filter(|t| s(t, 0) == Some("deviceStatus"))
             .find_map(|t| field_str(at(t, 1), "challenge"));
-        if let Some(c) = challenge {
-            return Err(format!("{} asked for a confirmation Shhh doesn't give ({c}).", device.name));
+        match challenge.as_deref() {
+            Some("pinNeeded") => return Err(format!("{} needs its PIN: ask the person for it and send it as pin.", device.name)),
+            Some("pinIncorrect" | "challengeFailedPinNeeded") => return Err(format!("That PIN didn't open {}.", device.name)),
+            Some(c) => return Err(format!("{} asked for a confirmation Shhh doesn't give ({c}).", device.name)),
+            None => {}
         }
         Ok(parse_states(&reply).into_iter().find(|st| st.id == device.id))
     }

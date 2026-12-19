@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
 pub mod gateway;
 pub mod map;
 pub mod plugin;
@@ -818,6 +819,10 @@ impl Connector for DiscordConnector {
             sent_at: m["timestamp"].as_str().and_then(map::iso_time).unwrap_or_else(shhh_core::now_unix),
             remote_id: id,
         })
+    }
+
+    async fn act(&self, thread: &str, action: &shhh_core::Action) -> Result<(), ConnectorError> {
+        self.act_on(thread, action).await
     }
 
     async fn mark_read(&self, thread: &str, up_to: &str) -> Result<(), ConnectorError> {

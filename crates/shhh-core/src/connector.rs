@@ -95,6 +95,33 @@ pub struct SendReceipt {
     pub thread: Option<String>,
 }
 
+/// Something done to a thread or one of its messages on the network, other than sending or
+/// reading it. Each network does what it can and answers [`ConnectorError::Unsupported`] for
+/// the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Adds the person's reaction to a message (by remote id).
+    React { message: String, emoji: String },
+    /// Takes the person's reaction off a message.
+    Unreact { message: String, emoji: String },
+    /// Rewrites one of the person's own messages.
+    Edit { message: String, text: String },
+    /// Deletes one of the person's own messages, for everyone where the network allows it.
+    Delete { message: String },
+    /// Marks the whole thread unread.
+    MarkUnread,
+    /// Archives (true) or brings back (false) the thread.
+    Archive(bool),
+    Mute(bool),
+    Star(bool),
+    /// Moves the thread to the trash (true) or out of it (false).
+    Trash(bool),
+    /// Reports the thread as spam (true) or not spam (false).
+    Spam(bool),
+    /// Adds and removes labels (by name) on the thread.
+    Labels { add: Vec<String>, remove: Vec<String> },
+}
+
 /// A page of older messages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Backfill {
@@ -181,6 +208,11 @@ pub trait Connector: Send + Sync {
 
     /// The bytes of an attachment, by its `Part::Attachment::remote`.
     async fn fetch(&self, _remote: &str) -> Result<Vec<u8>, ConnectorError> {
+        Err(ConnectorError::Unsupported)
+    }
+
+    /// Does `action` to the remote thread `thread` on the network.
+    async fn act(&self, _thread: &str, _action: &Action) -> Result<(), ConnectorError> {
         Err(ConnectorError::Unsupported)
     }
 

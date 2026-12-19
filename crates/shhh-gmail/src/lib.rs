@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
 pub mod doc;
 pub mod html;
 pub mod mime;
@@ -734,7 +735,7 @@ impl Connector for GmailConnector {
             &self.name,
             last,
             &fallback,
-            if new { "" } else { &out.thread_title },
+            &out.thread_title,
             &out.body,
             &out.local_id,
             &files,
@@ -752,6 +753,10 @@ impl Connector for GmailConnector {
             remote_id: v["id"].as_str().map(str::to_owned),
             sent_at: shhh_core::now_unix(),
         })
+    }
+
+    async fn act(&self, thread: &str, action: &shhh_core::Action) -> Result<(), ConnectorError> {
+        self.act_on(thread, action).await
     }
 
     async fn mark_read(&self, thread: &str, _up_to: &str) -> Result<(), ConnectorError> {

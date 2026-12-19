@@ -151,6 +151,8 @@ func (h *helper) handle(req request) {
 		if err = json.Unmarshal(req.Params, &p); err == nil {
 			err = h.need().MarkRead(ctx, p.ConversationID, p.MessageID)
 		}
+	case "act":
+		err = h.act(ctx, req.Params)
 	case "backfill":
 		result, err = h.backfill(ctx, req.Params)
 	case "media":
@@ -602,6 +604,12 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 		ReplyTo        string `json:"reply_to"`
 		// Phone numbers for a conversation that doesn't exist yet (a new text from Shhh).
 		To []string `json:"to"`
+		// Local files to send with it, each its own message part.
+		Files []struct {
+			Path string `json:"path"`
+			Name string `json:"name"`
+			Mime string `json:"mime"`
+		} `json:"files"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
@@ -634,12 +642,27 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 			ConversationID: p.ConversationID,
 			ParticipantID:  conv.GetDefaultOutgoingID(),
 			TmpID2:         tmp,
-			MessageInfo: []*gmproto.MessageInfo{{
-				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: p.Text}},
-			}},
 		},
 		SIMPayload: conv.GetSimCard().GetSIMData().GetSIMPayload(),
 		TmpID:      tmp,
+	}
+	for _, f := range p.Files {
+		data, err := os.ReadFile(f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't read %s: %w", f.Name, err)
+		}
+		media, err := c.UploadMedia(ctx, data, f.Name, f.Mime)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't upload %s: %w", f.Name, err)
+		}
+		req.MessagePayload.MessageInfo = append(req.MessagePayload.MessageInfo, &gmproto.MessageInfo{
+			Data: &gmproto.MessageInfo_MediaContent{MediaContent: media},
+		})
+	}
+	if p.Text != "" || len(req.MessagePayload.MessageInfo) == 0 {
+		req.MessagePayload.MessageInfo = append(req.MessagePayload.MessageInfo, &gmproto.MessageInfo{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: p.Text}},
+		})
 	}
 	if p.ReplyTo != "" {
 		req.Reply = &gmproto.ReplyPayload{MessageID: p.ReplyTo}
@@ -652,6 +675,71 @@ func (h *helper) send(ctx context.Context, params json.RawMessage) (any, error) 
 		return nil, fmt.Errorf("Google Messages refused the send (%s)", resp.GetStatus().String())
 	}
 	return map[string]any{"tmp_id": tmp, "conversation_id": p.ConversationID}, nil
+}
+
+// act does something to a conversation or message other than sending: react, unreact,
+// delete a message, mute, unmute, mark unread.
+func (h *helper) act(ctx context.Context, params json.RawMessage) error {
+	var p struct {
+		ConversationID string `json:"conversation_id"`
+		Action         string `json:"action"`
+		MessageID      string `json:"message_id"`
+		Emoji          string `json:"emoji"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return err
+	}
+	c := h.need()
+	h.mu.Lock()
+	conv := h.convs[p.ConversationID]
+	h.mu.Unlock()
+	refused := errors.New("Google Messages on the phone refused it")
+	switch p.Action {
+	case "react", "unreact":
+		action := gmproto.SendReactionRequest_ADD
+		if p.Action == "unreact" {
+			action = gmproto.SendReactionRequest_REMOVE
+		}
+		resp, err := c.SendReaction(ctx, &gmproto.SendReactionRequest{
+			MessageID:    p.MessageID,
+			ReactionData: gmproto.MakeReactionData(p.Emoji),
+			Action:       action,
+			SIMPayload:   conv.GetSimCard().GetSIMData().GetSIMPayload(),
+		})
+		if err != nil {
+			return err
+		} else if !resp.GetSuccess() {
+			return refused
+		}
+	case "delete":
+		resp, err := c.DeleteMessage(ctx, p.MessageID)
+		if err != nil {
+			return err
+		} else if !resp.GetSuccess() {
+			return refused
+		}
+	case "mute", "unmute", "mark_unread":
+		status := map[string]gmproto.ConversationActionStatus{
+			"mute":        gmproto.ConversationActionStatus_MUTE_CONVERSATION,
+			"unmute":      gmproto.ConversationActionStatus_UNMUTE_CONVERSATION,
+			"mark_unread": gmproto.ConversationActionStatus_MARK_UNREAD,
+		}[p.Action]
+		resp, err := c.UpdateConversation(ctx, &gmproto.UpdateConversationRequest{
+			Action:         status,
+			ConversationID: p.ConversationID,
+			Data: &gmproto.UpdateConversationRequest_DeleteData{DeleteData: &gmproto.DeleteConversationData{
+				ConversationID: p.ConversationID,
+			}},
+		})
+		if err != nil {
+			return err
+		} else if !resp.GetSuccess() {
+			return refused
+		}
+	default:
+		return fmt.Errorf("unsupported: %s", p.Action)
+	}
+	return nil
 }
 
 // startConversation finds or creates the conversation with these numbers, and reports it

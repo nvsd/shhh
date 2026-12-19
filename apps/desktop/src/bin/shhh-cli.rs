@@ -13,9 +13,9 @@
 //! shhh-cli ask <question…> | draft <thread> [instruction…] | summarise <thread>
 //! shhh-cli chat <claude|openai|gemini> <text…>
 //! shhh-cli sandbox say <thread> <text…>
-//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (discord, gmail, google-messages)
+//! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (discord, gmail, google-messages, google-home)
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
-//! shhh-cli google-home [client.json|forget] save Google Home's OAuth client and sign in
+//! shhh-cli google-home [sign-out]          sign in to Google Home (or forget it)
 //! ```
 //!
 //! `--json` prints the raw result instead of text, for scripts.
@@ -39,8 +39,8 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   search <text> | ask <question> | draft <thread> [instruction] | summarise <thread>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
-  tool <plugin> <tool> [json]   run a built-in plugin's tool (discord, gmail, google-messages)
-  google-home [client.json|forget]  save Google Home's OAuth client (keychain) and sign in
+  tool <plugin> <tool> [json]   run a built-in plugin's tool (discord, gmail, google-messages, google-home)
+  google-home [sign-out]  sign in to Google Home in a window (or forget the sign-in)
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -85,10 +85,6 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     if cmd == "logs" {
         println!("{}", logs::tail(args.first().and_then(|n| n.parse().ok()).unwrap_or(60)));
         return Ok(());
-    }
-    if cmd == "google-home" {
-        let (secrets, _) = backend::secret_store();
-        return shhh_app::harness::home::setup(secrets.as_ref(), args.first().map(String::as_str)).await;
     }
     if cmd == "update" {
         let check_only = take_flag(&mut args, "--check");
@@ -208,6 +204,14 @@ async fn command(o: &Ops, cmd: &str, mut args: Vec<String>, json: bool) -> Resul
         }
         "summarise" | "summarize" => o.summarise(&arg(0, "thread")?, None).await?,
         "chat" => o.chat(&arg(0, "AI")?, &rest(1), Duration::from_secs(120)).await?,
+        "google-home" if args.first().map(String::as_str) == Some("sign-out") => {
+            shhh_google_home::sign_out(&o.engine).await?;
+            json!({"signed_out": true})
+        }
+        "google-home" => {
+            println!("Sign in to your Google account in the window that opens…");
+            json!({"devices": shhh_google_home::sign_in(&o.engine).await?})
+        }
         "tool" => tool(o, &arg(0, "plugin")?, &arg(1, "tool")?, args.get(2).map(String::as_str)).await?,
         "sandbox" if args.first().map(String::as_str) == Some("say") => o.sandbox_say(&arg(1, "thread")?, &rest(2), None).await?,
         _ => return Err(USAGE.into()),
@@ -231,6 +235,7 @@ async fn tool(o: &Ops, plugin: &str, name: &str, input: Option<&str>) -> Result<
             let out = shhh_discord::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?;
             return Ok(*out);
         }
+        "google-home" => return shhh_google_home::plugin::call(&o.engine, name, &input).await,
         "gmail" => shhh_gmail::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         "google-messages" => shhh_gm::plugin::call(&o.engine, name, &input).await.map_err(|e| e.to_string())?,
         _ => return Err(format!("no built-in plugin {plugin:?} has tools here")),
@@ -483,6 +488,8 @@ fn print_human(cmd: &str, out: &Value) {
             "pending" => println!("Still sending; it stays queued and goes out next time Shhh runs."),
             st => println!("Sent ({st})."),
         },
+        "google-home" if out["signed_out"] == true => println!("Forgot Google Home. To revoke the sign-in itself, sign out of your other sessions in your Google account."),
+        "google-home" => println!("Google Home is connected: {} devices. Voice tasks can control them now.", out["devices"]),
         "ask" => println!("{}", s(out, "answer")),
         "draft" => println!("{}", s(out, "draft")),
         "summarise" | "summarize" => println!("{}", s(out, "summary")),

@@ -5064,8 +5064,8 @@ dependencies = [
  "shhh-discord",
  "shhh-gm",
  "shhh-gmail",
+ "shhh-google-home",
  "shhh-index",
- "shhh-plugin",
  "shhh-store",
  "shhh-sync",
  "shhh-voice",
@@ -5163,6 +5163,21 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "shhh-google-home"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "shhh-core",
+ "shhh-plugin",
+ "shhh-sync",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

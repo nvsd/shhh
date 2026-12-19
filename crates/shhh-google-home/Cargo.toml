@@ -1,0 +1,17 @@
+[package]
+name = "shhh-google-home"
+description = "Google Home for Shhh: lights, plugs, locks, thermostats, speakers and routines through the API home.google.com uses, signed in with a Google master token."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shhh-core.workspace = true
+shhh-plugin.workspace = true
+shhh-sync.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

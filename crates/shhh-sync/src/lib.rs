@@ -541,6 +541,25 @@ impl EngineHandle {
             .map_err(EngineError::Secrets)
     }
 
+    /// Saves a secret that belongs to no account (a plugin's own sign-in, such as Google
+    /// Home's), under `key` in the same keychain. Never log it.
+    pub async fn save_secret(&self, key: &str, secret: Vec<u8>) -> Result<()> {
+        let secrets = self.inner.secrets.clone();
+        let key = key.to_owned();
+        blocking(move || secrets.put(&key, &secret))
+            .await
+            .map_err(EngineError::Secrets)
+    }
+
+    /// Forgets a secret saved with [`Self::save_secret`].
+    pub async fn forget_secret(&self, key: &str) -> Result<()> {
+        let secrets = self.inner.secrets.clone();
+        let key = key.to_owned();
+        blocking(move || secrets.delete(&key))
+            .await
+            .map_err(EngineError::Secrets)
+    }
+
     // ---- messages ------------------------------------------------------------------------
 
     /// Starts a thread that lives only here until its first message (a new AI chat).

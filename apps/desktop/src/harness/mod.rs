@@ -6,7 +6,7 @@
 //! Workers ([`Choice`]):
 //! - Agents over ACP ([`acp`]), on the person's own subscriptions, with Shhh's tools attached
 //!   as an MCP server: Antigravity (`agy`, the default when it's on the Mac), Claude Code,
-//!   Codex and OpenCode. Google Home's server joins it once it's set up ([`home`]).
+//!   Codex and OpenCode.
 //! - Models through [rig](https://rig.rs) ([`models`]): Claude, Gemini or OpenAI on an API key,
 //!   with Shhh's tools as rig tools and rig's agent runtime doing the tool loop. Fastest for
 //!   quick inbox questions.
@@ -18,7 +18,6 @@
 //! the call) aborts it, killing an agent's process.
 
 pub mod acp;
-pub mod home;
 pub mod models;
 
 use std::sync::Arc;
@@ -131,8 +130,8 @@ pub fn declaration() -> (&'static str, String, Value) {
     (
         DELEGATE,
         "Hand a task to a worker, which can search, read and summarise the user's messages on \
-         every account, draft replies, send them, and (agents only) work on code and files and \
-         control Google Home: lights, plugs, thermostats, speakers, automations. \
+         every account, draft replies, send them, control Google Home (lights, plugs, thermostats, \
+         speakers, routines), and (agents only) work on code and files. \
          Use it for real work the app's quick tools (look, show, open_message...) can't do. Describe the task fully in plain words, with \
          names and details the user gave. Workers: agy (Antigravity, on the user's Google \
          subscription), claude-code, codex and opencode (coding agents on the user's \
@@ -156,8 +155,8 @@ pub fn declaration() -> (&'static str, String, Value) {
 const BRIEF: &str = "You are a worker behind Shhh, a voice assistant on the user's Mac. A voice \
 model is talking with the user and handed you this task. Shhh's tools reach the user's messages \
 on every account (email, Google Messages, Discord, AI chats); use them for anything about \
-messages or people. If Google Home tools are attached, use them for lights, plugs, \
-thermostats, speakers and other devices in the house. Sending only works when the user confirmed it; otherwise answer with who \
+messages or people, and its home_ tools for Google Home: lights, plugs, thermostats, speakers \
+and routines. Sending only works when the user confirmed it; otherwise answer with who \
 it would go to and what it says, so the voice model can read it back. Finish with one to three \
 short sentences meant to be spoken: no lists, no markdown, no ids.";
 
@@ -178,8 +177,7 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
     tracing::info!(worker = choice.key(), "delegating a voice task");
     let run = async {
         if let Some(agent) = choice.agent() {
-            let extra = home::acp_server(&engine).await.into_iter().collect();
-            return acp::run(agent, task, extra, &progress).await;
+            return acp::run(agent, task, &progress).await;
         }
         let provider = choice.provider().ok_or("No such worker")?;
         let key = api_key(&engine, provider)
@@ -233,6 +231,9 @@ fn describe(tool: &str) -> String {
         "ai_ask" => "Asking about your messages",
         "ai_draft" => "Drafting a reply",
         "ai_summarise" => "Summarising",
+        "home_devices" => "Checking the house",
+        "home_control" => "Controlling the house",
+        "home_routines" | "home_run_routine" => "Running a routine",
         other => other,
     };
     format!("{what}…")

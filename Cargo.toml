@@ -14,6 +14,7 @@ members = [
     "crates/shhh-gmail",
     "crates/shhh-discord",
     "crates/shhh-gm",
+    "crates/shhh-google-home",
     "crates/shhh-ai",
     "crates/shhh-web",
     "crates/shhh-auth",
@@ -89,6 +90,7 @@ shhh-sync = { path = "crates/shhh-sync", default-features = false }
 shhh-gmail = { path = "crates/shhh-gmail" }
 shhh-discord = { path = "crates/shhh-discord" }
 shhh-gm = { path = "crates/shhh-gm" }
+shhh-google-home = { path = "crates/shhh-google-home" }
 shhh-ai = { path = "crates/shhh-ai" }
 shhh-auth = { path = "crates/shhh-auth" }
 async-trait = "0.1"

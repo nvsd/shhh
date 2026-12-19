@@ -71,16 +71,20 @@ fn tools() -> Vec<Value> {
         tool("ai_draft", "Drafts a reply in the person's voice and saves it as the thread's draft (doesn't send).", json!({"thread": thread, "instruction": {"type": "string"}, "provider": provider}), &["thread"]),
         tool("ai_summarise", "Summarises a thread.", json!({"thread": thread, "provider": provider}), &["thread"]),
         tool("ai_chat", "Starts a new chat with an AI account and returns its reply.", json!({"provider": provider, "text": {"type": "string"}}), &["provider", "text"]),
+        tool("google_home_sign_in", "Opens Google's sign-in on the Mac to connect Google Home (lights, plugs, thermostats, speakers, routines). Free; uses the private API home.google.com uses.", json!({}), &[]),
         tool("sandbox_say", "On the offline sandbox network, makes the other person in a thread send a message, as if it arrived from the network.", json!({"thread": thread, "text": {"type": "string"}, "from": {"type": "string"}}), &["thread", "text"]),
     ]
+    .into_iter()
+    .chain(shhh_google_home::plugin::tools().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
+    .collect()
 }
 
 /// The tools a voice conversation may call: reading, searching and sending, but not signing in
 /// or removing accounts. Each is `(name, description, parameters)`.
 pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
-    const VOICE: [&str; 11] = [
+    const VOICE: [&str; 15] = [
         "status", "inbox", "read_thread", "send_message", "search", "salient", "people", "mark_read",
-        "ai_ask", "ai_draft", "ai_summarise",
+        "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines", "home_run_routine",
     ];
     tools().into_iter().filter_map(|mut t| {
         let name = t["name"].as_str().filter(|n| VOICE.contains(n))?.to_owned();
@@ -138,6 +142,11 @@ impl Server {
             "ai_draft" => o.draft(need(a, "thread")?, s(a, "instruction"), s(a, "provider")).await,
             "ai_summarise" => o.summarise(need(a, "thread")?, s(a, "provider")).await,
             "ai_chat" => o.chat(need(a, "provider")?, need(a, "text")?, Duration::from_secs(120)).await,
+            "google_home_sign_in" => {
+                let devices = shhh_google_home::sign_in(&o.engine).await?;
+                Ok(json!({"signed_in": true, "devices": devices}))
+            }
+            n if n.starts_with("home_") => shhh_google_home::plugin::call(&o.engine, n, a).await,
             "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
             "sign_in_start" => {
                 let (channel, variant) = ops::network(need(a, "network")?)?;

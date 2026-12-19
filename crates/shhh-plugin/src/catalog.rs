@@ -5,43 +5,12 @@
 //! and Antigravity's own docs (<https://antigravity.google/docs/cli/acp>). Discord, Google
 //! Messages and Gmail are the Rust connectors already in this workspace (`shhh-discord`,
 //! `shhh-gm`, `shhh-gmail`). A connector that ships its own `plugin.json` is read from there
-//! ([`bundled`]), so the catalog and the connector share one manifest. Google Home is Google's
-//! own Home MCP server (<https://developers.home.google.com/mcp/home>), reached through
-//! `mcp-remote`, which does its OAuth sign-in.
+//! ([`bundled`]), so the catalog and the connector share one manifest. Google Home
+//! (`shhh-google-home`) is one too: the private API home.google.com uses, free, no Cloud project.
 
 use crate::contract::ContractVersion;
 use crate::contribute::{Command, Contributions, Drawer, Target, VoiceIntent};
 use crate::manifest::{Category, Manifest, PluginId, Publisher, Runtime, Stage};
-
-/// The Google Home plugin's id.
-pub const GOOGLE_HOME: &str = "google-home";
-/// Google's Home MCP server.
-pub const GOOGLE_HOME_MCP: &str = "https://home.googleapis.com/mcp";
-/// The environment variables `mcp-remote` reads the person's own Google OAuth client from. Shhh
-/// fills them from the keychain when it starts the server, so the client secret is never in
-/// an argument list or a file Shhh writes.
-pub const GOOGLE_HOME_CLIENT_ID_ENV: &str = "SHHH_GOOGLE_HOME_CLIENT_ID";
-pub const GOOGLE_HOME_CLIENT_SECRET_ENV: &str = "SHHH_GOOGLE_HOME_CLIENT_SECRET";
-
-/// `npx` arguments for Google Home, as Google documents them for `mcp-remote`: Streamable HTTP
-/// only, the sign-in callback on `http://127.0.0.1:8989/oauth/callback` (the redirect URI the
-/// OAuth client must list), and an offline grant so the refresh token outlives the session.
-const GOOGLE_HOME_ARGS: &[&str] = &[
-    "-y",
-    "mcp-remote",
-    GOOGLE_HOME_MCP,
-    "8989",
-    "--host",
-    "127.0.0.1",
-    "--transport",
-    "http-only",
-    "--authorize-param",
-    "access_type=offline",
-    "--authorize-param",
-    "prompt=consent",
-    "--static-oauth-client-info",
-    r#"{"client_id":"${SHHH_GOOGLE_HOME_CLIENT_ID}","client_secret":"${SHHH_GOOGLE_HOME_CLIENT_SECRET}"}"#,
-];
 
 /// Every official plugin, in the order the catalog shows them.
 pub fn official() -> Vec<Manifest> {
@@ -72,15 +41,7 @@ pub fn official() -> Vec<Manifest> {
             Contributions::default(),
         ),
         // Home
-        plugin(
-            GOOGLE_HOME,
-            "Google Home",
-            "Lights, plugs, locks, thermostats, speakers and automations in Google Home.",
-            Category::Home,
-            Stage::Preview,
-            mcp("npx", GOOGLE_HOME_ARGS),
-            Contributions::default(),
-        ),
+        bundled(include_str!("../../shhh-google-home/plugin.json")),
         // Communications
         bundled(include_str!("../../shhh-discord/plugin.json")),
         bundled(include_str!("../../shhh-gm/plugin.json")),

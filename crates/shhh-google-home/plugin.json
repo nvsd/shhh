@@ -1,0 +1,53 @@
+{
+  "contract": "1.1",
+  "id": "google-home",
+  "name": "Google Home",
+  "version": "0.1.0",
+  "description": "Lights, plugs, locks, thermostats, speakers and routines in Google Home.",
+  "category": "home",
+  "publisher": "official",
+  "stage": "preview",
+  "runtime": { "kind": "builtin", "connector": "google-home" },
+  "contributes": {
+    "tools": [
+      {
+        "name": "home_devices",
+        "description": "Every Google Home device with its room, type, what it can do and its state now (online, on, brightness, volume, lock, thermostat). Use it before controlling something you can't name exactly.",
+        "input": { "type": "object", "properties": {} }
+      },
+      {
+        "name": "home_control",
+        "description": "Control Google Home devices: one by name, a whole room, or every device of a type (\"all lights\" is type light). Actions: on, off, brightness (value 0-100), color_temperature (value in kelvin), volume (value 0-100), mute, unmute, lock, play, pause, stop, thermostat (value in °C and/or mode heat, cool, heatcool, eco or off). Unlocking is not offered.",
+        "input": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["on", "off", "brightness", "color_temperature", "volume", "mute", "unmute", "lock", "play", "pause", "stop", "thermostat"] },
+            "device": { "type": "string", "description": "The device's name, as home_devices gives it." },
+            "room": { "type": "string", "description": "A room, e.g. Kitchen." },
+            "type": { "type": "string", "description": "A device type, e.g. light, outlet, speaker, thermostat, lock." },
+            "value": { "type": "number", "description": "Brightness or volume 0-100, kelvin, or °C for a thermostat." },
+            "mode": { "type": "string", "description": "Thermostat mode: heat, cool, heatcool, eco or off." }
+          },
+          "required": ["action"]
+        }
+      },
+      {
+        "name": "home_routines",
+        "description": "The household's Google Home routines (automations), and whether each can be started on demand.",
+        "input": { "type": "object", "properties": {} }
+      },
+      {
+        "name": "home_run_routine",
+        "description": "Start a Google Home routine by name.",
+        "input": {
+          "type": "object",
+          "properties": { "name": { "type": "string", "description": "The routine's name, as home_routines gives it." } },
+          "required": ["name"]
+        }
+      }
+    ],
+    "voice": [
+      { "phrases": ["turn on the {device}", "turn off the {device}"], "run": { "tool": "home_control" } }
+    ]
+  }
+}

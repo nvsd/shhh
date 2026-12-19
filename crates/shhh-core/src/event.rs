@@ -24,6 +24,9 @@ pub struct ThreadUpsert {
     /// Which surface to label the thread with when it differs from the account's channel
     /// (Google Fi texts arrive through the Google Messages account).
     pub channel_hint: Option<crate::Channel>,
+    /// The project the thread belongs to, by the network's own id (a Claude Project's `chan_…`):
+    /// threads of one project show together, under it.
+    pub project: Option<String>,
 }
 
 /// A message, new or edited. Upserts by `remote_id`, or by `local_id` when the network echoes

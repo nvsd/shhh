@@ -262,6 +262,7 @@ pub mod connector {
             muted: None,
             last_activity: Some(t.last_activity()),
             channel_hint: None,
+            project: None,
         })];
         for m in &t.messages {
             events.push(Event::Message(MessageUpsert {

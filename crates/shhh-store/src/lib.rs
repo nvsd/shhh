@@ -543,7 +543,7 @@ impl Store {
                     t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                     t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
                     EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), '')
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project
              FROM threads t WHERE 1 = 1",
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -598,7 +598,7 @@ impl Store {
                         t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                         t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
                         EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), '')
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project
                  FROM threads t WHERE t.id = ?1",
                 params![id.0],
                 summary_from_row,
@@ -1102,6 +1102,7 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         draft: r.get(14)?,
         failed: r.get(15)?,
         sender: r.get(16)?,
+        project: r.get(17)?,
     })
 }
 
@@ -1278,9 +1279,9 @@ fn upsert_thread(tx: &Transaction<'_>, account: &AccountId, t: &ThreadUpsert) ->
     let channel = t.channel_hint.map_or_else(|| account_channel(tx, account), Ok)?;
     tx.execute(
         "INSERT INTO threads (id, account_id, remote_id, channel, kind, title, subtitle, unread,
-                              pinned, muted, last_activity)
+                              pinned, muted, last_activity, project)
          VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, ''), coalesce(?7, ''), coalesce(?8, 0),
-                 coalesce(?9, 0), coalesce(?10, 0), coalesce(?11, 0))
+                 coalesce(?9, 0), coalesce(?10, 0), coalesce(?11, 0), ?12)
          ON CONFLICT (id) DO UPDATE SET
              channel = ?4,
              kind = ?5,
@@ -1289,7 +1290,7 @@ fn upsert_thread(tx: &Transaction<'_>, account: &AccountId, t: &ThreadUpsert) ->
              unread = coalesce(?8, unread),
              pinned = coalesce(?9, pinned),
              muted = coalesce(?10, muted),
-             last_activity = max(last_activity, coalesce(?11, 0))",
+             last_activity = max(last_activity, coalesce(?11, 0)), project = coalesce(?12, project)",
         params![
             id.0,
             account.0,
@@ -1301,7 +1302,7 @@ fn upsert_thread(tx: &Transaction<'_>, account: &AccountId, t: &ThreadUpsert) ->
             t.unread,
             t.pinned,
             t.muted,
-            t.last_activity.map(|v| v as i64),
+            t.last_activity.map(|v| v as i64), t.project,
         ],
     )?;
     if !t.participants.is_empty() {

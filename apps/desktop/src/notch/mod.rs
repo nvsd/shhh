@@ -25,6 +25,7 @@ mod detail;
 mod feed;
 mod island;
 mod nav;
+mod project;
 mod sign_in;
 mod view;
 mod voice;
@@ -91,8 +92,78 @@ pub struct Agent {
     pub task: String,
     pub status: String,
     pub busy: bool,
-    /// The session's conversation: writing to it talks to the agent. Sample agents have none.
+    /// The session's conversation: writing to it talks to the agent. For a Claude Project,
+    /// its conversation with the coordinator, once Claude Projects is connected. Sample agents
+    /// have none.
     pub thread: Option<ThreadId>,
+    /// One session, or a Claude Project and its threads.
+    pub kind: AgentKind,
+}
+
+/// What a row of the agents drawer stands for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentKind {
+    /// One coding agent's session.
+    Session,
+    /// A Claude Project: its threads show inside it instead of as rows of their own.
+    Project(Box<Project>),
+}
+
+/// A Claude Project in the agents drawer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    /// The project's `chan_…` id.
+    pub key: Box<str>,
+    /// Newest first.
+    pub threads: Vec<ProjectThread>,
+}
+
+impl Project {
+    pub fn count(&self, state: ThreadState) -> usize {
+        self.threads.iter().filter(|t| t.state == state).count()
+    }
+}
+
+/// One of a project's threads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectThread {
+    pub title: String,
+    pub state: ThreadState,
+    /// How long ago it last did something ("4m").
+    pub age: String,
+    pub brand: Brand,
+    pub thread: ThreadId,
+}
+
+/// The groups a project's threads show in, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadState {
+    WaitingOnYou,
+    Working,
+    Idle,
+}
+
+impl ThreadState {
+    pub const ALL: [ThreadState; 3] = [ThreadState::WaitingOnYou, ThreadState::Working, ThreadState::Idle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThreadState::WaitingOnYou => "Waiting on you",
+            ThreadState::Working => "Working",
+            ThreadState::Idle => "Idle",
+        }
+    }
+}
+
+impl Agent {
+    /// How many sessions it has working: one for a busy session, each working thread of a
+    /// project.
+    pub fn working(&self) -> usize {
+        match &self.kind {
+            AgentKind::Session => usize::from(self.busy),
+            AgentKind::Project(p) => p.count(ThreadState::Working),
+        }
+    }
 }
 
 /// One line in the Shhh drawer.
@@ -427,7 +498,7 @@ impl Notch {
             Key::Escape if listing => {
                 self.close_menu();
             }
-            Key::Escape if self.open_panel().is_some() => self.close_detail(),
+            Key::Escape if self.open_panel().is_some() => self.back_out(tx),
             Key::Escape if self.to != To::Shhh => self.to = To::Shhh,
             Key::Escape if self.sign_in.secret_label().is_some() => self.cancel_sign_in(tx),
             Key::Escape => self.on(Event::Escape, tx),
@@ -587,6 +658,8 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("at-server", |s| *s = Notch::scene("at-server")),
             ("sign-in", |s| *s = Notch::scene("sign-in")),
             ("detail", |s| *s = Notch::scene("detail")),
+            ("project", |s| *s = Notch::scene("project")),
+            ("project-thread", |s| *s = Notch::scene("project-thread")),
         ],
         ..AppSpec::new("Shhh", STAGE, Notch::staged, view)
     }

@@ -313,6 +313,7 @@ fn bitemporal_people_stitching_and_draft_spans() {
                 muted: None,
                 last_activity: Some(100),
                 channel_hint: Some(Channel::Email),
+                project: None,
             }),
         },
         Envelope {
@@ -333,6 +334,7 @@ fn bitemporal_people_stitching_and_draft_spans() {
                 muted: None,
                 last_activity: Some(200),
                 channel_hint: Some(Channel::GoogleFi),
+                project: None,
             }),
         },
     ])

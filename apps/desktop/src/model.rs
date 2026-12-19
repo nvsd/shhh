@@ -34,6 +34,9 @@ pub struct Convo {
     pub private: bool,
     /// A coding agent's session (Claude Code, Codex): what it is doing now.
     pub agent: Option<Activity>,
+    /// The Claude Project it belongs to (`chan_…`): a thread of it, or the project's own
+    /// conversation with its coordinator.
+    pub claude_project: Option<String>,
 }
 
 impl Convo {
@@ -84,6 +87,9 @@ impl From<ThreadSummary> for Convo {
         let group = matches!(s.kind, ThreadKind::Group | ThreadKind::Channel);
         let agent = (s.channel == Channel::Ai && shhh_ai::agents::Agent::from_key(s.account.who()).is_some())
             .then(|| Activity::from_subtitle(&s.subtitle).unwrap_or(Activity::Idle));
+        let claude_project = s.project.or_else(|| {
+            (s.account.who().split(':').next() == Some(shhh_ai::claude_projects::ACCOUNT_WHO)).then(|| s.remote_id.clone())
+        });
         Convo {
             id: s.id,
             account: s.account,
@@ -104,6 +110,7 @@ impl From<ThreadSummary> for Convo {
             failed: s.failed,
             private: false,
             agent,
+            claude_project,
         }
     }
 }
@@ -797,6 +804,7 @@ impl Convo {
             failed: false,
             private: false,
             agent: None,
+            claude_project: None,
         }
     }
 }

@@ -96,6 +96,7 @@ impl C<'_> {
             failed: false,
             private: false,
             agent: self.agent,
+            claude_project: None,
         }
     }
 }

@@ -158,4 +158,8 @@ CREATE TABLE places (
     PRIMARY KEY (account_id, remote_id)
 );
 "#,
+    // 6: the project a thread belongs to (a Claude Project's threads, wherever they run).
+    r#"
+ALTER TABLE threads ADD COLUMN project TEXT;
+"#,
 ];

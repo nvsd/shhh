@@ -261,7 +261,7 @@ fn waveform(color: Color, label: &'static str) -> El {
 }
 
 fn agents_glance(s: &Notch) -> El {
-    let busy = s.agents.iter().filter(|a| a.busy).count();
+    let busy: usize = s.agents.iter().map(super::Agent::working).sum();
     row()
         .gap(6.0)
         .center_y()
@@ -333,6 +333,7 @@ fn bad() -> Color {
 fn composer(s: &Notch) -> El {
     let placeholder = match (&s.to, s.sign_in.secret_label()) {
         (_, Some(label)) => label.to_owned(),
+        (To::Shhh, None) if s.project_without_coordinator() => "Connect Claude Projects to talk to the coordinator".to_owned(),
         (To::Shhh, None) => "Ask anything, / for commands, @ for people and places".to_owned(),
         (To::Person { name, .. }, None) => format!("Reply to {name}"),
         (To::New { name, go: crate::directory::Go::Agent(_) }, None) => format!("Give {name} a task"),

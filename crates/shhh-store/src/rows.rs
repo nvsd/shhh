@@ -78,6 +78,8 @@ pub struct ThreadSummary {
     pub failed: bool,
     /// Who wrote the newest message that isn't mine ("" when none).
     pub sender: String,
+    /// The project it belongs to, by the network's id ([`shhh_core::event::ThreadUpsert::project`]).
+    pub project: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

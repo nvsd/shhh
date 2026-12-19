@@ -18,6 +18,7 @@ pub mod antigravity_remote;
 pub mod claude_projects;
 pub mod gemini_web;
 pub mod layer;
+pub mod prompt;
 pub mod providers;
 pub mod web_chats;
 

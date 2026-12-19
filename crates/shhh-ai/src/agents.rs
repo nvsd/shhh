@@ -160,6 +160,9 @@ impl Activity {
     }
 }
 
+pub use crate::prompt::{Origin, UNKNOWN_PROJECT, spoken};
+use crate::prompt::{decode_entities, project_name_in, project_origin};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
@@ -192,6 +195,10 @@ pub struct Session {
     shown: Option<(String, String)>,
     /// Tool calls (and their results) read from the current line, in order.
     tools: Vec<Entry>,
+    /// Who started the session.
+    pub origin: Origin,
+    /// The Claude Project named in the session's system prompt, when it has one.
+    pub project_name: Option<Box<str>>,
 }
 
 impl Session {
@@ -213,6 +220,11 @@ impl Session {
             start += i + 1;
             self.lines += 1;
             let line = line.trim();
+            if agent == Agent::ClaudeCode
+                && let Some(name) = project_name_in(line)
+            {
+                self.project_name = Some(name);
+            }
             // Some writers put a record number before the JSON; read from the first brace.
             let Some(v) = serde_json::from_str::<Value>(line)
                 .ok()
@@ -265,6 +277,8 @@ impl Session {
         self.branch = probe.branch;
         self.title = probe.title;
         self.first_prompt = probe.first_prompt;
+        self.origin = probe.origin;
+        self.project_name = probe.project_name;
         let from = len - TAIL_BYTES;
         let bytes = read_from(path, from);
         let skip = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
@@ -317,6 +331,11 @@ impl Session {
                 }
                 let text = content_text(&v["message"]["content"], &["text"]);
                 let text = text.trim();
+                if !matches!(self.origin, Origin::Project(Some(_)))
+                    && let Some(origin) = project_origin(text)
+                {
+                    self.origin = origin;
+                }
                 if text.is_empty() || is_injected(text) {
                     return None;
                 }
@@ -604,6 +623,9 @@ impl Session {
 
     pub fn subtitle(&self, activity: Activity) -> String {
         let mut parts = Vec::new();
+        if let Origin::Project(_) = self.origin {
+            parts.push(self.project_name.as_deref().unwrap_or("Claude project").to_owned());
+        }
         if let Some(dir) = self.cwd.as_deref().and_then(|c| Path::new(c).file_name()).and_then(|f| f.to_str()) {
             parts.push(dir.to_owned());
         }
@@ -784,156 +806,6 @@ fn content_text(content: &Value, kinds: &[&str]) -> String {
             .join("\n\n"),
         _ => String::new(),
     }
-}
-
-/// What a person actually said in a prompt that arrived wrapped in markup. Sessions started by
-/// another program (a wake with `<message …>` inside, a relay with `<note>`) carry the words in
-/// those elements; anything else wrapped in tags is reduced to its text. Plain prompts come back
-/// unchanged.
-pub fn spoken(text: &str) -> String {
-    let decoded = unwrap_harness(&decode_entities(text));
-    let text = decoded.trim();
-    if !text.starts_with('<') {
-        return text.to_owned();
-    }
-    let mut said: Vec<String> = Vec::new();
-    for tag in ["message", "cited", "note"] {
-        let open = format!("<{tag}");
-        let close = format!("</{tag}>");
-        let mut rest = text;
-        while let Some(i) = rest.find(&open) {
-            let after = &rest[i + open.len()..];
-            // `<messages>` or `<notes>` are other elements.
-            if !after.starts_with(['>', ' ', '\n', '\t']) {
-                rest = after;
-                continue;
-            }
-            let Some(gt) = after.find('>') else { break };
-            let body = &after[gt + 1..];
-            let Some(end) = body.find(&close) else { break };
-            let t = strip_tags(&body[..end]);
-            if !t.is_empty() {
-                said.push(t);
-            }
-            rest = &body[end + close.len()..];
-        }
-        if !said.is_empty() {
-            break;
-        }
-    }
-    if said.is_empty() {
-        strip_tags(text)
-    } else {
-        said.join("\n\n")
-    }
-}
-
-/// HTML entities decoded, also when encoded more than once (`&amp;amp;#34;`).
-fn decode_entities(text: &str) -> String {
-    let mut s = text.to_owned();
-    for _ in 0..4 {
-        if !s.contains('&') {
-            break;
-        }
-        let mut out = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(i) = rest.find('&') {
-            out.push_str(&rest[..i]);
-            let tail = &rest[i..];
-            let end = tail[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '#').map(|e| e + 1);
-            let decoded = end.filter(|e| tail[*e..].starts_with(';')).and_then(|e| {
-                let name = &tail[1..e];
-                let c = match name {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    _ => name.strip_prefix('#').and_then(|n| match n.strip_prefix(['x', 'X']) {
-                        Some(h) => u32::from_str_radix(h, 16).ok(),
-                        None => n.parse().ok(),
-                    })
-                    .and_then(char::from_u32),
-                };
-                c.map(|c| (c, e + 1))
-            });
-            match decoded {
-                Some((c, len)) => {
-                    out.push(c);
-                    rest = &tail[len..];
-                }
-                None => {
-                    out.push('&');
-                    rest = &tail[1..];
-                }
-            }
-        }
-        out.push_str(rest);
-        if out == s {
-            break;
-        }
-        s = out;
-    }
-    s
-}
-
-/// A prompt without the lines a harness put in front of what the person asked:
-/// `[Local: work on my computer in "/Users/…"]`, `Local session (from a project …)`.
-fn unwrap_harness(text: &str) -> String {
-    let mut rest = text.trim_start();
-    loop {
-        if rest.starts_with("[Local:") {
-            match rest.find(']') {
-                Some(e) => rest = rest[e + 1..].trim_start(),
-                None => return String::new(),
-            }
-        } else if rest.starts_with("Local session (from a project") {
-            rest = match rest.find('\n') {
-                Some(e) => rest[e + 1..].trim_start(),
-                None => "",
-            };
-        } else {
-            return rest.to_owned();
-        }
-    }
-}
-
-/// Text with every `<…>` tag and `<system-reminder>` block removed and common entities decoded.
-fn strip_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find('<') {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        if tail.starts_with("<system-reminder>") {
-            match tail.find("</system-reminder>") {
-                Some(e) => rest = &tail[e + "</system-reminder>".len()..],
-                None => rest = "",
-            }
-            continue;
-        }
-        match tail.find('>') {
-            Some(e) => {
-                out.push(' ');
-                rest = &tail[e + 1..];
-            }
-            None => {
-                out.push_str(tail);
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    let out = out
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    let lines: Vec<&str> = out.lines().map(str::trim).collect();
-    lines.join("\n").split("\n\n\n").collect::<Vec<_>>().join("\n\n").trim().to_owned()
 }
 
 /// Text the agent or its harness put in the user's turn, not something the person typed.
@@ -1217,6 +1089,7 @@ impl AgentConnector {
                             is_me: false,
                         }],
                         last_activity: Some(s.last_at.max(1)),
+                        project: s.origin.project_key().map(str::to_owned),
                         ..Default::default()
                     }));
                     s.shown = Some(shown);

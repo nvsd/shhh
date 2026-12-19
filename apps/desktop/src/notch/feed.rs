@@ -7,7 +7,7 @@ use rune::Waker;
 use shhh_core::model::AccountState;
 use shhh_core::{AccountId, Channel, LoginStep, ThreadId};
 
-use super::{Agent, Alert, CHAT_CAP, Row, Said, To};
+use super::{Agent, AgentKind, Alert, CHAT_CAP, Project, ProjectThread, Row, Said, ThreadState, To};
 use crate::directory::Go;
 use crate::live::{Bridge, Cmd, Update};
 use crate::model::{Activity, AccountView, Convo, Msg};
@@ -355,23 +355,115 @@ fn inbox(convos: &[Convo]) -> Vec<Row> {
     .collect()
 }
 
-/// Coding agents' sessions (Claude Code, Codex), newest first.
+/// The most threads one project keeps.
+const PROJECT_THREADS: usize = 40;
+
+/// Coding agents' sessions (Claude Code, Codex) and Claude Projects, newest first. A project's
+/// threads that ran on this Mac show inside the project, with its coordinator, instead of as
+/// rows of their own.
 fn agents(convos: &[Convo]) -> Vec<Agent> {
-    newest_first(convos, |c| c.agent.is_some())
-        .into_iter()
-        .filter_map(|c| {
-            let activity = c.agent?;
-            let task = c.subtitle.strip_suffix(activity.label()).map_or(c.subtitle.as_str(), |t| t.trim_end_matches(" · "));
-            Some(Agent {
+    let now = shhh_core::now_unix();
+    // Each project's coordinator conversation and threads, in first-seen order.
+    let mut projects: Vec<(&str, Option<&Convo>, Vec<&Convo>)> = Vec::new();
+    let mut sessions: Vec<(u64, Agent)> = Vec::new();
+    for c in convos.iter().filter(|c| !c.archived) {
+        if let Some(key) = c.claude_project.as_deref() {
+            let i = match projects.iter().position(|(k, ..)| *k == key) {
+                Some(i) => i,
+                None => {
+                    projects.push((key, None, Vec::new()));
+                    projects.len() - 1
+                }
+            };
+            if c.agent.is_some() {
+                projects[i].2.push(c);
+            } else {
+                projects[i].1 = Some(c);
+            }
+            continue;
+        }
+        let Some(activity) = c.agent else { continue };
+        let task = c.subtitle.strip_suffix(activity.label()).map_or(c.subtitle.as_str(), |t| t.trim_end_matches(" · "));
+        sessions.push((
+            c.last_activity,
+            Agent {
                 brand: c.brand(),
                 name: c.title.clone(),
                 task: task.to_owned(),
                 status: status(activity).to_owned(),
                 busy: activity == Activity::Working,
                 thread: Some(c.id.clone()),
-            })
-        })
-        .collect()
+                kind: AgentKind::Session,
+            },
+        ));
+    }
+    for (key, coordinator, mut threads) in projects {
+        threads.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+        threads.truncate(PROJECT_THREADS);
+        let last = threads.iter().chain(coordinator.iter()).map(|c| c.last_activity).max().unwrap_or(0);
+        // The coordinator's conversation names the project; a thread's subtitle starts with it.
+        let name = coordinator
+            .map(|c| c.title.clone())
+            .or_else(|| threads.iter().find_map(|c| c.subtitle.split(" · ").next().filter(|n| !n.is_empty()).map(str::to_owned)))
+            .unwrap_or_else(|| "Claude project".to_owned());
+        let project = Project {
+            key: key.into(),
+            threads: threads
+                .iter()
+                .map(|c| ProjectThread {
+                    title: c.title.clone(),
+                    state: match c.agent {
+                        Some(Activity::Waiting) => ThreadState::WaitingOnYou,
+                        Some(Activity::Working) => ThreadState::Working,
+                        _ => ThreadState::Idle,
+                    },
+                    age: crate::ui::time::age(c.last_activity, now),
+                    brand: c.brand(),
+                    thread: c.id.clone(),
+                })
+                .collect(),
+        };
+        let working = project.count(ThreadState::Working);
+        let waiting = project.count(ThreadState::WaitingOnYou);
+        let status = if waiting > 0 {
+            "Waiting for you"
+        } else if working > 0 {
+            "Working"
+        } else {
+            "Idle"
+        };
+        sessions.push((
+            last,
+            Agent {
+                brand: crate::ui::icons::Brand::of(Channel::Ai, "ai:claude-projects"),
+                name,
+                task: project_summary(&project),
+                status: status.to_owned(),
+                busy: working > 0,
+                thread: coordinator.map(|c| c.id.clone()),
+                kind: AgentKind::Project(Box::new(project)),
+            },
+        ));
+    }
+    sessions.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    sessions.truncate(KEEP);
+    sessions.into_iter().map(|(_, a)| a).collect()
+}
+
+/// A project's line under its name: "Claude project · 2 waiting on you · 3 working".
+pub(super) fn project_summary(p: &Project) -> String {
+    let mut parts = vec!["Claude project".to_owned()];
+    for (state, word) in [(ThreadState::WaitingOnYou, "waiting on you"), (ThreadState::Working, "working")] {
+        let n = p.count(state);
+        if n > 0 {
+            parts.push(format!("{n} {word}"));
+        }
+    }
+    if parts.len() == 1 {
+        let n = p.threads.len();
+        parts.push(if n == 1 { "1 thread".to_owned() } else { format!("{n} threads") });
+    }
+    parts.join(" · ")
 }
 
 fn status(activity: Activity) -> &'static str {

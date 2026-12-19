@@ -131,7 +131,8 @@ pub fn declaration() -> (&'static str, String, Value) {
         DELEGATE,
         "Hand a task to a worker, which can search, read and summarise the user's messages on \
          every account, draft replies, send them, control Google Home (lights, plugs, thermostats, \
-         speakers, routines), and (agents only) work on code and files. \
+         speakers, routines), and (coding agents) do any coding: write, fix, review or explain code, \
+         run builds, tests and git in a project folder. \
          Use it for real work the app's quick tools (look, show, open_message...) can't do. Describe the task fully in plain words, with \
          names and details the user gave. Workers: agy (Antigravity, on the user's Google \
          subscription), claude-code, codex and opencode (coding agents on the user's \
@@ -157,7 +158,8 @@ const BRIEF: &str = "You are a worker behind Shhh, a voice assistant on the user
 model is talking with the user and handed you this task. Shhh's tools reach the user's messages \
 on every account (email, Google Messages, Discord, AI chats); use them for anything about \
 messages or people, and its home_ tools for Google Home: lights, plugs, thermostats, speakers \
-and routines. Sending only works when the user confirmed it; otherwise answer with who \
+and routines. Coding agents run in the user's project folder: do coding tasks there as you \
+always would (read and change files, run builds, tests and git), then say what you did. Sending only works when the user confirmed it; otherwise answer with who \
 it would go to and what it says, so the voice model can read it back. Finish with one to three \
 short sentences meant to be spoken: no lists, no markdown, no ids.";
 

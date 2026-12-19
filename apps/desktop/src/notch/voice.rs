@@ -28,8 +28,12 @@ hide (the panel and its inbox, agents and chat drawers), open_message, set_voice
 set_answerer, set_folder (where coding agents work), hold, write (into the composer), stop_work and hang_up. Use them yourself, at \
 once, whenever the user asks to see, open, switch or control something. Tools named \
 plugin__tool come from the user's plugins; call them directly for quick actions they cover. For real work (reading \
-whole conversations, finding things, people, replies, summaries, sending) call delegate with \
-the whole task in plain words, say briefly that you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
+whole conversations, finding things, people, replies, summaries, sending, and any coding: writing, fixing, \
+reviewing or explaining code, running builds and tests, git, working on a project's files) call delegate with \
+the whole task in plain words, say briefly that you're on it, then tell the user what it found. You can always help \
+with code this way: never say you can't, and don't ask the user to explain what coding is. For coding, the work \
+happens in a project folder: if look shows the coding folder is the home folder and the user didn't name a \
+project, ask which one (such as ~/Projects/shhh) and pass it as folder. Answer briefly and conversationally, never with \
 lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
 and what it says, and only after the user says yes delegate the send with confirmed_send set \
 and the recipient and exact words in the task. If the user names who should do it (agy, \
@@ -129,6 +133,7 @@ impl Notch {
     }
 
     pub(super) fn hangup(&mut self, tx: &mut Tx) {
+        tracing::info!("hanging up the live conversation");
         self.end_line();
         let out = self.talk.voice.hangup();
         self.absorb(out, tx);
@@ -265,6 +270,8 @@ impl Notch {
     }
 
     fn run_call(&mut self, id: String, call: Call, args: Value, tx: &mut Tx) {
+        // Which tool only: its arguments can hold message text.
+        tracing::info!(?call, "voice tool call");
         if let Call::App { name } = &call
             && let Some(answer) = self.control(name, &args, tx)
         {

@@ -2,12 +2,11 @@
 //! conversation, where the composer replies to it. Back (or Esc) returns to the list, and
 //! Ctrl+N / Ctrl+P step to the next or previous row's panel.
 
-use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use shhh_core::ThreadId;
 
 use super::view::{BLACK, BODY, INK, META, TITLE, hover, ink2, ink3, well};
 use super::{CHAT_CAP, Drawer, Island, MAX_ROWS, Notch, OPEN_W, ROW, Said, Source, To};
-use crate::ui::icons::Brand;
 
 /// The panel's header, above the conversation.
 pub const HEAD: f32 = 32.0;
@@ -20,19 +19,19 @@ pub enum Panel {
     /// Its rows.
     List,
     /// One row opened up: the `index`th row of `drawer`.
-    Detail { drawer: Drawer, index: usize, title: String, brand: Brand, thread: Option<ThreadId>, lines: Vec<Said> },
+    Detail { drawer: Drawer, index: usize, title: String, thread: Option<ThreadId>, lines: Vec<Said> },
 }
 
 impl Notch {
     /// Open the `index`th message (inbox) or session (agents) in its own panel.
     pub(super) fn open_detail(&mut self, drawer: Drawer, index: usize, tx: &mut Tx) {
-        let (title, brand, thread, first) = match drawer {
+        let (title, thread, first) = match drawer {
             Drawer::Inbox => match self.inbox.get(index) {
-                Some(r) => (r.title.clone(), r.brand, r.thread.clone(), r.body.clone()),
+                Some(r) => (r.title.clone(), r.thread.clone(), r.body.clone()),
                 None => return,
             },
             Drawer::Agents => match self.agents.get(index) {
-                Some(a) => (a.name.clone(), a.brand, a.thread.clone(), format!("{} · {}", a.task, a.status)),
+                Some(a) => (a.name.clone(), a.thread.clone(), format!("{} · {}", a.task, a.status)),
                 None => return,
             },
             Drawer::Chat => return,
@@ -42,7 +41,7 @@ impl Notch {
         }
         self.to = To::Person { name: title.clone(), thread: thread.clone() };
         let lines = vec![Said { mine: false, text: first }];
-        self.panel = Panel::Detail { drawer, index, title, brand, thread, lines };
+        self.panel = Panel::Detail { drawer, index, title, thread, lines };
         self.row = if drawer == Drawer::Inbox { self.alerts.len() + index } else { index };
         self.show(drawer, tx);
         tx.focus("input", false);
@@ -104,7 +103,7 @@ impl Notch {
 }
 
 pub fn view(s: &Notch) -> El {
-    let Some(Panel::Detail { title, brand, lines, drawer, .. }) = s.open_panel() else { return el().key("detail") };
+    let Some(Panel::Detail { title, lines, drawer, .. }) = s.open_panel() else { return el().key("detail") };
     let back_to = if *drawer == Drawer::Agents { "Agents" } else { "Inbox" };
     let back = row()
         .key("detail-back")
@@ -129,7 +128,6 @@ pub fn view(s: &Notch) -> El {
         .gap(10.0)
         .center_y()
         .child(back)
-        .child(icon(brand.mark(), 16.0))
         .child(text(title.clone()).font(TITLE).color(INK).truncate().shrink())
         .child(spacer())
         .child(text("esc to go back").font(META).color(ink3()));

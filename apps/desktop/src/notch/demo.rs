@@ -73,7 +73,6 @@ impl Notch {
                     drawer: Drawer::Inbox,
                     index: 0,
                     title: "Priya".into(),
-                    brand: s.inbox[0].brand,
                     thread: None,
                     lines: vec![
                         Said { mine: false, text: "Are you coming to the cabin?".into() },

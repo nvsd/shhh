@@ -123,8 +123,8 @@ pub fn card(s: &Notch, ink: Color, ink2: Color, well: Color) -> El {
     let SignIn::Active { who, step } = &s.sign_in else { return el().key("sign-in") };
     let (title, body, extra) = match step {
         Step::Starting => (format!("Connecting {who}…"), String::new(), None),
-        Step::Browser => (format!("Finish signing in to {who} in your browser"), "Shhh picks it up when you're done.".into(), None),
-        Step::Web => (format!("Signing in to {who}"), "Finish in the page that opened. Shhh picks it up when you're done.".into(), None),
+        Step::Browser => (format!("Finish signing in to {who} in your browser"), "It connects on its own when you're done.".into(), None),
+        Step::Web => (format!("Signing in to {who}"), "Finish in the page that opened. It connects on its own when you're done.".into(), None),
         Step::Qr { data, hint } => (format!("Scan to connect {who}"), hint.clone(), Some(qr(data, ink))),
         Step::Confirming { name } => (format!("Scanned by {name}"), "Confirm on your phone.".into(), None),
         Step::Emoji { emoji } => (

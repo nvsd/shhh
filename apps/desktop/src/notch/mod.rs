@@ -403,7 +403,7 @@ impl Notch {
     /// Connect an account, or sign one in again.
     fn start_sign_in(&mut self, spec: &'static ConnectorSpec, tx: &mut Tx) {
         match &self.source {
-            Source::Demo { .. } => self.note(false, format!("Connecting {} needs your real accounts: run Shhh without --demo.", spec.name)),
+            Source::Demo { .. } => self.note(false, format!("Connecting {} needs your real accounts: run without --demo.", spec.name)),
             Source::Live(feed) => {
                 feed.cmd(crate::live::Cmd::Login(spec.channel, spec.variant));
                 let fx = sign_in::advance(&mut self.sign_in, sign_in::Event::Start { who: spec.waiting_who });
@@ -453,7 +453,7 @@ impl Notch {
             Some(spec) => self.start_sign_in(spec, tx),
             None => {
                 let name = alert.name.clone();
-                self.note(false, format!("Signing {name} in again needs your real accounts: run Shhh without --demo."));
+                self.note(false, format!("Signing {name} in again needs your real accounts: run without --demo."));
                 self.show(Drawer::Chat, tx);
             }
         }

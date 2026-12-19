@@ -19,7 +19,7 @@ use crate::live::Cmd;
 use crate::talk::VoiceAuth;
 
 /// How the conversation's model is asked to behave.
-const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of the user's Mac. \
+const PERSONA: &str = "You are a voice assistant living in the notch of the user's Mac. \
 It reads the user's messages from every account (email, Google Messages, Discord, AI chats). \
 Answer briefly and conversationally, the way people talk, never with lists or markdown. \
 Use the tools to look things up instead of guessing. Before you send a message for the user, \
@@ -107,7 +107,7 @@ impl Notch {
     pub(super) fn converse(&mut self, tx: &mut Tx) {
         match &self.source {
             Source::Demo { .. } => {
-                self.note(false, "Talking needs your real accounts: run Shhh without --demo.".into());
+                self.note(false, "Talking needs your real accounts: run without --demo.".into());
                 self.on(Event::VoiceEnded, tx);
             }
             Source::Live(feed) => {

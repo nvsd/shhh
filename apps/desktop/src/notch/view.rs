@@ -6,11 +6,9 @@ use rune::{
     Align, Color, Cursor, Curve, Cx, Easing, El, KeyEvent, LoopSpec, Shadow, Tx, col, el, icon, oklch, oklcha,
     row, spacer, text, text_input,
 };
-use shhh_core::Channel;
 
 use super::sign_in::{self, SignIn};
 use super::{detail, BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
-use crate::ui::icons::Brand;
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
 const GROW: Curve = Curve::tween(0.38, Easing::cubic(0.32, 1.25, 0.5, 1.0));
@@ -170,7 +168,7 @@ fn island(s: &Notch) -> El {
     let mut shape = col()
         .key("island")
         .role("group")
-        .label("Shhh")
+        .label("Notch")
         .pin(Some((s.canvas_w - w) / 2.0), Some(0.0), None, None)
         .w(w)
         .h(h)
@@ -196,20 +194,17 @@ fn wings(s: &Notch) -> El {
     let (nw, nh) = s.notch;
     let (left, right) = match s.island {
         Island::Rest => (el(), el()),
-        Island::Peek { .. } => (mark(ink2()), count(s.alerts.len() + s.inbox.len())),
-        Island::Arrival { .. } => (mark(INK), text("now").font(META).color(ink3())),
+        Island::Peek { .. } => (el(), count(s.alerts.len() + s.inbox.len())),
+        Island::Arrival { .. } => (el(), text("now").font(META).color(ink3())),
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
             waveform(live(), "Listening"),
         ),
         Island::Talking => (
             el().size(10.0, 10.0).radius(5.0).fill(talk()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
-            waveform(talk(), "Talking with Shhh"),
+            waveform(talk(), "Talking"),
         ),
-        Island::Open { .. } => (
-            row().gap(6.0).center_y().child(mark(INK)).child(text("Shhh").font(TITLE).color(INK)),
-            agents_glance(s),
-        ),
+        Island::Open { .. } => (el(), agents_glance(s)),
     };
     let visible = !matches!(s.island, Island::Rest);
     row()
@@ -226,9 +221,6 @@ fn wings(s: &Notch) -> El {
         .child(row().key("wing-right").grow(1.0).shrink().center_y().child(spacer()).child(right))
 }
 
-fn mark(color: Color) -> El {
-    icon(Brand::of(Channel::Ai, "").mark_mono(), 16.0).color(color)
-}
 
 fn count(n: usize) -> El {
     row()
@@ -312,13 +304,13 @@ fn arrival(s: &Notch) -> El {
         .px(14.0)
         .opacity(1.0)
         .opacity_motion(FADE_IN)
-        .child(line("arrival".into(), icon(r.brand.mark(), 16.0), &r.title, &r.body, el()))
+        .child(line("arrival".into(), &r.title, &r.body, el()))
 }
 
 fn composer(s: &Notch) -> El {
     let placeholder = match (&s.to, s.sign_in.secret_label()) {
         (_, Some(label)) => label.to_owned(),
-        (To::Shhh, None) => "Ask Shhh, type / for commands or @ for people".to_owned(),
+        (To::Shhh, None) => "Ask anything, type / for commands or @ for people".to_owned(),
         (To::Person { name, .. }, None) => format!("Reply to {name}"),
     };
     let input = text_input(&s.input, INPUT)
@@ -338,7 +330,7 @@ fn composer(s: &Notch) -> El {
     let mic = el()
         .key("mic")
         .role("button")
-        .label("Talk to Shhh")
+        .label("Dictate")
         .size(32.0, 32.0)
         .radius(16.0)
         .center()
@@ -399,7 +391,7 @@ fn tabs(s: &Notch, open: Option<Drawer>) -> El {
         .center_y()
         .child(tab("tab-inbox", format!("Inbox {}", s.inbox.len()), Drawer::Inbox))
         .child(tab("tab-agents", format!("Agents {}", s.agents.len()), Drawer::Agents))
-        .child(tab("tab-chat", "Shhh".into(), Drawer::Chat))
+        .child(tab("tab-chat", "Chat".into(), Drawer::Chat))
         .child(spacer())
         .child(text("esc to fold").font(META).color(ink3()))
 }
@@ -414,7 +406,8 @@ pub(super) fn scrolling_list(key: &'static str, rows: usize) -> El {
     if rows > MAX_ROWS { list.h(MAX_ROWS as f32 * ROW + 8.0).scroll(rune::ScrollSpec::default()) } else { list }
 }
 
-fn line(key: String, lead: El, title: &str, body: &str, meta: El) -> El {
+/// A drawer row: title and one line under it, with `meta` at the end. No decorative icons.
+fn line(key: String, title: &str, body: &str, meta: El) -> El {
     row()
         .key(key)
         .w_full()
@@ -424,7 +417,6 @@ fn line(key: String, lead: El, title: &str, body: &str, meta: El) -> El {
         .center_y()
         .radius(14.0)
         .hover_fill(hover())
-        .child(el().size(32.0, 32.0).radius(16.0).center().fill(well()).child(lead))
         .child(
             col()
                 .grow(1.0)
@@ -453,7 +445,7 @@ fn inbox(s: &Notch) -> El {
             .center()
             .fill(live())
             .child(text("Sign in again").font(META).color(INK));
-        let item = line(format!("alert-{i}"), icon(a.brand.mark(), 16.0), &a.name, &a.why, fix)
+        let item = line(format!("alert-{i}"), &a.name, &a.why, fix)
             .role("button")
             .label(format!("Sign {} in again", a.name))
             .cursor(Cursor::Pointer)
@@ -465,7 +457,6 @@ fn inbox(s: &Notch) -> El {
         let on = s.to.is_reply_to(r) || s.highlighted(Drawer::Inbox, s.alerts.len() + i);
         let item = line(
             format!("inbox-{i}"),
-            icon(r.brand.mark(), 16.0),
             &r.title,
             &r.body,
             text(r.time.clone()).font(META).color(ink3()),
@@ -488,7 +479,6 @@ fn agents(s: &Notch) -> El {
         let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
         let item = line(
             format!("agent-{i}"),
-            icon(a.brand.mark_mono(), 16.0).color(INK),
             &a.name,
             &a.task,
             row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2())),
@@ -511,7 +501,7 @@ fn chat(s: &Notch) -> El {
         UNDER_SIGN_IN
     };
     if s.chat.is_empty() && s.sign_in == SignIn::Idle {
-        return empty(list, if s.can_listen() { "Type or tap the mic. Shhh answers here." } else { "Type and Shhh answers here." });
+        return empty(list, if s.can_listen() { "Type or tap the mic. Answers show up here." } else { "Type a question. Answers show up here." });
     }
     let start = s.chat.len().saturating_sub(shown);
     for (i, said) in s.chat.iter().enumerate().skip(start) {

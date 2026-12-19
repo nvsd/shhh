@@ -1,7 +1,7 @@
 //! What the composer can do besides send: `/` commands and `@` people, listed under it while
 //! you type, and the commands themselves.
 
-use rune::{Cursor, El, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Tx, col, row, text};
 use shhh_core::{Channel, ThreadId};
 
 use super::view::{BODY, INK, META, TITLE, hover, ink2, ink3, scrolling_list, well};
@@ -39,7 +39,6 @@ pub enum Pick {
 pub struct Opt {
     pub label: String,
     pub sub: String,
-    pub brand: Option<Brand>,
     pub pick: Pick,
 }
 
@@ -78,20 +77,20 @@ impl Notch {
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
-                let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk with Shhh out loud (Gemini Live)") };
+                let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk out loud (Gemini Live)") };
                 let mut all = vec![
-                    (talk.0.to_owned(), talk.1.to_owned(), None, Command::Talk),
-                    (hold.0.to_owned(), hold.1.to_owned(), None, Command::Hold),
-                    ("Catch up".into(), "Shhh sums up what you haven't read".into(), None, Command::CatchUp),
-                    ("Draft a reply".into(), "Shhh writes it, you send it".into(), None, Command::Draft),
-                    ("New message".into(), "Pick who it goes to".into(), None, Command::New),
+                    (talk.0.to_owned(), talk.1.to_owned(), Command::Talk),
+                    (hold.0.to_owned(), hold.1.to_owned(), Command::Hold),
+                    ("Catch up".into(), "Sum up what you haven't read".into(), Command::CatchUp),
+                    ("Draft a reply".into(), "AI writes it, you send it".into(), Command::Draft),
+                    ("New message".into(), "Pick who it goes to".into(), Command::New),
                 ];
                 for spec in connectors::prompt_specs() {
-                    all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Some(spec.brand), Command::Connect(spec)));
+                    all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Command::Connect(spec)));
                 }
                 all.into_iter()
                     .filter(|(label, ..)| q.is_empty() || label.to_lowercase().contains(&q))
-                    .map(|(label, sub, brand, cmd)| Opt { label, sub, brand, pick: Pick::Run(cmd) })
+                    .map(|(label, sub, cmd)| Opt { label, sub, pick: Pick::Run(cmd) })
                     .collect()
             }
             Menu::At(q) => {
@@ -99,7 +98,7 @@ impl Notch {
                 self.people
                     .iter()
                     .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.sub.to_lowercase().contains(&q))
-                    .map(|p| Opt { label: p.name.clone(), sub: p.sub.clone(), brand: Some(p.brand), pick: Pick::To(p.clone()) })
+                    .map(|p| Opt { label: p.name.clone(), sub: p.sub.clone(), pick: Pick::To(p.clone()) })
                     .collect()
             }
         }
@@ -199,10 +198,6 @@ pub fn list(s: &Notch) -> El {
     }
     let sel = s.sel % opts.len();
     for (i, opt) in opts.iter().enumerate() {
-        let lead = match opt.brand {
-            Some(brand) => icon(brand.mark(), 16.0),
-            None => icon(Brand::of(Channel::Ai, "").mark_mono(), 16.0).color(INK),
-        };
         let item = row()
             .key(format!("opt-{i}"))
             .role("option")
@@ -215,7 +210,6 @@ pub fn list(s: &Notch) -> El {
             .radius(14.0)
             .hover_fill(hover())
             .cursor(Cursor::Pointer)
-            .child(el().size(32.0, 32.0).radius(16.0).center().fill(well()).child(lead))
             .child(
                 col()
                     .grow(1.0)

@@ -21,6 +21,8 @@ pub enum Command {
     Voice(usize),
     /// Answer typed questions with this one of the feed's AI accounts.
     Ask(usize),
+    /// Make the path after `/folder` the coding agents' working folder (or say what it is).
+    Folder,
     /// Drop the browser out of the notch, going where `/browse` is followed by.
     Browse,
     BrowserSize(crate::browser::Size),
@@ -70,6 +72,15 @@ impl Notch {
                 .into_iter()
                 .map(|(label, sub, cmd)| Opt { label, sub, brand: None, pick: Pick::Run(cmd) })
                 .collect(),
+            Menu::Slash(q) if q.starts_with("folder") => {
+                let path = q["folder".len()..].trim();
+                let (label, sub) = if path.is_empty() {
+                    (format!("Folder: {}", crate::choices::folder().display()), "Coding agents work here. Type a path after /folder to change it.".to_owned())
+                } else {
+                    (format!("Work in {path}"), "Coding agents work in this folder from now on".to_owned())
+                };
+                vec![Opt { label, sub, brand: None, pick: Pick::Run(Command::Folder) }]
+            }
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
@@ -125,6 +136,11 @@ impl Notch {
                 let to = super::web::typed(&self.input.text).map(str::to_owned);
                 self.input.replace_text("");
                 self.browse(to, tx);
+            }
+            Pick::Run(Command::Folder) => {
+                let path = self.input.text.trim_start_matches('/').get("folder".len()..).unwrap_or_default().trim().to_owned();
+                self.input.replace_text("");
+                self.pick_folder(&path, tx);
             }
             Pick::Run(cmd) => {
                 self.input.replace_text("");
@@ -199,6 +215,7 @@ impl Notch {
             Command::Connect(spec) => self.start_sign_in(spec, tx),
             Command::Voice(i) => self.pick_voice(i, tx),
             Command::Ask(i) => self.pick_ask(i, tx),
+            Command::Folder => self.pick_folder("", tx),
             Command::Browse => self.browse(None, tx),
             Command::BrowserSize(size) => self.browser_size(size, tx),
             Command::CloseBrowser => self.close_browser(tx),
@@ -241,6 +258,19 @@ impl Notch {
             Source::Demo { .. } => None,
         };
         format!("Ask: {}", who.as_deref().unwrap_or("none"))
+    }
+
+    /// `/folder <path>`: where coding agents work. With no path, says where that is now.
+    fn pick_folder(&mut self, path: &str, tx: &mut Tx) {
+        let note = match path {
+            "" => format!("Coding agents work in {}.", crate::choices::folder().display()),
+            path => match crate::choices::set_folder(path) {
+                Ok(folder) => format!("Coding agents work in {} now.", folder.display()),
+                Err(why) => why,
+            },
+        };
+        self.note(false, note);
+        self.show(super::Drawer::Chat, tx);
     }
 
     fn pick_voice(&mut self, i: usize, tx: &mut Tx) {

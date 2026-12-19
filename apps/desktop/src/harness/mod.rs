@@ -144,6 +144,7 @@ pub fn declaration() -> (&'static str, String, Value) {
                 "task": { "type": "string", "description": "What to do, in full." },
                 "worker": { "type": "string", "enum": workers, "description": "Who does it; leave out for the default." },
                 "hard": { "type": "boolean", "description": "True for tasks that need careful reasoning over many messages." },
+                "folder": { "type": "string", "description": "Coding agents only: the folder to work in (absolute or ~/...). It becomes the working folder from now on. Leave out to use the current one (look shows it)." },
                 "confirmed_send": { "type": "boolean", "description": "True only when the user said yes to sending this exact message to this recipient." },
             },
             "required": ["task"],
@@ -179,7 +180,13 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
     crate::plugins::warm().await;
     let run = async {
         if let Some(agent) = choice.agent() {
-            return acp::run(agent, task, &progress).await;
+            // This run's folder, else the one picked in the app ([`crate::choices`]).
+            let folder = match args["folder"].as_str() {
+                Some(f) => crate::choices::set_folder(f)?,
+                None => crate::choices::folder(),
+            };
+            progress(format!("{} is working in {}", agent.name(), folder.display()));
+            return acp::run(agent, task, &folder, &progress).await;
         }
         let provider = choice.provider().ok_or("No such worker")?;
         let key = api_key(&engine, provider)

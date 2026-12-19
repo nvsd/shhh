@@ -24,6 +24,9 @@ pub struct Choices {
     /// The AI account that answers typed questions; `None` is the first one connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Box<str>>,
+    /// The folder coding agents work in; `None` is the home folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Box<str>>,
 }
 
 fn path() -> PathBuf {
@@ -55,4 +58,33 @@ pub fn save(choices: &Choices) {
 pub fn voice() -> (&'static str, &'static str, &'static str) {
     let picked = load().voice;
     VOICE_MODELS.into_iter().find(|(m, ..)| picked.as_deref() == Some(*m)).unwrap_or(VOICE_MODELS[0])
+}
+
+/// The folder coding agents work in: the one picked, while it still exists, else home.
+pub fn folder() -> PathBuf {
+    let picked = load().folder.map(|f| PathBuf::from(&*f)).filter(|f| f.is_dir());
+    picked.unwrap_or_else(home)
+}
+
+/// Makes `path` (absolute, `~/…`, or relative to the current folder) the agents' folder.
+/// Returns the folder, or why it can't be.
+pub fn set_folder(path: &str) -> Result<PathBuf, String> {
+    let path = path.trim();
+    let wanted = match path.strip_prefix('~') {
+        Some(rest) => home().join(rest.trim_start_matches('/')),
+        None if path.is_empty() => home(),
+        None => folder().join(path),
+    };
+    let found = wanted.canonicalize().map_err(|_| format!("There's no folder at {}.", wanted.display()))?;
+    if !found.is_dir() {
+        return Err(format!("{} isn't a folder.", found.display()));
+    }
+    let mut choices = load();
+    choices.folder = Some(found.to_string_lossy().into());
+    save(&choices);
+    Ok(found)
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }

@@ -77,15 +77,14 @@ struct Process {
     lines: Lines<BufReader<ChildStdout>>,
 }
 
-/// Does `task` with `agent` and returns what it answered.
-pub async fn run(agent: Agent, task: &str, progress: &super::Progress) -> Result<String, String> {
+/// Does `task` with `agent` in `folder` and returns what it answered.
+pub async fn run(agent: Agent, task: &str, folder: &std::path::Path, progress: &super::Progress) -> Result<String, String> {
     let name = agent.name();
-    let mut child = command(agent).spawn().map_err(|e| format!("Couldn't start {name}: {e}"))?;
+    let mut child = command(agent).current_dir(folder).spawn().map_err(|e| format!("Couldn't start {name}: {e}"))?;
     let stdin = child.stdin.take().ok_or("The agent has no input")?;
     let stdout = child.stdout.take().ok_or("The agent has no output")?;
     let mut p = Process { _child: child, stdin, lines: BufReader::new(stdout).lines() };
     let p = &mut p;
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let mut phase = Phase::Initializing;
     let mut answer = String::new();
     send(p, name, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -139,7 +138,7 @@ pub async fn run(agent: Agent, task: &str, progress: &super::Progress) -> Result
             Phase::Initializing => {
                 phase = Phase::Opening;
                 send(p, name, json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
-                    "cwd": home, "mcpServers": mcp_servers(),
+                    "cwd": folder, "mcpServers": mcp_servers(),
                 }}))
                 .await?;
             }

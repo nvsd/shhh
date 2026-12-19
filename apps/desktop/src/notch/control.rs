@@ -19,6 +19,7 @@ pub fn declarations() -> Vec<(&'static str, &'static str, Value)> {
         ("open_message", "Open a waiting message from the inbox, by its number from look, so the user can read and reply to it.", json!({ "type": "object", "properties": { "number": { "type": "integer" } }, "required": ["number"] })),
         ("set_voice_model", "Choose the voice model for the next conversation.", json!({ "type": "object", "properties": { "model": { "type": "string", "enum": ["duplex-1", "4-live"] } }, "required": ["model"] })),
         ("set_answerer", "Choose which AI account answers what the user types to Shhh (a name from look).", json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] })),
+        ("set_folder", "Set the folder coding agents (agy, Claude Code, Codex, OpenCode) work in, such as ~/Projects/shhh. look shows the current one.", json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] })),
         ("hold", "Hold new messages quietly in the inbox (on), or let them drop down again (off).", json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] })),
         ("write", "Put text in the composer for the user to edit or send themselves. Sends nothing.", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] })),
         ("stop_work", "Stop every task handed to the worker that is still running.", none.clone()),
@@ -54,6 +55,10 @@ impl Notch {
                 json!({ "ok": true, "voice_model": name, "takes_effect": "next conversation" })
             }
             "set_answerer" => self.set_answerer(args["name"].as_str().unwrap_or_default()),
+            "set_folder" => match crate::choices::set_folder(args["path"].as_str().unwrap_or_default()) {
+                Ok(folder) => json!({ "ok": true, "folder": folder.display().to_string() }),
+                Err(why) => json!({ "error": why }),
+            },
             "hold" => {
                 self.hold = if args["on"].as_bool() == Some(true) { Hold::Holding } else { Hold::Off };
                 json!({ "ok": true, "holding": self.hold == Hold::Holding })
@@ -104,6 +109,7 @@ impl Notch {
             "answers_typed_questions": answering,
             "can_answer": answerers,
             "holding_new_messages": self.hold == Hold::Holding,
+            "coding_agents_folder": crate::choices::folder().display().to_string(),
         })
     }
 

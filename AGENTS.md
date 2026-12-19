@@ -14,7 +14,7 @@ for the crates. All commands run from the repository root.
     Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
     it. With nothing typed, the composer's round button starts talking instead of sending.
   - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
-    open_message, set_voice_model, set_answerer, hold, write, stop_work, hang_up), run on
+    open_message, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
     the island and answered at once. `notch/island.rs` is the island's state machine.
   - `src/harness`: the harness behind voice. Real work goes through the live model's
     `delegate` tool, which hands it to a worker it may name: a coding agent over ACP
@@ -22,6 +22,8 @@ for the crates. All commands run from the repository root.
     given the app's tools through `shhh-cli mcp`) or a model through
     [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the
     keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.
+    Coding agents work in the folder picked with `/folder <path>` (or `set_folder`, or
+    delegate's `folder`), kept in `choices.json`; home until one is picked.
     Sends are blocked until the user confirms.
   - `src/plugins`: the plugin host. Every `mcp` and `script` plugin that is on (official ones
     not planned, plus `<data folder>/plugins/<id>` and `$SHHH_PLUGINS_DIR`) registers its

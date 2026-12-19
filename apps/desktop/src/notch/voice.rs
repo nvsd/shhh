@@ -140,7 +140,8 @@ impl Notch {
             Ok(auth) => auth,
             Err(why) => {
                 self.talk.line = Line::Idle;
-                self.note(false, why);
+                tracing::warn!(%why, "can't start talking");
+                crate::problems::report(why);
                 self.on(Event::VoiceEnded, tx);
                 return;
             }
@@ -184,12 +185,17 @@ impl Notch {
     /// own (an error, the server hanging up). Returns whether anything changed.
     pub(super) fn poll_voice(&mut self, tx: &mut Tx) -> bool {
         let out = self.talk.voice.poll();
-        let changed = !out.is_empty();
+        let mut changed = !out.is_empty();
         self.absorb(out, tx);
+        // Green and moving only once the conversation is connected and the mic feeds it.
+        if self.island == Island::Connecting && matches!(self.talk.voice.state(), State::Conversing { .. }) {
+            self.on(Event::VoiceReady, tx);
+            changed = true;
+        }
         let idle = matches!(self.talk.voice.state(), State::Idle { .. });
         let live = matches!(self.source, Source::Live(_));
         let waiting = matches!(self.talk.line, Line::Fetching);
-        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Talking) {
+        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Connecting | Island::Talking) {
             self.end_line();
             self.on(Event::VoiceEnded, tx);
             return true;
@@ -212,7 +218,11 @@ impl Notch {
                 Output::Transcript { user, text } => self.transcript(user, &text),
                 Output::Run { call_id, call, args } => self.run_call(call_id, call, args),
                 Output::CancelRuns(ids) => self.cancel_runs(ids),
-                Output::Error(why) => self.note(false, why),
+                // The notch shows it, and it stays in the Chat drawer.
+                Output::Error(why) => {
+                    tracing::warn!(%why, "voice stopped");
+                    crate::problems::report(why);
+                }
             }
         }
     }

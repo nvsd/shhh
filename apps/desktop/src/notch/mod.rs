@@ -107,7 +107,9 @@ pub enum Island {
     Open { drawer: Option<Drawer>, pointer: Pointer },
     /// A pill around the camera with a live waveform: Shhh is taking down what you say.
     Listening,
-    /// The same pill in another colour: a spoken conversation with Shhh.
+    /// The pill, quiet and grey: a conversation is connecting and can't hear you yet.
+    Connecting,
+    /// The same pill in another colour: a spoken conversation with Shhh, connected and hearing.
     Talking,
     /// Dropped down to show the newest message, since `at` (seconds on the app clock).
     Arrival { at: f64 },
@@ -124,6 +126,8 @@ pub enum Event {
     Mic,
     /// `/talk`: start a conversation.
     Talk,
+    /// The conversation connected: it hears you now.
+    VoiceReady,
     /// Dictation or the conversation stopped on its own (an error, the other side hung up).
     VoiceEnded,
     Pick(Drawer),
@@ -175,8 +179,9 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         }
         (Rest | Peek { .. } | Arrival { .. } | Open { .. }, Event::Talk) => {
             fx.push(Effect::Converse);
-            Talking
+            Connecting
         }
+        (Connecting, Event::VoiceReady) => Talking,
         (Rest | Peek { .. } | Arrival { .. }, Event::Arrive { now }) => {
             fx.push(Effect::WakeAfter(ARRIVAL_SHOW));
             Arrival { at: now }
@@ -233,12 +238,12 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
             fx.push(Effect::CancelListen);
             Rest
         }
-        (Talking, Event::Mic | Event::Press | Event::Escape) => {
+        (Connecting | Talking, Event::Mic | Event::Press | Event::Escape) => {
             fx.push(Effect::Hangup);
             fx.push(Effect::FocusInput);
             Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
         }
-        (Listening | Talking, Event::VoiceEnded) => Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside },
+        (Listening | Connecting | Talking, Event::VoiceEnded) => Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside },
         (same, _) => same,
     };
     *island = next;

@@ -64,7 +64,7 @@ fn island_size(s: &Notch) -> (f32, f32) {
     match s.island {
         Island::Rest => (nw, nh),
         Island::Peek { .. } => (nw + 2.0 * PEEK_WING, nh),
-        Island::Listening | Island::Talking => (nw + 2.0 * LISTEN_WING, nh + 4.0),
+        Island::Listening | Island::Connecting | Island::Talking => (nw + 2.0 * LISTEN_WING, nh + 4.0),
         Island::Arrival { .. } | Island::Problem { .. } => (ARRIVAL_W, nh + ROW + 8.0),
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
@@ -134,7 +134,7 @@ fn glow(s: &Notch) -> El {
 fn island_radius(s: &Notch) -> f32 {
     match s.island {
         Island::Rest => 10.0,
-        Island::Peek { .. } | Island::Listening | Island::Talking => 16.0,
+        Island::Peek { .. } | Island::Listening | Island::Connecting | Island::Talking => 16.0,
         Island::Arrival { .. } | Island::Problem { .. } => 24.0,
         Island::Open { .. } => 28.0,
     }
@@ -202,6 +202,10 @@ fn wings(s: &Notch) -> El {
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
             waveform(live(), "Listening"),
+        ),
+        Island::Connecting => (
+            el().size(10.0, 10.0).radius(5.0).fill(ink3()),
+            text("Connecting…").font(META).color(ink3()),
         ),
         Island::Talking => (
             el().size(10.0, 10.0).radius(5.0).fill(talk()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),

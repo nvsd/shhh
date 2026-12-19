@@ -86,9 +86,12 @@ impl LiveEngine for GeminiDuplex {
 }
 
 /// Where the session stands with the server.
+/// How long the server has to accept a new conversation before Shhh gives up on it.
+const CREATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 enum Leg {
-    /// `interaction.create` was sent; waiting for the interaction's id.
-    Creating,
+    /// `interaction.create` was sent at `since`; waiting for the interaction's id.
+    Creating { since: std::time::Instant },
     /// Attached to interaction `id`.
     Attached { id: String },
     /// The server is draining this connection: reconnect to `id` once it closes.
@@ -114,7 +117,7 @@ fn run(credential: &Credential, model: &str, setup: &LiveSetup, rx: &Receiver<Up
     if let Err(e) = socket.send(Message::text(create(model, setup).to_string())) {
         return format!("Gemini Live Duplex: {e}");
     }
-    let mut leg = Leg::Creating;
+    let mut leg = Leg::Creating { since: std::time::Instant::now() };
     let mut pending: Vec<i16> = Vec::with_capacity(CHUNK * 2);
     // Whose words each open transcript is (`true`: the user's), by transcript id.
     let mut sources: HashMap<String, bool> = HashMap::new();
@@ -160,15 +163,23 @@ fn run(credential: &Credential, model: &str, setup: &LiveSetup, rx: &Receiver<Up
                     }
                 }
             }
-            Leg::Creating if pending.len() > PRE_ROLL => {
+            Leg::Creating { since } if since.elapsed() > CREATE_LIMIT => {
+                return "Gemini Live Duplex didn't answer. Check your connection and try again.".to_owned();
+            }
+            Leg::Creating { .. } if pending.len() > PRE_ROLL => {
                 let extra = pending.len() - PRE_ROLL;
                 pending.drain(..extra);
             }
-            Leg::Creating | Leg::Closing => {}
+            Leg::Creating { .. } | Leg::Closing => {}
         }
         // What the server sent.
         let text = match socket.read() {
             Ok(Message::Text(text)) => text.as_str().to_owned(),
+            // The Interactions API sends its JSON events as binary frames.
+            Ok(Message::Binary(bytes)) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => text,
+                Err(_) => continue,
+            },
             Ok(Message::Close(frame)) => {
                 if let Leg::Draining { id } = &leg {
                     match reconnect(credential, id) {
@@ -206,7 +217,7 @@ fn run(credential: &Credential, model: &str, setup: &LiveSetup, rx: &Receiver<Up
         match read(&text, &mut sources, &mut out) {
             Read::Nothing => {}
             Read::Created(id) => {
-                if matches!(leg, Leg::Creating) {
+                if matches!(leg, Leg::Creating { .. }) {
                     leg = Leg::Attached { id };
                 }
             }

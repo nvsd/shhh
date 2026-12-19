@@ -393,8 +393,6 @@ fn tabs(s: &Notch, open: Option<Drawer>) -> El {
         .child(tab("tab-inbox", format!("Inbox {}", s.inbox.len()), Drawer::Inbox))
         .child(tab("tab-agents", format!("Agents {}", s.agents.len()), Drawer::Agents))
         .child(tab("tab-chat", "Chat".into(), Drawer::Chat))
-        .child(spacer())
-        .child(text("esc to fold").font(META).color(ink3()))
 }
 
 fn drawer_list(key: &'static str) -> El {

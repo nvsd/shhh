@@ -35,8 +35,17 @@ enum Chat {
     Open(ThreadId),
 }
 
+/// The conversation the backend follows (it follows one at a time).
+enum Following {
+    /// The Shhh chat, once there is one.
+    Chat,
+    /// A conversation opened in a panel.
+    Thread(ThreadId),
+}
+
 pub struct Feed {
     bridge: Bridge,
+    following: Following,
     /// The AI account new chats start on, once one is signed in.
     ai: Option<AccountId>,
     chat: Chat,
@@ -62,6 +71,8 @@ pub struct Got {
     pub alerts: Option<Vec<Alert>>,
     pub agents: Option<Vec<Agent>>,
     pub chat: Option<Vec<Said>>,
+    /// Messages of the conversation open in a panel.
+    pub followed: Option<(ThreadId, Vec<Said>)>,
     /// What a voice conversation needs to connect.
     pub voice_auth: Option<Result<crate::talk::VoiceAuth, String>>,
     /// Answers to the voice conversation's tool calls, by call id.
@@ -70,7 +81,21 @@ pub struct Got {
 
 impl Feed {
     pub fn start() -> Feed {
-        Feed { bridge: Bridge::start(), ai: None, chat: Chat::Fresh, seen: Seen::Nothing }
+        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing }
+    }
+
+    /// Load a conversation for a panel, and follow its changes.
+    pub fn follow(&mut self, thread: ThreadId) {
+        self.bridge.send(Cmd::Open(thread.clone(), true));
+        self.following = Following::Thread(thread);
+    }
+
+    /// The panel closed: follow the Shhh chat again.
+    pub fn unfollow(&mut self) {
+        self.following = Following::Chat;
+        if let Chat::Open(thread) = &self.chat {
+            self.bridge.send(Cmd::Open(thread.clone(), true));
+        }
     }
 
     pub fn cmd(&self, cmd: Cmd) {
@@ -127,7 +152,9 @@ impl Feed {
                             self.bridge.send(Cmd::Send(thread.clone(), text, Vec::new()));
                         }
                     }
-                    self.bridge.send(Cmd::Open(thread, true));
+                    if matches!(self.following, Following::Chat) {
+                        self.bridge.send(Cmd::Open(thread, true));
+                    }
                 }
                 Update::Moved { from, to } => {
                     if matches!(&self.chat, Chat::Open(t) if *t == from) {
@@ -137,6 +164,9 @@ impl Feed {
                 Update::Messages { thread, msgs } => {
                     if matches!(&self.chat, Chat::Open(t) if *t == thread) {
                         got.chat = Some(said(&msgs));
+                        got.changed = true;
+                    } else if matches!(&self.following, Following::Thread(t) if *t == thread) {
+                        got.followed = Some((thread, said(&msgs)));
                         got.changed = true;
                     }
                 }

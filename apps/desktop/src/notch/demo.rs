@@ -67,6 +67,22 @@ impl Notch {
                 Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
             }
             "agents" => Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside },
+            "detail" => {
+                s.to = To::Person { name: "Priya".into(), thread: None };
+                s.panel = super::detail::Panel::Detail {
+                    drawer: Drawer::Inbox,
+                    index: 0,
+                    title: "Priya".into(),
+                    brand: s.inbox[0].brand,
+                    thread: None,
+                    lines: vec![
+                        Said { mine: false, text: "Are you coming to the cabin?".into() },
+                        Said { mine: true, text: "Probably! Which weekend?".into() },
+                        Said { mine: false, text: s.inbox[0].body.clone() },
+                    ],
+                };
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+            }
             "chat" => {
                 s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
                 s.chat.push(Said { mine: false, text: answer("What's left before the demo?") });

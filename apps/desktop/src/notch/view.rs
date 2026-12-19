@@ -9,7 +9,7 @@ use rune::{
 use shhh_core::Channel;
 
 use super::sign_in::{self, SignIn};
-use super::{BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
+use super::{detail, BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 use crate::ui::icons::Brand;
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
@@ -26,7 +26,7 @@ pub(super) const META: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0).features
 const INPUT: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
 
 /// The island is black in light and dark mode alike: it has to match the camera housing.
-const BLACK: Color = Color::BLACK;
+pub(super) const BLACK: Color = Color::BLACK;
 pub(super) const INK: Color = Color::WHITE;
 pub(super) fn ink2() -> Color {
     oklcha(1.0, 0.0, 0.0, 0.62)
@@ -70,6 +70,9 @@ fn island_size(s: &Notch) -> (f32, f32) {
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
             let listing = compose::menu(&s.input.text).is_some();
+            if !listing && s.open_panel().is_some() {
+                return (OPEN_W, base + detail::HEAD + detail::BODY_H + 8.0);
+            }
             // An empty drawer or list still shows one line saying so.
             let rows = match drawer {
                 _ if listing => s.options().len().clamp(1, MAX_ROWS),
@@ -292,6 +295,7 @@ fn body(s: &Notch) -> El {
         .child(tabs(s, drawer))
         .child(match drawer {
             _ if listing => compose::list(s),
+            _ if s.open_panel().is_some() => detail::view(s),
             None => el().key("drawer"),
             Some(Drawer::Inbox) => inbox(s),
             Some(Drawer::Agents) => agents(s),
@@ -467,9 +471,9 @@ fn inbox(s: &Notch) -> El {
             text(r.time.clone()).font(META).color(ink3()),
         )
         .role("button")
-        .label(format!("Reply to {}", r.title))
+        .label(format!("Open {}", r.title))
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Notch, tx: &mut Tx| s.reply_to(i, tx));
+        .on_press(move |s: &mut Notch, tx: &mut Tx| s.open_detail(Drawer::Inbox, i, tx));
         list.child(if on { item.fill(well()) } else { item })
     })
 }
@@ -490,9 +494,9 @@ fn agents(s: &Notch) -> El {
             row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2())),
         )
         .role("button")
-        .label(format!("Write to {}", a.name))
+        .label(format!("Open {}", a.name))
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Notch, tx: &mut Tx| s.write_to_agent(i, tx));
+        .on_press(move |s: &mut Notch, tx: &mut Tx| s.open_detail(Drawer::Agents, i, tx));
         let writing = a.thread.is_some() && matches!(&s.to, To::Person { thread, .. } if *thread == a.thread);
         list.child(if writing || s.highlighted(Drawer::Agents, i) { item.fill(well()) } else { item })
     })

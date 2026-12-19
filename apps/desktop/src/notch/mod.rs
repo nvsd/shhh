@@ -19,6 +19,7 @@
 
 mod compose;
 mod demo;
+mod detail;
 mod feed;
 mod nav;
 mod sign_in;
@@ -144,7 +145,7 @@ pub enum Effect {
     /// End the conversation.
     Hangup,
     /// The arrival was clicked: reply to it.
-    ReplyNewest,
+    OpenNewest,
 }
 
 /// The one transition function. Effects are returned for the caller to run.
@@ -175,7 +176,7 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
             Arrival { at: now }
         }
         (Arrival { .. }, Event::Press) => {
-            fx.push(Effect::ReplyNewest);
+            fx.push(Effect::OpenNewest);
             fx.push(Effect::FocusInput);
             Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
         }
@@ -308,6 +309,8 @@ pub struct Notch {
     pub to: To,
     /// The highlighted row of the `/` or `@` list.
     pub sel: usize,
+    /// What the open drawer shows: its rows, or one of them opened up.
+    pub panel: detail::Panel,
     /// The highlighted row of the open drawer.
     pub row: usize,
     pub hold: Hold,
@@ -334,6 +337,7 @@ impl Notch {
             input: TextEdit::default(),
             to: To::Shhh,
             sel: 0,
+            panel: detail::Panel::List,
             row: 0,
             hold: Hold::Off,
             alerts: Vec::new(),
@@ -367,8 +371,13 @@ impl Notch {
     pub fn on(&mut self, event: Event, tx: &mut Tx) {
         if matches!(event, Event::Pick(_) | Event::Press) {
             self.row = 0;
+            self.close_detail();
         }
-        for effect in step(&mut self.island, event) {
+        let fx = step(&mut self.island, event);
+        if !matches!(self.island, Island::Open { .. }) {
+            self.close_detail();
+        }
+        for effect in fx {
             match effect {
                 Effect::FocusInput => tx.focus("input", false),
                 Effect::WakeAfter(seconds) => tx.wake_after(Duration::from_secs_f64(seconds)),
@@ -377,7 +386,7 @@ impl Notch {
                 Effect::CancelListen => self.cancel_listen(tx),
                 Effect::Converse => self.converse(tx),
                 Effect::Hangup => self.hangup(tx),
-                Effect::ReplyNewest => self.reply_to(0, tx),
+                Effect::OpenNewest => self.open_detail(Drawer::Inbox, 0, tx),
             }
         }
     }
@@ -389,13 +398,6 @@ impl Notch {
             let extra = self.chat.len() - CHAT_CAP;
             self.chat.drain(..extra);
         }
-    }
-
-    /// Reply to an inbox row: the composer now sends to them.
-    fn reply_to(&mut self, index: usize, tx: &mut Tx) {
-        let Some(row) = self.inbox.get(index) else { return };
-        self.to = To::Person { name: row.title.clone(), thread: row.thread.clone() };
-        tx.focus("input", false);
     }
 
     /// Connect an account, or sign one in again.
@@ -480,10 +482,14 @@ impl Notch {
             return;
         }
         self.input.replace_text("");
-        let to = std::mem::replace(&mut self.to, To::Shhh);
+        // A reply from an open panel keeps replying there; elsewhere it's a one-off.
+        let to = if self.open_panel().is_some() { self.to.clone() } else { std::mem::replace(&mut self.to, To::Shhh) };
         if let To::Person { .. } = &to {
-            // Answered: it leaves the inbox now, and the next snapshot agrees.
-            self.inbox.retain(|row| !to.is_reply_to(row));
+            self.detail_said(&said);
+            if self.open_panel().is_none() {
+                // Answered: it leaves the inbox now, and the next snapshot agrees.
+                self.inbox.retain(|row| !to.is_reply_to(row));
+            }
         } else {
             self.note(true, said.clone());
         }
@@ -513,7 +519,7 @@ impl Notch {
             return true;
         }
         if !listing && let Some(by) = crate::ctrl_np(ev) {
-            return self.nav_move(by as isize, tx);
+            return self.step_detail(by as isize, tx) || self.nav_move(by as isize, tx);
         }
         match ev.key {
             Key::Down if listing => self.move_sel(1, tx),
@@ -526,6 +532,7 @@ impl Notch {
             Key::Escape if listing => {
                 self.close_menu();
             }
+            Key::Escape if self.open_panel().is_some() => self.close_detail(),
             Key::Escape if self.to != To::Shhh => self.to = To::Shhh,
             Key::Escape if self.sign_in.secret_label().is_some() => self.cancel_sign_in(tx),
             Key::Escape => self.on(Event::Escape, tx),
@@ -588,6 +595,9 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
             }
             if let Some(chat) = got.chat {
                 s.chat = chat;
+            }
+            if let Some((thread, said)) = got.followed {
+                s.detail_messages(&thread, said);
             }
             voice_auth = got.voice_auth;
             voice_tools = got.voice_tools;
@@ -665,6 +675,7 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("slash", |s| *s = Notch::scene("slash")),
             ("at", |s| *s = Notch::scene("at")),
             ("sign-in", |s| *s = Notch::scene("sign-in")),
+            ("detail", |s| *s = Notch::scene("detail")),
         ],
         ..AppSpec::new("Shhh", STAGE, Notch::staged, view)
     }

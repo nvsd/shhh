@@ -101,7 +101,7 @@ fn live_model() -> Box<str> {
 
 /// Runs one of the app's tools for the model and shapes the answer as Gemini wants it: an
 /// object, small enough to send.
-pub async fn tool(engine: EngineHandle, name: &str, args: Value, progress: impl Fn(String) + Send + Sync) -> Value {
+pub async fn tool(engine: EngineHandle, name: &str, args: Value, progress: crate::harness::Progress) -> Value {
     if name == crate::harness::DELEGATE {
         return crate::harness::delegate(engine, &args, progress).await;
     }

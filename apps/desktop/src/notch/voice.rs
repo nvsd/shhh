@@ -28,7 +28,8 @@ replies, summaries, sending) call delegate with the whole task in plain words, s
 you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
 lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
 and what it says, and only after the user says yes delegate the send with confirmed_send set \
-and the recipient and exact words in the task.";
+and the recipient and exact words in the task. If the user names who should do it (agy, \
+Claude Code, Codex, OpenCode, Claude, Gemini, OpenAI), pass that as worker; otherwise leave it out.";
 
 /// The island's side of a conversation.
 enum Line {

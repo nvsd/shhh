@@ -461,7 +461,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         let key = id.clone();
                         let run = tokio::spawn(async move {
                             let p = o.clone();
-                            let answer = crate::talk::tool(e, &name, args, move |line| p.send(Update::VoiceProgress(line))).await;
+                            let answer = crate::talk::tool(e, &name, args, std::sync::Arc::new(move |line| p.send(Update::VoiceProgress(line)))).await;
                             o.send(Update::VoiceTool { id, answer });
                         });
                         voice_runs.insert(key, run.abort_handle());

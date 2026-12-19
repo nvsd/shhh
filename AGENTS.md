@@ -14,8 +14,11 @@ for the crates. All commands run from the repository root.
     Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
     it. With nothing typed, the composer's round button starts talking instead of sending.
   - `src/harness`: the harness behind voice. The live model only coordinates; its one
-    `delegate` tool hands work to a `Worker` (Claude Sonnet 5.5, or Opus 5.5 for hard tasks)
-    that runs the app's tools through the explicit run machine in `harness/machine.rs`.
+    `delegate` tool hands work to a worker it may name: a coding agent over ACP
+    (`harness/acp.rs`: agy, Claude Code, Codex, OpenCode, on the user's own subscriptions,
+    given the app's tools through `shhh-cli mcp`) or a model through
+    [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the
+    keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.
     Sends are blocked until the user confirms.
 - **`crates/shhh-*`**: the nucleus and the built-in plugins.
   - `shhh-plugin`: the plugin system (manifest, contract version, contributions, registry,

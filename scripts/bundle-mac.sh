@@ -102,9 +102,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Shhh listens when you talk to it or dictate.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+# Ad-hoc by default. macOS ties permissions such as the microphone to an ad-hoc build's exact
+# signature, so it asks again after every rebuild; name a signing identity from your keychain
+# in SHHH_SIGN_IDENTITY (even a self-signed one) to keep them.
+codesign --force --deep --sign "${SHHH_SIGN_IDENTITY:--}" "$APP"
 echo "Bundled: $APP"

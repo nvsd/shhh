@@ -29,6 +29,7 @@ rune-kit-core = { package = "rune-kit-core", git = "https://github.com/anomalyco
 rune-notify = { workspace = true }
 shhh-sync = { workspace = true, features = ["sqlcipher"] }
 shhh-store.workspace = true
+rustc-hash.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 shhh-gmail.workspace = true
 shhh-discord.workspace = true

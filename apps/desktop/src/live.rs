@@ -62,6 +62,12 @@ pub enum Cmd {
     VoiceTool { id: String, name: String, args: serde_json::Value },
     /// Stop these voice tool calls: the conversation ended or the model moved on.
     VoiceCancel(Vec<String>),
+    /// What `@` searches ([`crate::directory`]).
+    Directory,
+    /// Send `text` to where `@` pointed: a server channel or a new email.
+    SendTo(crate::directory::Go, String),
+    /// Hand `task` to a coding agent, by its worker key.
+    Delegate(&'static str, String),
 }
 
 /// What the backend sends back.
@@ -91,6 +97,7 @@ pub enum Update {
     VoiceTool { id: String, answer: serde_json::Value },
     /// What a delegated voice task is doing now, for the Shhh drawer.
     VoiceProgress(String),
+    Directory(Arc<crate::directory::Directory>),
     Error(String),
 }
 
@@ -465,6 +472,27 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                             o.send(Update::VoiceTool { id, answer });
                         });
                         voice_runs.insert(key, run.abort_handle());
+                        Ok(())
+                    }
+                    Cmd::Directory => {
+                        tokio::spawn(async move { o.send(Update::Directory(crate::directory::from_engine(&e).await)) });
+                        Ok(())
+                    }
+                    Cmd::SendTo(go, text) => match crate::directory::send(&e, go, &text).await {
+                        Ok(()) => {
+                            snapshot(&e, &o, &mut last).await;
+                            Ok(())
+                        }
+                        Err(x) => Err(format!("Couldn't send: {x}")),
+                    },
+                    Cmd::Delegate(worker, task) => {
+                        tokio::spawn(async move {
+                            let p = o.clone();
+                            let args = serde_json::json!({ "task": task, "worker": worker });
+                            let answer = crate::harness::delegate(e, &args, Arc::new(move |line| p.send(Update::VoiceProgress(line)))).await;
+                            let said = answer["answer"].as_str().or(answer["error"].as_str()).unwrap_or("Done.").to_owned();
+                            o.send(Update::VoiceProgress(said));
+                        });
                         Ok(())
                     }
                     Cmd::VoiceCancel(ids) => {

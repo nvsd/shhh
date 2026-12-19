@@ -93,6 +93,12 @@ impl Choice {
     }
 }
 
+/// The coding agents on this Mac that can take a task, as (worker key, name). Looking runs a
+/// login shell per agent, so call it off the UI thread.
+pub fn agents_here() -> Vec<(&'static str, &'static str)> {
+    Choice::ALL.into_iter().filter_map(|c| c.agent().filter(|a| a.present()).map(|a| (c.key(), a.name()))).collect()
+}
+
 /// How many runs are going whose sends the user hasn't confirmed.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 

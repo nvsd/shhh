@@ -2,22 +2,12 @@
 //! you type, and the commands themselves.
 
 use rune::{Cursor, El, Tx, col, row, text};
-use shhh_core::{Channel, ThreadId};
 
 use super::view::{BODY, INK, META, TITLE, hover, ink2, ink3, scrolling_list, well};
 use super::{Event, Notch, ROW, Source, To};
+use crate::directory::Entry;
 use crate::connectors::{self, ConnectorSpec};
 use crate::ui::icons::Brand;
-
-/// Someone the composer can send to.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Person {
-    pub brand: Brand,
-    pub name: String,
-    /// Where: "Google Messages", "Discord · Rune".
-    pub sub: String,
-    pub thread: Option<ThreadId>,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
@@ -32,7 +22,10 @@ pub enum Command {
 #[derive(Clone, Debug)]
 pub enum Pick {
     Run(Command),
-    To(Person),
+    /// Somewhere from the `@` list.
+    Go(Entry),
+    /// Out of a Discord server, back to everything.
+    Back,
 }
 
 /// A row in the list under the composer.
@@ -57,17 +50,6 @@ pub fn menu(text: &str) -> Option<Menu<'_>> {
     let before_ok = text[..at].chars().next_back().is_none_or(char::is_whitespace);
     let rest = &text[at + 1..];
     (before_ok && !rest.contains(char::is_whitespace)).then_some(Menu::At(rest))
-}
-
-/// Sample people for the demo's `@` list.
-pub fn sample_people() -> Vec<Person> {
-    let p = |channel, name: &str, sub: &str| Person { brand: Brand::of(channel, ""), name: name.into(), sub: sub.into(), thread: None };
-    vec![
-        p(Channel::GoogleMessages, "Priya", "Google Messages"),
-        p(Channel::GoogleMessages, "Jordan Ellis", "Google Messages"),
-        p(Channel::Discord, "#help", "Discord · Rune"),
-        p(Channel::Email, "GitHub", "Gmail"),
-    ]
 }
 
 impl Notch {
@@ -95,12 +77,19 @@ impl Notch {
                     .collect()
             }
             Menu::At(q) => {
-                let q = q.to_lowercase();
-                self.people
-                    .iter()
-                    .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.sub.to_lowercase().contains(&q))
-                    .map(|p| Opt { label: p.name.clone(), sub: p.sub.clone(), brand: Some(p.brand), pick: Pick::To(p.clone()) })
-                    .collect()
+                let back = self.server_name().map(|name| Opt {
+                    label: format!("‹ {name}"),
+                    sub: "Back to everything".into(),
+                    brand: None,
+                    pick: Pick::Back,
+                });
+                let found = self.at_entries(q).into_iter().map(|e| Opt {
+                    label: e.name.to_string(),
+                    sub: e.sub.to_string(),
+                    brand: Some(e.brand),
+                    pick: Pick::Go(e.clone()),
+                });
+                found.chain(back).collect()
             }
         }
     }
@@ -121,10 +110,9 @@ impl Notch {
                 self.input.replace_text("");
                 self.run(cmd, tx);
             }
-            Pick::To(person) => {
-                let kept = self.input.text.rfind('@').map_or(String::new(), |at| self.input.text[..at].to_owned());
-                self.input.replace_text(&kept);
-                self.to = To::Person { name: person.name, thread: person.thread };
+            Pick::Go(entry) => self.go(entry, tx),
+            Pick::Back => {
+                self.leave_server();
                 tx.focus("input", false);
             }
         }
@@ -132,6 +120,9 @@ impl Notch {
 
     /// Escape on an open list: drop the `/command` or the `@word` being typed.
     pub(super) fn close_menu(&mut self) -> bool {
+        if matches!(menu(&self.input.text), Some(Menu::At(_))) && self.leave_server() {
+            return true;
+        }
         let Some(menu) = menu(&self.input.text) else { return false };
         let kept = match menu {
             Menu::Slash(_) => String::new(),
@@ -176,7 +167,7 @@ impl Notch {
                     }
                     tx.focus("input", false);
                 }
-                To::Shhh => {
+                To::Shhh | To::New { .. } => {
                     self.note(false, "Pick who to reply to first: click a message in the inbox, or type @.".into());
                     self.show(super::Drawer::Chat, tx);
                 }

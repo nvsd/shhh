@@ -31,7 +31,7 @@ pub enum Agent {
 }
 
 impl Agent {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Agent::Agy => "agy",
             Agent::ClaudeCode => "Claude Code",

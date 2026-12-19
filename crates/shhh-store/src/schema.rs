@@ -146,4 +146,16 @@ CREATE INDEX person_facts_active ON person_facts (person_id, fact_key) WHERE inv
     r#"
 ALTER TABLE outbox ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
 "#,
+    // 5: places that aren't conversations yet (Discord servers and their channels), for @.
+    r#"
+CREATE TABLE places (
+    account_id  TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id   TEXT NOT NULL,
+    parent      TEXT,
+    kind        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, remote_id)
+);
+"#,
 ];

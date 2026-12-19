@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod directory;
 mod rows;
 mod schema;
 pub use rows::*;
@@ -1159,7 +1160,7 @@ fn account_channel(tx: &Transaction<'_>, account: &AccountId) -> rusqlite::Resul
 
 /// Makes sure the account row exists (events can arrive for an account the engine added but
 /// whose row a test skipped).
-fn ensure_account(tx: &Transaction<'_>, account: &AccountId) -> rusqlite::Result<()> {
+pub(crate) fn ensure_account(tx: &Transaction<'_>, account: &AccountId) -> rusqlite::Result<()> {
     let channel = account.channel().unwrap_or(Channel::Other);
     tx.execute(
         "INSERT OR IGNORE INTO accounts (id, channel, label, handle, created_at)
@@ -1191,12 +1192,10 @@ fn apply_one(tx: &Transaction<'_>, env: &Envelope, ch: &mut Changes) -> Result<(
         }
         Event::Cursor { cursor } => {
             ensure_account(tx, account)?;
-            tx.execute(
-                "UPDATE accounts SET cursor = ?2 WHERE id = ?1",
-                params![account.0, cursor],
-            )?;
+            tx.execute("UPDATE accounts SET cursor = ?2 WHERE id = ?1", params![account.0, cursor])?;
         }
         Event::Secret { secret } => ch.secrets.push((account.clone(), secret.clone())),
+        Event::Places { places } => directory::replace_places(tx, account, places, ch)?,
         Event::Thread(t) => {
             ensure_account(tx, account)?;
             upsert_thread(tx, account, t)?;

@@ -93,6 +93,54 @@ pub enum Event {
     Secret {
         secret: Vec<u8>,
     },
+    /// Every place on the account you can go to that isn't a conversation yet (Discord servers
+    /// and their channels). Replaces what the store had for the account.
+    Places {
+        places: Vec<Place>,
+    },
+}
+
+/// What a [`Place`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKind {
+    /// A Discord server: holds channels.
+    #[default]
+    Server,
+    /// A channel you write in.
+    Text,
+    /// A channel you join to talk.
+    Voice,
+}
+
+impl PlaceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaceKind::Server => "server",
+            PlaceKind::Text => "text",
+            PlaceKind::Voice => "voice",
+        }
+    }
+
+    pub fn parse(s: &str) -> PlaceKind {
+        match s {
+            "text" => PlaceKind::Text,
+            "voice" => PlaceKind::Voice,
+            _ => PlaceKind::Server,
+        }
+    }
+}
+
+/// A server or channel, by the network's ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub remote_id: String,
+    /// The server a channel is in; `None` for a server.
+    pub parent: Option<String>,
+    pub kind: PlaceKind,
+    pub name: String,
+    /// Order within its server, as the network lists it.
+    pub position: i64,
 }
 
 /// An event with the account it belongs to.

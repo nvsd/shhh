@@ -311,8 +311,11 @@ fn arrival(s: &Notch) -> El {
 fn composer(s: &Notch) -> El {
     let placeholder = match (&s.to, s.sign_in.secret_label()) {
         (_, Some(label)) => label.to_owned(),
-        (To::Shhh, None) => "Ask anything, type / for commands or @ for people".to_owned(),
+        (To::Shhh, None) => "Ask anything, / for commands, @ for people and places".to_owned(),
         (To::Person { name, .. }, None) => format!("Reply to {name}"),
+        (To::New { name, go: crate::directory::Go::Agent(_) }, None) => format!("Give {name} a task"),
+        (To::New { name, go: crate::directory::Go::Chat(_) }, None) => format!("Ask {name}"),
+        (To::New { name, .. }, None) => format!("Message {name}"),
     };
     let input = text_input(&s.input, INPUT)
         .key("input")

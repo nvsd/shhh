@@ -7,15 +7,13 @@ use rune::Waker;
 use shhh_core::model::AccountState;
 use shhh_core::{AccountId, Channel, LoginStep, ThreadId};
 
-use super::compose::Person;
 use super::{Agent, Alert, CHAT_CAP, Row, Said, To};
+use crate::directory::Go;
 use crate::live::{Bridge, Cmd, Update};
 use crate::model::{Activity, AccountView, Convo, Msg};
 
 /// The most inbox rows or agent sessions kept from a snapshot.
 const KEEP: usize = 20;
-/// The most people the `@` list draws from.
-const PEOPLE: usize = 40;
 
 /// Which unread conversations the inbox has shown, so a newer message can drop the island.
 enum Seen {
@@ -50,6 +48,19 @@ pub struct Feed {
     ai: Option<AccountId>,
     chat: Chat,
     seen: Seen,
+    lookup: Lookup,
+}
+
+/// Whether the `@` directory matches the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// Something changed since it was built (or it never was).
+    Stale,
+    /// Asked for; the answer is on its way.
+    Asked,
+    /// Asked for, and the store changed after.
+    Outdated,
+    Current,
 }
 
 /// What came in since the last poll.
@@ -67,7 +78,8 @@ pub struct Got {
     /// An AI draft for a reply to this conversation.
     pub draft: Option<(ThreadId, String)>,
     pub inbox: Option<Vec<Row>>,
-    pub people: Option<Vec<Person>>,
+    /// A fresh `@` directory.
+    pub directory: Option<std::sync::Arc<crate::directory::Directory>>,
     pub alerts: Option<Vec<Alert>>,
     pub agents: Option<Vec<Agent>>,
     pub chat: Option<Vec<Said>>,
@@ -81,7 +93,7 @@ pub struct Got {
 
 impl Feed {
     pub fn start() -> Feed {
-        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing }
+        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing, lookup: Lookup::Stale }
     }
 
     /// Load a conversation for a panel, and follow its changes.
@@ -102,6 +114,14 @@ impl Feed {
         self.bridge.send(cmd);
     }
 
+    /// `@` is being typed: rebuild the directory if the store changed since.
+    pub fn want_directory(&mut self) {
+        if self.lookup == Lookup::Stale {
+            self.bridge.send(Cmd::Directory);
+            self.lookup = Lookup::Asked;
+        }
+    }
+
     pub fn set_waker(&self, waker: Waker) {
         self.bridge.set_waker(waker);
     }
@@ -115,6 +135,19 @@ impl Feed {
                 None
             }
             To::Person { thread: None, .. } => Some("That conversation isn't on this Mac any more."),
+            To::New { go: Go::Agent(worker), .. } => {
+                self.bridge.send(Cmd::Delegate(worker, text));
+                None
+            }
+            To::New { go: Go::Chat(account), .. } => {
+                self.bridge.send(Cmd::NewChat(account.clone(), text));
+                self.chat = Chat::Starting { queued: Vec::new() };
+                None
+            }
+            To::New { go, .. } => {
+                self.bridge.send(Cmd::SendTo(go.clone(), text));
+                None
+            }
             To::Shhh => {
                 let Some(ai) = self.ai.clone() else {
                     return Some("Add an AI account first: run `shhh-cli add claude` (or openai, gemini).");
@@ -142,7 +175,10 @@ impl Feed {
                     got.arrived |= self.arrived(&rows, &convos);
                     got.inbox = Some(rows);
                     got.agents = Some(agents(&convos));
-                    got.people = Some(people(&convos));
+                    self.lookup = match self.lookup {
+                        Lookup::Asked | Lookup::Outdated => Lookup::Outdated,
+                        Lookup::Stale | Lookup::Current => Lookup::Stale,
+                    };
                     got.alerts = Some(alerts(&accounts));
                     got.changed = true;
                 }
@@ -181,6 +217,13 @@ impl Feed {
                 Update::VoiceAuth(auth) => got.voice_auth = Some(auth),
                 Update::VoiceTool { id, answer } => got.voice_tools.push((id, answer)),
                 Update::VoiceProgress(line) => got.notes.push(line),
+                Update::Directory(dir) => {
+                    // Something changed while it was built: build again next time.
+                    self.lookup = if self.lookup == Lookup::Outdated { Lookup::Stale } else { Lookup::Current };
+                    got.directory = Some(dir);
+                    got.changed = true;
+                }
+
                 _ => {}
             }
         }
@@ -228,20 +271,6 @@ fn alerts(accounts: &[AccountView]) -> Vec<Alert> {
 }
 
 /// Everyone you've talked to lately, for the `@` list.
-fn people(convos: &[Convo]) -> Vec<Person> {
-    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived && c.agent.is_none()).collect();
-    list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
-    list.into_iter()
-        .take(PEOPLE)
-        .map(|c| Person {
-            brand: c.brand(),
-            name: c.title.clone(),
-            sub: if c.subtitle.is_empty() { c.brand().name().to_owned() } else { c.subtitle.clone() },
-            thread: Some(c.id.clone()),
-        })
-        .collect()
-}
-
 fn first_ai(accounts: &[AccountView]) -> Option<AccountId> {
     accounts
         .iter()

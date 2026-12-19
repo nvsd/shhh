@@ -289,7 +289,16 @@ struct State {
     channel_last: HashMap<String, u64>,
     /// Newest message id seen anywhere: the resume cursor.
     newest: u64,
+    /// Servers and their channels, for `@`.
+    places: Vec<shhh_core::Place>,
+    /// Server channels opened or written in here, newest last, polled like DMs in web mode.
+    following: std::collections::VecDeque<String>,
 }
+
+/// The most server channels followed at once.
+const FOLLOW_CAP: usize = 5;
+/// The most servers whose channels are listed.
+const SERVER_CAP: usize = 200;
 
 impl DiscordConnector {
     pub fn new(secret: DiscordSecret, sink: EventSink, endpoints: Endpoints) -> Self {
@@ -513,12 +522,13 @@ impl DiscordConnector {
         match t {
             "READY" => self.on_ready(d).await?,
             "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                if d["guild_id"].is_string() || !d["author"].is_object() {
+                let channel = d["channel_id"].as_str().unwrap_or_default().to_owned();
+                let followed = self.state.lock().unwrap().following.contains(&channel);
+                if (d["guild_id"].is_string() && !followed) || !d["author"].is_object() {
                     return Ok(());
                 }
-                let channel = d["channel_id"].as_str().unwrap_or_default().to_owned();
                 let known = self.state.lock().unwrap().channels.contains(&channel);
-                if !known {
+                if !known && !followed {
                     // A brand-new DM: fetch the channel so the thread has its people.
                     if let Ok(c) = self.api_get(&format!("/channels/{channel}")).await {
                         if map::is_private(&c) {
@@ -644,8 +654,18 @@ impl DiscordConnector {
                 }
             }
             recent.sort_unstable_by(|a, b| b.cmp(a));
+            s.places.clear();
+            for g in d["guilds"].as_array().into_iter().flatten().take(SERVER_CAP) {
+                let Some(server) = map::server_place(g) else { continue };
+                let channels = g["channels"].as_array().into_iter().flatten();
+                let channels: Vec<_> = channels.filter_map(|c| map::channel_place(c, &server.remote_id)).collect();
+                s.places.push(server);
+                s.places.extend(channels);
+            }
             (threads, recent, since)
         };
+        let places = self.state.lock().unwrap().places.clone();
+        self.sink.emit(Event::Places { places }).await?;
         tracing::info!(dms = threads.len(), catch_up = recent.len(), "discord ready");
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
         self.sink.emit(profile_event(&d["user"])).await?;
@@ -762,6 +782,7 @@ impl Connector for DiscordConnector {
     }
 
     async fn send(&self, out: Outgoing) -> Result<SendReceipt, ConnectorError> {
+        self.follow(&out.thread);
         let mut body = json!({
             "content": out.body,
             "nonce": out.local_id,
@@ -806,6 +827,7 @@ impl Connector for DiscordConnector {
     }
 
     async fn backfill(&self, thread: &str, before: Option<&str>, limit: u32) -> Result<Backfill, ConnectorError> {
+        self.follow(thread);
         let limit = limit.clamp(1, 100);
         let mut q = format!("/channels/{thread}/messages?limit={limit}");
         if let Some(b) = before {
@@ -847,6 +869,12 @@ impl DiscordConnector {
         self.sink.emit(profile_event(&me)).await?;
         self.sync_web_once(true).await?;
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
+        let servers = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = servers.load_servers().await {
+                tracing::warn!(error = %e, "discord servers didn't load");
+            }
+        });
         tracing::info!(user_id = %self.secret.user_id, "discord web connector live");
 
         loop {
@@ -861,6 +889,50 @@ impl DiscordConnector {
                 }
             }
         }
+    }
+
+    /// Remembers a server channel opened or written in here, so its new messages arrive.
+    fn follow(&self, channel: &str) {
+        let mut s = self.state.lock().unwrap();
+        if s.channels.contains(channel) || s.following.iter().any(|c| c == channel) {
+            return;
+        }
+        if s.following.len() == FOLLOW_CAP
+            && let Some(old) = s.following.pop_front()
+        {
+            s.channel_last.remove(&old);
+        }
+        s.following.push_back(channel.to_owned());
+        let newest = s.newest;
+        s.channel_last.insert(channel.to_owned(), newest);
+    }
+
+    /// Your servers and their text and voice channels, for `@`. Web mode only; the gateway
+    /// hands them over in READY.
+    async fn load_servers(&self) -> Result<(), ConnectorError> {
+        let list = self.api_get("/users/@me/guilds").await?;
+        let mut places = Vec::new();
+        for (i, g) in list.as_array().into_iter().flatten().take(SERVER_CAP).enumerate() {
+            let Some(server) = map::server_place(g) else { continue };
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+            let channels = match self.api_get(&format!("/guilds/{}/channels", server.remote_id)).await {
+                Ok(v) => v,
+                Err(e @ ConnectorError::NeedsSignIn(_)) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(server = %server.remote_id, error = %e, "discord server channels didn't load");
+                    Value::Null
+                }
+            };
+            let channels: Vec<_> =
+                channels.as_array().into_iter().flatten().filter_map(|c| map::channel_place(c, &server.remote_id)).collect();
+            places.push(server);
+            places.extend(channels);
+        }
+        tracing::info!(places = places.len(), "discord servers loaded");
+        self.state.lock().unwrap().places.clone_from(&places);
+        self.sink.emit(Event::Places { places }).await
     }
 
     async fn sync_web_once(&self, initial: bool) -> Result<(), ConnectorError> {
@@ -884,6 +956,12 @@ impl DiscordConnector {
                 threads.push(th);
                 if last > 0 && prev.is_none_or(|p| last > p) {
                     to_fetch.push((last, id, prev));
+                }
+            }
+            // Server channels you opened: only what's new since they were opened.
+            for id in &s.following {
+                if let Some(&prev) = s.channel_last.get(id) {
+                    to_fetch.push((u64::MAX, id.clone(), Some(prev)));
                 }
             }
         }
@@ -913,16 +991,21 @@ impl DiscordConnector {
             };
             let msgs: Vec<_> = {
                 let mut s = self.state.lock().unwrap();
-                s.channel_last.insert(channel.clone(), last);
-                list.as_array()
+                let mut seen = prev.unwrap_or(0);
+                let msgs: Vec<_> = list
+                    .as_array()
                     .into_iter()
                     .flatten()
                     .map(|m| {
                         let m = map::to_message(m, &mut s.users, initial);
-                        s.newest = s.newest.max(map::snowflake(&m.remote_id));
+                        seen = seen.max(map::snowflake(&m.remote_id));
+                        s.newest = s.newest.max(seen);
                         m
                     })
-                    .collect()
+                    .collect();
+                // A followed server channel (`last` unknown) is caught up to what arrived.
+                s.channel_last.insert(channel.clone(), if last == u64::MAX { seen } else { last });
+                msgs
             };
             for m in msgs {
                 self.sink.emit(Event::Message(m)).await?;

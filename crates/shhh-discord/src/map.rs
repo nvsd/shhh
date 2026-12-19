@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use shhh_core::event::{MessageUpsert, ThreadUpsert};
+use shhh_core::event::{MessageUpsert, Place, PlaceKind, ThreadUpsert};
 use shhh_core::model::{MessageStatus, Part, Participant, Reaction, ThreadKind};
 
 /// Discord's epoch, in milliseconds.
@@ -77,6 +77,30 @@ impl Users {
     pub fn username(&self, id: &str) -> Option<String> {
         self.names.get(id).map(|n| n.1.clone()).filter(|s| !s.is_empty())
     }
+}
+
+/// A server, from READY's `guilds` (name under `properties` with newer capabilities) or
+/// `/users/@me/guilds`.
+pub fn server_place(g: &Value) -> Option<Place> {
+    let id = g["id"].as_str()?;
+    let name = g["properties"]["name"].as_str().or(g["name"].as_str()).filter(|n| !n.is_empty())?;
+    Some(Place { remote_id: id.to_owned(), parent: None, kind: PlaceKind::Server, name: name.to_owned(), position: 0 })
+}
+
+/// A server's text or voice channel; `None` for categories, forums and threads.
+pub fn channel_place(c: &Value, server: &str) -> Option<Place> {
+    let kind = match c["type"].as_u64()? {
+        0 | 5 => PlaceKind::Text,
+        2 | 13 => PlaceKind::Voice,
+        _ => return None,
+    };
+    Some(Place {
+        remote_id: c["id"].as_str()?.to_owned(),
+        parent: Some(server.to_owned()),
+        kind,
+        name: c["name"].as_str().unwrap_or_default().to_owned(),
+        position: c["position"].as_i64().unwrap_or(0),
+    })
 }
 
 /// Is this a DM or group DM (the only threads Shhh follows on Discord)?

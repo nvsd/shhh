@@ -2,7 +2,7 @@
 
 use shhh_core::Channel;
 
-use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, Pointer, Row, STAGE, Said, Source, To, compose, sign_in};
+use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, Pointer, Row, STAGE, Said, Source, To, sign_in};
 use crate::ui::icons::Brand;
 use sign_in::SignIn;
 
@@ -38,7 +38,7 @@ impl Notch {
                 why: "Signed out. Sign in again to keep it syncing.".into(),
                 spec: None,
             }],
-            people: compose::sample_people(),
+            directory: std::sync::Arc::new(crate::directory::Directory::sample()),
             ..Notch::new(
                 notch,
                 Source::Demo {
@@ -97,6 +97,15 @@ impl Notch {
             }
             "at" => {
                 s.input.replace_text("@");
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+            }
+            "at-search" => {
+                s.input.replace_text("@cl");
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+            }
+            "at-server" => {
+                s.input.replace_text("@");
+                s.at = super::at::Scope::Server { id: "rune".into(), name: "Rune".into() };
                 Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
             }
             "sign-in" => {

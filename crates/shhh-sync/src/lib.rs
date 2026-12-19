@@ -335,6 +335,7 @@ fn event_kind(e: &Event) -> &'static str {
         Event::Typing { .. } => "typing",
         Event::Cursor { .. } => "cursor",
         Event::Secret { .. } => "secret",
+        Event::Places { .. } => "places",
     }
 }
 
@@ -566,6 +567,28 @@ impl EngineHandle {
             .map(|t| shhh_core::Participant { remote_id: t.clone(), name: t.clone(), handle: Some(t.clone()), ..Default::default() })
             .collect();
         self.start(account, shhh_core::new_thread_id(), kind, &to.join(", "), people).await
+    }
+
+    /// The conversation for a server channel (`remote`, from [`shhh_core::Place`]), made
+    /// here the first time it's picked. It stays out of the inbox until something arrives.
+    pub async fn open_channel(&self, account: &AccountId, remote: &str, title: &str, subtitle: &str) -> Result<ThreadId> {
+        let id = ThreadId::scoped(account, remote);
+        let env = Envelope {
+            account: account.clone(),
+            event: Event::Thread(shhh_core::ThreadUpsert {
+                remote_id: remote.to_owned(),
+                kind: shhh_core::ThreadKind::Channel,
+                title: Some(title.to_owned()),
+                subtitle: Some(subtitle.to_owned()),
+                ..Default::default()
+            }),
+        };
+        self.write(move |s| match s.apply(std::slice::from_ref(&env)) {
+            Ok(ch) => (Ok(()), ch),
+            Err(e) => (Err(e), Changes::default()),
+        })
+        .await??;
+        Ok(id)
     }
 
     async fn start(

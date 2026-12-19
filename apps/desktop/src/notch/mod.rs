@@ -17,6 +17,7 @@
 //! message, connect an account), `@` picks who a message goes to, and sign-ins run in the
 //! island too ([`sign_in`]).
 
+mod at;
 mod compose;
 mod demo;
 mod detail;
@@ -35,7 +36,6 @@ use std::time::Duration;
 
 use crate::connectors::ConnectorSpec;
 use crate::ui::icons::Brand;
-use compose::Person;
 use sign_in::SignIn;
 pub use view::view;
 
@@ -278,6 +278,9 @@ pub enum To {
     Shhh,
     /// A reply to someone in the inbox.
     Person { name: String, thread: Option<ThreadId> },
+    /// Somewhere `@` found that isn't a conversation yet: a server channel, a new email, a
+    /// new AI chat, or a coding agent to give a task.
+    New { name: String, go: crate::directory::Go },
 }
 
 impl To {
@@ -316,7 +319,10 @@ pub struct Notch {
     pub hold: Hold,
     pub alerts: Vec<Alert>,
     pub inbox: Vec<Row>,
-    pub people: Vec<Person>,
+    /// What `@` searches.
+    pub directory: std::sync::Arc<crate::directory::Directory>,
+    /// How deep the `@` list is.
+    at: at::Scope,
     pub sign_in: SignIn,
     pub agents: Vec<Agent>,
     pub chat: Vec<Said>,
@@ -342,7 +348,8 @@ impl Notch {
             hold: Hold::Off,
             alerts: Vec::new(),
             inbox: Vec::new(),
-            people: Vec::new(),
+            directory: Default::default(),
+            at: at::Scope::Everything,
             sign_in: SignIn::Idle,
             agents: Vec::new(),
             chat: Vec::new(),
@@ -518,6 +525,8 @@ impl Notch {
                 // Answered: it leaves the inbox now, and the next snapshot agrees.
                 self.inbox.retain(|row| !to.is_reply_to(row));
             }
+        } else if let To::New { name, .. } = &to {
+            self.note(true, format!("To {name}: {said}"));
         } else {
             self.note(true, said.clone());
         }
@@ -535,12 +544,15 @@ impl Notch {
             self.note(false, note.into());
         }
         match to {
-            To::Shhh => self.on(Event::Sent, tx),
+            To::Shhh | To::New { .. } => self.on(Event::Sent, tx),
             To::Person { .. } => tx.focus("input", false),
         }
     }
 
     fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.at_key(ev) {
+            return true;
+        }
         let listing = compose::menu(&self.input.text).is_some();
         if listing && let Some(by) = crate::ctrl_np(ev) {
             self.move_sel(by as isize, tx);
@@ -615,8 +627,8 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
             if let Some(agents) = got.agents {
                 s.agents = agents;
             }
-            if let Some(people) = got.people {
-                s.people = people;
+            if let Some(directory) = got.directory {
+                s.directory = directory;
             }
             if let Some(alerts) = got.alerts {
                 s.alerts = alerts;
@@ -702,6 +714,8 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("arrival", |s| *s = Notch::scene("arrival")),
             ("slash", |s| *s = Notch::scene("slash")),
             ("at", |s| *s = Notch::scene("at")),
+            ("at-search", |s| *s = Notch::scene("at-search")),
+            ("at-server", |s| *s = Notch::scene("at-server")),
             ("sign-in", |s| *s = Notch::scene("sign-in")),
             ("detail", |s| *s = Notch::scene("detail")),
         ],

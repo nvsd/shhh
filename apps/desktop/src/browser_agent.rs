@@ -24,6 +24,7 @@ pub async fn open(url: Option<&str>, size: Option<&str>) -> Result<Value, String
     let before = if url.is_some() && browser::running() { here(Duration::from_secs(2)).await.ok().map(|(href, ..)| href) } else { None };
     browser::ask(Ask::Open { url: url.map(str::to_owned), size });
     let deadline = Instant::now() + LOAD_WAIT;
+    let started_by = Instant::now() + Duration::from_secs(3);
     loop {
         if let Ok((href, title, state)) = here(Duration::from_secs(3)).await
             && state == "complete"
@@ -31,6 +32,10 @@ pub async fn open(url: Option<&str>, size: Option<&str>) -> Result<Value, String
             && (url.is_none() || before.as_deref() != Some(href.as_str()))
         {
             return Ok(json!({"url": href, "title": title}));
+        }
+        // Started but gone: it crashed or quit, and waiting longer won't help.
+        if !browser::running() && Instant::now() >= started_by {
+            return Err("Shhh Browser quit or didn't start. Its log is logs/browser.log in Shhh's data folder.".into());
         }
         if Instant::now() >= deadline {
             return Ok(json!({"opening": true, "loaded": false, "note": "The page hasn't finished loading; check again with browser_cdp."}));

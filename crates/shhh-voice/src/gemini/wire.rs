@@ -19,6 +19,12 @@ pub fn setup(model: &str, setup: &LiveSetup) -> Value {
         "generationConfig": generation,
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
+        // On laptop speakers a trace of the reply can still reach the microphone after echo
+        // cancellation; at the default (high) sensitivity Gemini takes it for the user talking
+        // over it and stops. Low still hears a real interruption.
+        "realtimeInputConfig": {
+            "automaticActivityDetection": { "startOfSpeechSensitivity": "START_SENSITIVITY_LOW" }
+        },
     });
     if !setup.instructions.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": setup.instructions }] });

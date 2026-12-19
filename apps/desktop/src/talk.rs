@@ -96,11 +96,24 @@ fn live_model() -> Box<str> {
     }
 }
 
+/// The argument a voice tool that reaches other people takes once the user said yes.
+pub const CONFIRMED: &str = "confirmed";
+
+/// Whether tool `name` can reach other people or open a lock with some arguments, so the voice
+/// model is given [`CONFIRMED`] for it.
+pub fn reaches_out(name: &str) -> bool {
+    crate::mcp::reaches_out(name, &json!({ "action": "unlock", "delete_data": true }))
+}
+
 /// Runs one of the app's tools for the model and shapes the answer as Gemini wants it: an
 /// object, small enough to send.
 pub async fn tool(engine: EngineHandle, name: &str, args: Value, progress: crate::harness::Progress) -> Value {
     if name == crate::harness::DELEGATE {
         return crate::harness::delegate(engine, &args, progress).await;
+    }
+    // The voice model's own sends wait for the user's yes, like a worker's.
+    if crate::mcp::reaches_out(name, &args) && args[CONFIRMED] != true {
+        return json!({ "error": "Not done: read back who it goes to and exactly what it says (or what will change), and call again with confirmed true once the user says yes." });
     }
     let answer = match crate::mcp::call_tool(Ops::new(engine), name, &args).await {
         Ok(v @ Value::Object(_)) => v,

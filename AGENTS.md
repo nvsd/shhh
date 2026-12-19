@@ -16,9 +16,10 @@ for the crates. All commands run from the repository root.
   - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
     open_message, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
     the island and answered at once. `notch/island.rs` is the island's state machine.
-  - `src/harness`: the harness behind voice. Real work goes through the live model's
-    `delegate` tool, which hands it to a worker it may name: a coding agent over ACP
-    (`harness/acp.rs`: agy, Claude Code, Codex, OpenCode, on the user's own subscriptions,
+  - `src/harness`: the harness behind voice. The live model does quick work (messages,
+    Google Home, plugins) itself with every Shhh tool; sends wait for `confirmed`
+    (`talk.rs`). Coding and long jobs go through its `delegate` tool, which hands them to a
+    worker it may name: a coding agent over ACP (`harness/acp.rs`: agy, Claude Code, Codex, OpenCode, on the user's own subscriptions,
     given the app's tools through `shhh-cli mcp`) or a model through
     [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the
     keychain). Default: agy when installed, else Claude; `SHHH_VOICE_WORKER` overrides it.

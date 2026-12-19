@@ -1,7 +1,7 @@
-//! The harness behind a voice conversation. The live voice model only talks; anything that
-//! needs doing (look something up, read a thread, draft or send a message, work on code) it
-//! hands to [`delegate`] as one plain-language task, naming which worker should do it. The
-//! worker answers in a few short sentences for the voice model to say.
+//! The harness behind a voice conversation. The live voice model does quick work itself with
+//! Shhh's tools; coding and long jobs it hands to [`delegate`] as one plain-language task,
+//! naming which worker should do it. The worker answers in a few short sentences for the
+//! voice model to say.
 //!
 //! Workers ([`Choice`]):
 //! - Agents over ACP ([`acp`]), on the person's own subscriptions, with Shhh's tools attached
@@ -139,19 +139,16 @@ pub fn declaration() -> (&'static str, String, Value) {
     let workers: Vec<&str> = Choice::ALL.iter().map(|c| c.key()).collect();
     (
         DELEGATE,
-        "Hand any task to a worker: anything the user asks for that takes more than the app's \
-         quick tools (look, show, open_message...). Workers have every tool Shhh has: the user's \
-         messages on every account (search, read, summarise, draft, send, react, edit), Shhh \
-         Browser (open sites, read, click, type, fill forms), Google Home, AI chats and every \
-         plugin, and coding agents can also do anything on the Mac a developer would: write, fix, \
-         review or explain code, run builds, tests, git and other commands, work with files. If \
-         you're not sure a worker can do something, delegate it and let the worker try. Tasks \
-         run as long as they need and keep going after the call ends. Describe the task fully in \
-         plain words, with names and details the user gave. Workers: agy (Antigravity, on the \
-         user's Google subscription), claude-code, codex and opencode (coding agents on the \
-         user's subscriptions), claude, gemini and openai (direct models, fastest for quick \
-         questions about messages). Leave worker out to use the user's default, unless they \
-         name one."
+        "Hand coding or a long job to a worker: writing, fixing, reviewing or explaining code, \
+         builds, tests, git and files in a project, and jobs that take many steps such as \
+         research or working through a website at length. Do quick tasks (finding someone, \
+         reading, drafting or sending a message, the house) yourself with Shhh's tools instead. \
+         Workers have every tool Shhh has, and coding agents can do anything on the Mac a \
+         developer would. Tasks run as long as they need and keep going after the call ends. \
+         Describe the task fully in plain words, with names and details the user gave. Workers: \
+         agy (Antigravity, on the user's Google subscription), claude-code, codex and opencode \
+         (coding agents on the user's subscriptions), claude, gemini and openai (direct \
+         models). Leave worker out to use the user's default, unless they name one."
             .to_owned(),
         json!({
             "type": "object",

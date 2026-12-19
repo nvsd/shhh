@@ -1,7 +1,8 @@
 //! The voice model's hands on the app itself: small, instant tools that open drawers, read
 //! what's on screen, open a message, switch models, hold, write in the composer and hang up.
-//! They run here on the island, so they answer at once; real work (reading threads, drafting,
-//! sending) still goes to the worker through `delegate` ([`crate::harness`]).
+//! They run here on the island, so they answer at once. Message tools run on the backend
+//! ([`crate::talk::tool`]); coding and long jobs go to a worker through `delegate`
+//! ([`crate::harness`]).
 
 use rune::Tx;
 use serde_json::{Value, json};

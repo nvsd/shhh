@@ -350,11 +350,11 @@ pub struct ChannelProject {
     pub last_activity_at: Option<String>,
     #[serde(default)]
     pub last_message_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub has_unread: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub has_working_session: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u32")]
     pub needs_attention_thread_count: Option<u32>,
     #[serde(default)]
     pub archived_at: Option<String>,
@@ -410,9 +410,49 @@ pub struct ChannelMembership {
     pub account_id: Option<String>,
 }
 
+/// A number the API may send as a number or as text (`3` or `"3"`); anything else is none.
+fn lenient_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+/// A flag the API may send as a boolean, a number or text; anything else is none.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Bool(b) => Some(b),
+        Value::Number(n) => n.as_u64().map(|n| n != 0),
+        Value::String(s) => match s.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A list where one item the API shaped differently is skipped instead of failing them all.
+fn lenient_list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let items = Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|v| {
+            serde_json::from_value(v)
+                .map_err(|e| warn!("claude-projects: skipped an item the API shaped differently: {e}"))
+                .ok()
+        })
+        .collect())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct ChannelsPage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     data: Vec<ChannelProject>,
     #[serde(default)]
     next_cursor: Option<String>,
@@ -456,7 +496,7 @@ pub struct ChannelMessage {
 
 #[derive(Clone, Debug, Deserialize)]
 struct TimelinePage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     data: Vec<ChannelMessage>,
     #[serde(default)]
     next_cursor: Option<String>,

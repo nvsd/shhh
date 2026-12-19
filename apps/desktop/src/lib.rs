@@ -12,6 +12,7 @@ use rune::{Key, KeyEvent};
 
 pub mod backend;
 pub mod browser;
+pub mod browser_agent;
 pub mod choices;
 pub mod connectors;
 pub mod directory;

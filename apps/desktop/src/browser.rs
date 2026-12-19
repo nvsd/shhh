@@ -282,6 +282,9 @@ pub enum Ask {
 const ASKS_CAP: usize = 16;
 /// The most DevTools requests waiting for answers at once.
 const WAITING_CAP: usize = 64;
+/// The most DevTools events kept for agents, and their most bytes in all.
+const EVENTS_CAP: usize = 500;
+const EVENTS_BYTES: usize = 512 * 1024;
 /// How long a DevTools request waits for the browser to start and its page to exist.
 const READY_WAIT: Duration = Duration::from_secs(15);
 
@@ -295,6 +298,10 @@ struct Hub {
     next_id: u64,
     asks: Vec<Ask>,
     waker: Option<Waker>,
+    /// The page's latest DevTools events (console, network, …), oldest first, for agents to
+    /// read with [`events`]. At most [`EVENTS_CAP`] of them and [`EVENTS_BYTES`] in all.
+    events: std::collections::VecDeque<Box<str>>,
+    events_bytes: usize,
 }
 
 fn hub() -> std::sync::MutexGuard<'static, Hub> {
@@ -330,10 +337,14 @@ pub fn take_asks() -> Vec<Ask> {
     asks
 }
 
-/// A DevTools answer arrived: hand it to whoever asked. Events have no id and are dropped.
+/// A DevTools message arrived: an answer goes to whoever asked; an event is kept for
+/// [`events`].
 fn answered(json: &str) {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return };
-    let Some(id) = v.get("id").and_then(Value::as_u64) else { return };
+    let Some(id) = v.get("id").and_then(Value::as_u64) else {
+        keep_event(json);
+        return;
+    };
     let Some(to) = hub().waiting.remove(&id) else { return };
     let answer = match v.get("error") {
         Some(e) => Err(e["message"].as_str().unwrap_or("DevTools refused").to_owned()),
@@ -342,11 +353,50 @@ fn answered(json: &str) {
     let _ = to.send(answer);
 }
 
+fn keep_event(json: &str) {
+    if json.len() > EVENTS_BYTES / 4 {
+        return;
+    }
+    let mut hub = hub();
+    hub.events_bytes += json.len();
+    hub.events.push_back(json.into());
+    while hub.events.len() > EVENTS_CAP || hub.events_bytes > EVENTS_BYTES {
+        let Some(old) = hub.events.pop_front() else { break };
+        hub.events_bytes -= old.len();
+    }
+}
+
+/// Takes the page's DevTools events kept since last time, oldest first, keeping those whose
+/// method starts with `prefix` (all when empty). Agents turn a domain on first
+/// (`Runtime.enable`, `Network.enable`, `Log.enable`) for its events to arrive.
+pub fn events(prefix: &str, limit: usize) -> Vec<Value> {
+    let taken = {
+        let mut hub = hub();
+        hub.events_bytes = 0;
+        let taken = std::mem::take(&mut hub.events);
+        hub.events.shrink_to(64);
+        taken
+    };
+    taken
+        .iter()
+        .filter_map(|e| serde_json::from_str::<Value>(e).ok())
+        .filter(|v| prefix.is_empty() || v["method"].as_str().is_some_and(|m| m.starts_with(prefix)))
+        .take(limit)
+        .collect()
+}
+
+/// Whether the browser is running.
+pub fn running() -> bool {
+    hub().pipe.is_some()
+}
+
 /// The browser quit: whoever is still waiting hears so.
 fn gone() {
     let waiting = {
         let mut hub = hub();
         hub.pipe = None;
+        hub.events.clear();
+        hub.events_bytes = 0;
         std::mem::take(&mut hub.waiting)
     };
     for (_, to) in waiting {

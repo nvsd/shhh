@@ -99,7 +99,8 @@ impl Shell {
         unsafe { window.setReleasedWhenClosed(false) };
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
-        window.setHasShadow(true);
+        // No shadow: its rim shows as a grey hairline around the black wrapper.
+        window.setHasShadow(false);
         // Above the menu bar, so the wrapper runs up into the notch; Shhh's island stays above
         // this, one level up.
         window.setLevel(NSStatusWindowLevel);
@@ -158,7 +159,6 @@ impl Shell {
         };
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        self.window.setHasShadow(size != Size::Full);
         self.window.setFrame_display(ns(lay.window), true);
         self.fit(lay);
         self.mask.setFrame(ns(from));
@@ -173,7 +173,6 @@ impl Shell {
             self.mask.setFrame(ns(Rect { x: 0.0, y: 0.0, w: lay.window.w, h: lay.window.h }));
             self.mask.setCornerRadius(lay.outer);
         });
-        self.window.invalidateShadow();
     }
 
     /// Folds the window back into the notch. [`Shell::hide`] takes it away after.
@@ -229,6 +228,14 @@ impl Shell {
             view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         }
         self.fit(self.layout.get());
+    }
+
+    /// CEF is closing the page: take its view out of the window.
+    pub fn release(&self) {
+        // SAFETY: as in `adopt`; the view is still alive while CEF closes it.
+        if let Some(view) = self.cef.take().and_then(|v| unsafe { v.as_ref() }) {
+            view.removeFromSuperview();
+        }
     }
 
     fn fit(&self, lay: Layout) {

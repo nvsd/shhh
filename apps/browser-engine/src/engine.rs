@@ -126,13 +126,18 @@ fn place(size: Size, drop: bool) {
     browser_host_create_browser(Some(&info), Some(&mut client), Some(&CefString::from(go.as_str())), Some(&settings), None, None);
 }
 
+/// How long the browser may take to close before the process ends without it, in ms.
+const CLOSE_GRACE_MS: i64 = 1500;
+
 fn quit() {
     match browser() {
-        // The process ends in `on_before_close`.
+        // The process ends in `on_before_close`, or after a grace period if CEF never gets there.
         Some(b) => {
             if let Some(host) = b.host() {
                 host.close_browser(1);
             }
+            let mut task = Exit::new();
+            post_delayed_task(ThreadId::UI, Some(&mut task), CLOSE_GRACE_MS);
         }
         None => quit_message_loop(),
     }
@@ -219,6 +224,16 @@ wrap_task! {
             if let Some(cmd) = self.cmd.borrow_mut().take() {
                 command(cmd);
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct Exit;
+
+    impl Task {
+        fn execute(&self) {
+            quit_message_loop();
         }
     }
 }
@@ -322,6 +337,17 @@ wrap_life_span_handler! {
             if let (Some(frame), Some(url)) = (browser.and_then(|b| b.main_frame()), target_url) {
                 frame.load_url(Some(url));
             }
+            1
+        }
+
+        /// The window is ours and borderless, so CEF's usual close (asking the window to close)
+        /// would go nowhere: take CEF's view out of the window instead, and CEF finishes.
+        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            ENGINE.with_borrow(|e| {
+                if let Some(shell) = e.as_ref().and_then(|e| e.shell.as_ref()) {
+                    shell.release();
+                }
+            });
             1
         }
 

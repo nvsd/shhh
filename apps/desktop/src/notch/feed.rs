@@ -46,6 +46,10 @@ pub struct Feed {
     following: Following,
     /// The AI account new chats start on, once one is signed in.
     ai: Option<AccountId>,
+    /// The AI accounts that can answer, as (account, name, detail), for the picker.
+    answerers: Vec<(AccountId, String, String)>,
+    /// The one the person picked ([`crate::choices`]), if any.
+    ask: Option<AccountId>,
     chat: Chat,
     seen: Seen,
     lookup: Lookup,
@@ -96,7 +100,8 @@ pub struct Got {
 
 impl Feed {
     pub fn start() -> Feed {
-        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing, lookup: Lookup::Stale, troubled: Vec::new() }
+        let ask = crate::choices::load().ask.map(|id| AccountId(id.into()));
+        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, answerers: Vec::new(), ask, chat: Chat::Fresh, seen: Seen::Nothing, lookup: Lookup::Stale, troubled: Vec::new() }
     }
 
     /// Load a conversation for a panel, and follow its changes.
@@ -187,12 +192,33 @@ impl Feed {
         self.troubled = now;
     }
 
+    /// The AI accounts that can answer typed questions, and the one that does.
+    pub fn answerers(&self) -> (&[(AccountId, String, String)], Option<&AccountId>) {
+        (&self.answerers, self.ai.as_ref())
+    }
+
+    /// Answer typed questions with `account` from now on, in a new chat.
+    pub fn ask_with(&mut self, account: AccountId) {
+        let mut choices = crate::choices::load();
+        choices.ask = Some(account.as_str().into());
+        crate::choices::save(&choices);
+        self.ai = Some(account.clone());
+        self.ask = Some(account);
+        self.chat = Chat::Fresh;
+    }
+
     pub fn drain(&mut self) -> Got {
         let mut got = Got::default();
         for update in self.bridge.drain() {
             match update {
                 Update::Data { accounts, convos } => {
-                    self.ai = first_ai(&accounts);
+                    self.answerers = accounts
+                        .iter()
+                        .filter(|a| a.channel == Channel::Ai && crate::model::chat_name(&a.id).is_some())
+                        .map(|a| (a.id.clone(), a.label.clone(), a.handle.clone()))
+                        .collect();
+                    let picked = self.ask.as_ref().filter(|id| self.answerers.iter().any(|(a, ..)| a == *id));
+                    self.ai = picked.cloned().or_else(|| first_ai(&accounts));
                     self.report_trouble(&accounts);
                     let rows = inbox(&convos);
                     got.arrived |= self.arrived(&rows, &convos);

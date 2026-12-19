@@ -437,6 +437,29 @@ fn tabs(s: &Notch, open: Option<Drawer>) -> El {
         .child(tab("tab-inbox", format!("Inbox {}", s.inbox.len()), Drawer::Inbox))
         .child(tab("tab-agents", format!("Agents {}", s.agents.len()), Drawer::Agents))
         .child(tab("tab-chat", "Chat".into(), Drawer::Chat))
+        .child(spacer())
+        .child(model_chip("pick-voice", "/voice", s.voice_chip()))
+        .child(model_chip("pick-ask", "/ask", s.ask_chip()))
+}
+
+/// A model picker: shows what's in use, and pressing it lists the choices under the composer.
+fn model_chip(key: &'static str, command: &'static str, label: String) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(TABS)
+        .px(10.0)
+        .radius(TABS / 2.0)
+        .center()
+        .hover_fill(hover())
+        .cursor(Cursor::Pointer)
+        .child(text(format!("{label} ▾")).font(META).color(ink2()))
+        .on_press(move |s: &mut Notch, tx: &mut Tx| {
+            s.input.replace_text(command);
+            s.sel = 0;
+            tx.focus("input", false);
+        })
 }
 
 fn drawer_list(key: &'static str) -> El {

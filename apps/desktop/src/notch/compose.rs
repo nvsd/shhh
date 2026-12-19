@@ -17,6 +17,10 @@ pub enum Command {
     Draft,
     New,
     Connect(&'static ConnectorSpec),
+    /// Talk with this one of [`crate::choices::VOICE_MODELS`].
+    Voice(usize),
+    /// Answer typed questions with this one of the feed's AI accounts.
+    Ask(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +72,7 @@ impl Notch {
                     ("Draft a reply".into(), "AI writes it, you send it".into(), None, Command::Draft),
                     ("New message".into(), "Pick who it goes to".into(), None, Command::New),
                 ];
+                all.extend(self.model_options());
                 for spec in connectors::prompt_specs() {
                     all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Some(spec.brand), Command::Connect(spec)));
                 }
@@ -177,7 +182,65 @@ impl Notch {
                 tx.focus("input", false);
             }
             Command::Connect(spec) => self.start_sign_in(spec, tx),
+            Command::Voice(i) => self.pick_voice(i, tx),
+            Command::Ask(i) => self.pick_ask(i, tx),
         }
+    }
+
+    /// The model pickers' rows: `/voice` lists voice models, `/ask` the AI accounts.
+    fn model_options(&self) -> Vec<(String, String, Option<Brand>, Command)> {
+        let (voice, ..) = crate::choices::voice();
+        let mut all: Vec<_> = crate::choices::VOICE_MODELS
+            .iter()
+            .enumerate()
+            .map(|(i, (model, name, _))| {
+                let sub = if *model == voice { "Voice model, in use" } else { "Voice model for talking" };
+                (format!("Voice: {name}"), sub.to_owned(), None, Command::Voice(i))
+            })
+            .collect();
+        if let Source::Live(feed) = &self.source {
+            let (answerers, current) = feed.answerers();
+            for (i, (id, name, detail)) in answerers.iter().enumerate() {
+                let sub = if current == Some(id) { format!("{detail} · answers now") } else { detail.clone() };
+                all.push((format!("Ask {name}"), sub, None, Command::Ask(i)));
+            }
+        }
+        all
+    }
+
+    /// The voice picker's label: the model `/talk` uses.
+    pub(super) fn voice_chip(&self) -> String {
+        format!("Voice: {}", crate::choices::voice().2)
+    }
+
+    /// The answer picker's label: who answers typed questions.
+    pub(super) fn ask_chip(&self) -> String {
+        let who = match &self.source {
+            Source::Live(feed) => {
+                let (answerers, current) = feed.answerers();
+                answerers.iter().find(|(id, ..)| Some(id) == current).map(|(_, name, _)| name.clone())
+            }
+            Source::Demo { .. } => None,
+        };
+        format!("Ask: {}", who.as_deref().unwrap_or("none"))
+    }
+
+    fn pick_voice(&mut self, i: usize, tx: &mut Tx) {
+        let Some((model, name, _)) = crate::choices::VOICE_MODELS.get(i) else { return };
+        let mut choices = crate::choices::load();
+        choices.voice = Some((*model).into());
+        crate::choices::save(&choices);
+        let when = if self.talk.talking() { "from your next conversation" } else { "when you talk" };
+        self.note(false, format!("Shhh uses {name} {when}."));
+        self.show(super::Drawer::Chat, tx);
+    }
+
+    fn pick_ask(&mut self, i: usize, tx: &mut Tx) {
+        let Source::Live(feed) = &mut self.source else { return };
+        let Some((id, name, _)) = feed.answerers().0.get(i).cloned() else { return };
+        feed.ask_with(id);
+        self.note(false, format!("{name} answers what you type to Shhh now, in a new chat."));
+        self.show(super::Drawer::Chat, tx);
     }
 }
 

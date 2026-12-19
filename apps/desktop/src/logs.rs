@@ -33,7 +33,7 @@ pub fn init(stderr: bool) {
     });
     let err_layer = (stderr && std::env::var_os("SHHH_LOG").is_some())
         .then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_filter(filter()));
-    let _ = tracing_subscriber::registry().with(file_layer).with(err_layer).try_init();
+    let _ = tracing_subscriber::registry().with(file_layer).with(err_layer).with(crate::problems::Catch).try_init();
     install_panic_hook();
 }
 

@@ -49,6 +49,9 @@ pub struct Feed {
     chat: Chat,
     seen: Seen,
     lookup: Lookup,
+    /// Accounts that were having trouble at the last snapshot, and why, so each new trouble
+    /// is reported once.
+    troubled: Vec<(AccountId, String)>,
 }
 
 /// Whether the `@` directory matches the store.
@@ -93,7 +96,7 @@ pub struct Got {
 
 impl Feed {
     pub fn start() -> Feed {
-        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing, lookup: Lookup::Stale }
+        Feed { bridge: Bridge::start(), following: Following::Chat, ai: None, chat: Chat::Fresh, seen: Seen::Nothing, lookup: Lookup::Stale, troubled: Vec::new() }
     }
 
     /// Load a conversation for a panel, and follow its changes.
@@ -165,12 +168,32 @@ impl Feed {
         }
     }
 
+    /// An account that just started having trouble ("phone offline", retrying after an
+    /// error) is a problem worth showing; one that stays in trouble isn't shown again.
+    fn report_trouble(&mut self, accounts: &[AccountView]) {
+        let now: Vec<(AccountId, String)> = accounts
+            .iter()
+            .filter_map(|a| match &a.state {
+                AccountState::Degraded(why) => Some((a.id.clone(), why.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, why) in &now {
+            if !self.troubled.iter().any(|(was, said)| was == id && said == why) {
+                let name = accounts.iter().find(|a| a.id == *id).map_or("An account", |a| a.label.as_str());
+                crate::problems::report(format!("{name}: {why}"));
+            }
+        }
+        self.troubled = now;
+    }
+
     pub fn drain(&mut self) -> Got {
         let mut got = Got::default();
         for update in self.bridge.drain() {
             match update {
                 Update::Data { accounts, convos } => {
                     self.ai = first_ai(&accounts);
+                    self.report_trouble(&accounts);
                     let rows = inbox(&convos);
                     got.arrived |= self.arrived(&rows, &convos);
                     got.inbox = Some(rows);
@@ -213,7 +236,7 @@ impl Feed {
                     Err(e) => got.notes.push(plain(&e)),
                 },
                 Update::CatchUp(result) => got.notes.push(result.unwrap_or_else(|e| plain(&e))),
-                Update::Error(e) => got.notes.push(e),
+                Update::Error(e) => crate::problems::report(e),
                 Update::VoiceAuth(auth) => got.voice_auth = Some(auth),
                 Update::VoiceTool { id, answer } => got.voice_tools.push((id, answer)),
                 Update::VoiceProgress(line) => got.notes.push(line),

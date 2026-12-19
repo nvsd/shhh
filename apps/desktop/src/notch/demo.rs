@@ -91,6 +91,10 @@ impl Notch {
             "listening" => Island::Listening,
             "talking" => Island::Talking,
             "arrival" => Island::Arrival { at: 0.0 },
+            "problem" => {
+                s.problem = "Couldn't reach Discord: the connection timed out".into();
+                Island::Problem { at: 0.0 }
+            }
             "slash" => {
                 s.input.replace_text("/");
                 Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }

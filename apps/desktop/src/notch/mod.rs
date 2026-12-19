@@ -69,6 +69,8 @@ const LEAVE_GRACE: f64 = 0.5;
 const CHAT_CAP: usize = 50;
 /// How long a new message shows before the island folds back into the notch.
 const ARRIVAL_SHOW: f64 = 4.0;
+/// How long a problem stays dropped down.
+const PROBLEM_SHOW: f64 = 6.0;
 /// How long the wings stay out on a hover before folding on their own.
 const PEEK_SHOW: f64 = 6.0;
 
@@ -109,6 +111,8 @@ pub enum Island {
     Talking,
     /// Dropped down to show the newest message, since `at` (seconds on the app clock).
     Arrival { at: f64 },
+    /// Dropped down in red since `at`: something isn't working ([`Notch::problem`]).
+    Problem { at: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +130,8 @@ pub enum Event {
     Sent,
     /// A message arrived at `now` and nothing is holding it back.
     Arrive { now: f64 },
+    /// Something stopped working at `now` ([`crate::problems`]).
+    Fail { now: f64 },
     /// A timer came due. `typing` says whether the composer holds text.
     Tick { now: f64, typing: bool },
 }
@@ -182,6 +188,24 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         }
         (Arrival { at }, Event::Tick { now, .. }) if now - at >= ARRIVAL_SHOW => Rest,
         (Arrival { .. }, Event::Escape) => Rest,
+        (Rest | Peek { .. } | Arrival { .. } | Problem { .. }, Event::Fail { now }) => {
+            fx.push(Effect::WakeAfter(PROBLEM_SHOW));
+            Problem { at: now }
+        }
+        (Problem { .. }, Event::Press) => {
+            fx.push(Effect::FocusInput);
+            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
+        }
+        (Problem { at }, Event::Tick { now, .. }) if now - at >= PROBLEM_SHOW => Rest,
+        (Problem { .. }, Event::Escape) => Rest,
+        (Problem { .. }, Event::Mic) => {
+            fx.push(Effect::Listen);
+            Listening
+        }
+        (Problem { .. }, Event::Talk) => {
+            fx.push(Effect::Converse);
+            Talking
+        }
         (Open { drawer, .. }, Event::Enter { .. }) => Open { drawer, pointer: Pointer::Inside },
         (Open { drawer, .. }, Event::Leave { now }) => {
             fx.push(Effect::WakeAfter(LEAVE_GRACE));
@@ -327,6 +351,8 @@ pub struct Notch {
     pub agents: Vec<Agent>,
     pub chat: Vec<Said>,
     pub source: Source,
+    /// The latest thing that stopped working, shown while the island is [`Island::Problem`].
+    pub problem: Box<str>,
     /// Dictation and conversation.
     talk: voice::Talk,
     /// Paint a menu bar and wallpaper behind the island, for headless renders.
@@ -354,6 +380,7 @@ impl Notch {
             agents: Vec::new(),
             chat: Vec::new(),
             source,
+            problem: "".into(),
             talk: voice::Talk::new(),
             stage: false,
             canvas_w: SIZE.0,
@@ -666,6 +693,17 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
         s.note(false, text);
         changed = true;
     }
+    let problems = crate::problems::drain();
+    if let Some(last) = problems.last() {
+        s.problem = last.clone();
+        if matches!(s.island, Island::Rest | Island::Peek { .. } | Island::Arrival { .. } | Island::Problem { .. }) {
+            s.on(Event::Fail { now: clock }, tx);
+        }
+        changed = true;
+    }
+    for line in problems {
+        s.note(false, line.into());
+    }
     if arrived && s.hold == Hold::Off && matches!(s.island, Island::Rest | Island::Peek { .. } | Island::Arrival { .. }) {
         s.on(Event::Arrive { now: clock }, tx);
         changed = true;
@@ -675,7 +713,7 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
         s.on(Event::Press, tx);
         changed = true;
     }
-    if matches!(s.island, Island::Open { pointer: Pointer::Gone { .. }, .. } | Island::Arrival { .. } | Island::Peek { .. }) {
+    if matches!(s.island, Island::Open { pointer: Pointer::Gone { .. }, .. } | Island::Arrival { .. } | Island::Problem { .. } | Island::Peek { .. }) {
         let before = s.island;
         // A sign-in in progress keeps the island open, like typing does.
         let typing = s.typing() || s.sign_in != SignIn::Idle;
@@ -712,6 +750,7 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("listening", |s| *s = Notch::scene("listening")),
             ("talking", |s| *s = Notch::scene("talking")),
             ("arrival", |s| *s = Notch::scene("arrival")),
+            ("problem", |s| *s = Notch::scene("problem")),
             ("slash", |s| *s = Notch::scene("slash")),
             ("at", |s| *s = Notch::scene("at")),
             ("at-search", |s| *s = Notch::scene("at-search")),
@@ -772,6 +811,7 @@ fn open(make: fn((f32, f32)) -> Notch) {
             })
             .setup(|s: &mut Notch, waker| {
                 s.talk.set_waker(waker.clone());
+                crate::problems::set_waker(waker.clone());
                 if let Source::Live(feed) = &s.source {
                     feed.set_waker(waker);
                 }

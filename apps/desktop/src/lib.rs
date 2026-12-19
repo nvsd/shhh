@@ -23,6 +23,7 @@ pub mod notch;
 pub mod ops;
 pub mod plain;
 pub mod presence;
+pub mod problems;
 pub mod rank;
 pub mod sample;
 pub mod sandbox;

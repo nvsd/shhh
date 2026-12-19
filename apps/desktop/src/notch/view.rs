@@ -65,7 +65,7 @@ fn island_size(s: &Notch) -> (f32, f32) {
         Island::Rest => (nw, nh),
         Island::Peek { .. } => (nw + 2.0 * PEEK_WING, nh),
         Island::Listening | Island::Talking => (nw + 2.0 * LISTEN_WING, nh + 4.0),
-        Island::Arrival { .. } => (ARRIVAL_W, nh + ROW + 8.0),
+        Island::Arrival { .. } | Island::Problem { .. } => (ARRIVAL_W, nh + ROW + 8.0),
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
             let listing = compose::menu(&s.input.text).is_some();
@@ -105,6 +105,7 @@ fn glow(s: &Notch) -> El {
         Island::Listening => Some(oklcha(0.68, 0.17, 255.0, 0.85)),
         Island::Talking => Some(oklcha(0.72, 0.16, 165.0, 0.85)),
         Island::Arrival { .. } => Some(oklcha(0.76, 0.15, 55.0, 0.6)),
+        Island::Problem { .. } => Some(oklcha(0.64, 0.21, 25.0, 0.7)),
         _ => None,
     };
     let radius = island_radius(s);
@@ -134,7 +135,7 @@ fn island_radius(s: &Notch) -> f32 {
     match s.island {
         Island::Rest => 10.0,
         Island::Peek { .. } | Island::Listening | Island::Talking => 16.0,
-        Island::Arrival { .. } => 24.0,
+        Island::Arrival { .. } | Island::Problem { .. } => 24.0,
         Island::Open { .. } => 28.0,
     }
 }
@@ -197,6 +198,7 @@ fn wings(s: &Notch) -> El {
         Island::Rest => (el(), el()),
         Island::Peek { .. } => (newest(s), count(s.alerts.len() + s.inbox.len())),
         Island::Arrival { .. } => (newest(s), text("now").font(META).color(ink3())),
+        Island::Problem { .. } => (el().size(10.0, 10.0).radius(5.0).fill(bad()), text("now").font(META).color(ink3())),
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
             waveform(live(), "Listening"),
@@ -273,6 +275,7 @@ fn body(s: &Notch) -> El {
     let drawer = match s.island {
         Island::Open { drawer, .. } => drawer,
         Island::Arrival { .. } => return arrival(s),
+        Island::Problem { .. } => return problem(s),
         _ => return col().key("body").w_full().opacity(0.0).inert(),
     };
     let listing = compose::menu(&s.input.text).is_some();
@@ -306,6 +309,21 @@ fn arrival(s: &Notch) -> El {
         .opacity(1.0)
         .opacity_motion(FADE_IN)
         .child(line("arrival".into(), Some(r.brand), &r.title, &r.body, el()))
+}
+
+/// Something stopped working: what, in a line. A click opens the Chat drawer with the rest.
+fn problem(s: &Notch) -> El {
+    col()
+        .key("body")
+        .w_full()
+        .px(14.0)
+        .opacity(1.0)
+        .opacity_motion(FADE_IN)
+        .child(line("problem".into(), None, "Something isn't working", &s.problem, el()))
+}
+
+fn bad() -> Color {
+    oklcha(0.64, 0.21, 25.0, 1.0)
 }
 
 fn composer(s: &Notch) -> El {

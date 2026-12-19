@@ -208,6 +208,10 @@ pub fn start(waker: Option<Waker>) -> Result<Link, String> {
         .and_then(|()| std::fs::File::create(data.join("logs").join("browser.log")))
         .map_or_else(|_| Stdio::null(), Stdio::from);
     let mut child = Command::new(&exe)
+        // Chromium's guard against its files being replaced mid-run copies the app at launch,
+        // and its clean-up helper crashes inside Shhh.app, leaving the copies behind. Shhh
+        // closes the browser before an update replaces it, so the guard isn't needed.
+        .arg("--disable-features=MacAppCodeSignClone")
         .env("SHHH_BROWSER_DATA", data.join("browser"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

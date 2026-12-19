@@ -2,7 +2,7 @@
 
 use shhh_core::Channel;
 
-use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, Pointer, Row, STAGE, Said, Source, To, sign_in};
+use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, To, sign_in};
 use crate::ui::icons::Brand;
 use sign_in::SignIn;
 
@@ -60,13 +60,15 @@ impl Notch {
         let mut s = Notch::staged();
         s.island = match name {
             "peek" => Island::Peek { at: 0.0 },
-            "open" => Island::Open { drawer: None, pointer: Pointer::Inside },
-            "inbox" => Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside },
+            "open" => Island::Open { drawer: None, pointer: Pointer::Inside, call: OnCall::No },
+            "inbox" => Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No },
             "reply" => {
                 s.to = To::Person { name: "Priya".into(), thread: None };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
-            "agents" => Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside },
+            "agents" => Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside, call: OnCall::No },
+            // The voice model opened the inbox mid-conversation.
+            "on-call" => Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::Yes },
             "detail" => {
                 s.to = To::Person { name: "Priya".into(), thread: None };
                 s.panel = super::detail::Panel::Detail {
@@ -81,12 +83,12 @@ impl Notch {
                         Said { mine: false, text: s.inbox[0].body.clone() },
                     ],
                 };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
             "chat" => {
                 s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
                 s.chat.push(Said { mine: false, text: answer("What's left before the demo?") });
-                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::No }
             }
             "listening" => Island::Listening,
             "talking" => Island::Talking,
@@ -97,27 +99,27 @@ impl Notch {
             }
             "slash" => {
                 s.input.replace_text("/");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at" => {
                 s.input.replace_text("@");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at-search" => {
                 s.input.replace_text("@cl");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at-server" => {
                 s.input.replace_text("@");
                 s.at = super::at::Scope::Server { id: "rune".into(), name: "Rune".into() };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
             }
             "sign-in" => {
                 s.sign_in = SignIn::Active {
                     who: "Discord",
                     step: sign_in::Step::Qr { data: "https://discord.com/ra/sample".into(), hint: "Scan with the Discord app on your phone.".into() },
                 };
-                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
+                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::No }
             }
             _ => Island::Rest,
         };

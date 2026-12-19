@@ -19,9 +19,11 @@
 
 mod at;
 mod compose;
+mod control;
 mod demo;
 mod detail;
 mod feed;
+mod island;
 mod nav;
 mod sign_in;
 mod view;
@@ -38,6 +40,7 @@ use std::time::Duration;
 use crate::connectors::ConnectorSpec;
 use crate::ui::icons::Brand;
 use sign_in::SignIn;
+pub use island::{Drawer, Effect, Event, Island, OnCall, Pointer, step};
 pub use view::view;
 
 // ── Geometry ────────────────────────────────────────────────────────────────────────────────
@@ -64,195 +67,8 @@ const GAP: f32 = 10.0;
 pub const SIZE: (f32, f32) = (OPEN_W + 80.0, 480.0);
 /// The fake screen headless renders draw on: wide enough for a menu bar either side.
 const STAGE: (f32, f32) = (1000.0, 480.0);
-/// How long the pointer may be gone before an open island with nothing typed folds away.
-const LEAVE_GRACE: f64 = 0.5;
 /// The most lines the Shhh drawer keeps.
 const CHAT_CAP: usize = 50;
-/// How long a new message shows before the island folds back into the notch.
-const ARRIVAL_SHOW: f64 = 4.0;
-/// How long a problem stays dropped down.
-const PROBLEM_SHOW: f64 = 6.0;
-/// How long the wings stay out on a hover before folding on their own.
-const PEEK_SHOW: f64 = 6.0;
-
-// ── State machine ───────────────────────────────────────────────────────────────────────────
-
-/// What the open island shows under the composer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drawer {
-    /// What came to you.
-    Inbox,
-    /// Coding agents at work.
-    Agents,
-    /// Your conversation with Shhh.
-    Chat,
-}
-
-/// Where the pointer is, while the island is open.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pointer {
-    Inside,
-    /// Gone since `at` (seconds on the app clock).
-    Gone { at: f64 },
-}
-
-/// The island's shape, and so what it shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Island {
-    /// Exactly the notch: invisible.
-    Rest,
-    /// Wings beside the camera since `at`: what is waiting, at a glance. They fold on their
-    /// own after a while, in case the pointer left without the island hearing (a Space switch).
-    Peek { at: f64 },
-    /// The composer under the camera, with a drawer below it when one is chosen.
-    Open { drawer: Option<Drawer>, pointer: Pointer },
-    /// A pill around the camera with a live waveform: Shhh is taking down what you say.
-    Listening,
-    /// The pill, quiet and grey: a conversation is connecting and can't hear you yet.
-    Connecting,
-    /// The same pill in another colour: a spoken conversation with Shhh, connected and hearing.
-    Talking,
-    /// Dropped down to show the newest message, since `at` (seconds on the app clock).
-    Arrival { at: f64 },
-    /// Dropped down in red since `at`: something isn't working ([`Notch::problem`]).
-    Problem { at: f64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Event {
-    Enter { now: f64 },
-    Leave { now: f64 },
-    Press,
-    Escape,
-    Mic,
-    /// `/talk`: start a conversation.
-    Talk,
-    /// The conversation connected: it hears you now.
-    VoiceReady,
-    /// Dictation or the conversation stopped on its own (an error, the other side hung up).
-    VoiceEnded,
-    Pick(Drawer),
-    Sent,
-    /// A message arrived at `now` and nothing is holding it back.
-    Arrive { now: f64 },
-    /// Something stopped working at `now` ([`crate::problems`]).
-    Fail { now: f64 },
-    /// A timer came due. `typing` says whether the composer holds text.
-    Tick { now: f64, typing: bool },
-    /// Something else took the keyboard (the browser dropped down): fold away.
-    Dismiss,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Effect {
-    FocusInput,
-    WakeAfter(f64),
-    /// Start dictating.
-    Listen,
-    /// Listening ended: put what was heard in the composer.
-    Transcribe,
-    /// Listening was dismissed: throw the words away.
-    CancelListen,
-    /// Start a conversation.
-    Converse,
-    /// End the conversation.
-    Hangup,
-    /// The arrival was clicked: reply to it.
-    OpenNewest,
-}
-
-/// The one transition function. Effects are returned for the caller to run.
-pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
-    use Island::*;
-    let mut fx = Vec::new();
-    let next = match (*island, event) {
-        (Rest, Event::Enter { now }) => {
-            fx.push(Effect::WakeAfter(PEEK_SHOW));
-            Peek { at: now }
-        }
-        (Peek { .. }, Event::Leave { .. }) => Rest,
-        (Peek { at }, Event::Tick { now, .. }) if now - at >= PEEK_SHOW => Rest,
-        (Rest | Peek { .. }, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
-        }
-        (Rest | Peek { .. } | Arrival { .. } | Open { .. }, Event::Mic) => {
-            fx.push(Effect::Listen);
-            Listening
-        }
-        (Rest | Peek { .. } | Arrival { .. } | Open { .. }, Event::Talk) => {
-            fx.push(Effect::Converse);
-            Connecting
-        }
-        (Connecting, Event::VoiceReady) => Talking,
-        (Rest | Peek { .. } | Arrival { .. }, Event::Arrive { now }) => {
-            fx.push(Effect::WakeAfter(ARRIVAL_SHOW));
-            Arrival { at: now }
-        }
-        (Arrival { .. }, Event::Press) => {
-            fx.push(Effect::OpenNewest);
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside }
-        }
-        (Arrival { at }, Event::Tick { now, .. }) if now - at >= ARRIVAL_SHOW => Rest,
-        (Arrival { .. }, Event::Escape) => Rest,
-        (Rest | Peek { .. } | Arrival { .. } | Problem { .. }, Event::Fail { now }) => {
-            fx.push(Effect::WakeAfter(PROBLEM_SHOW));
-            Problem { at: now }
-        }
-        (Problem { .. }, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
-        }
-        (Problem { at }, Event::Tick { now, .. }) if now - at >= PROBLEM_SHOW => Rest,
-        (Problem { .. }, Event::Escape) => Rest,
-        (Problem { .. }, Event::Mic) => {
-            fx.push(Effect::Listen);
-            Listening
-        }
-        (Problem { .. }, Event::Talk) => {
-            fx.push(Effect::Converse);
-            Talking
-        }
-        (Open { drawer, .. }, Event::Enter { .. }) => Open { drawer, pointer: Pointer::Inside },
-        (Open { drawer, .. }, Event::Leave { now }) => {
-            fx.push(Effect::WakeAfter(LEAVE_GRACE));
-            Open { drawer, pointer: Pointer::Gone { at: now } }
-        }
-        (Open { pointer: Pointer::Gone { at }, .. }, Event::Tick { now, typing: false }) if now - at >= LEAVE_GRACE => {
-            Rest
-        }
-        (Open { drawer: Some(_), pointer }, Event::Escape) => Open { drawer: None, pointer },
-        (Open { drawer: None, .. }, Event::Escape) => Rest,
-        (Open { .. } | Peek { .. }, Event::Dismiss) => Rest,
-        (Open { drawer, pointer }, Event::Pick(pick)) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: if drawer == Some(pick) { None } else { Some(pick) }, pointer }
-        }
-        (Open { pointer, .. }, Event::Sent) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer }
-        }
-        (Listening, Event::Mic | Event::Press) => {
-            fx.push(Effect::Transcribe);
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
-        }
-        (Listening, Event::Escape) => {
-            fx.push(Effect::CancelListen);
-            Rest
-        }
-        (Connecting | Talking, Event::Mic | Event::Press | Event::Escape) => {
-            fx.push(Effect::Hangup);
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside }
-        }
-        (Listening | Connecting | Talking, Event::VoiceEnded) => Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside },
-        (same, _) => same,
-    };
-    *island = next;
-    fx
-}
 
 // ── Model ───────────────────────────────────────────────────────────────────────────────────
 
@@ -762,6 +578,7 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("chat", |s| *s = Notch::scene("chat")),
             ("listening", |s| *s = Notch::scene("listening")),
             ("talking", |s| *s = Notch::scene("talking")),
+            ("on-call", |s| *s = Notch::scene("on-call")),
             ("arrival", |s| *s = Notch::scene("arrival")),
             ("problem", |s| *s = Notch::scene("problem")),
             ("slash", |s| *s = Notch::scene("slash")),

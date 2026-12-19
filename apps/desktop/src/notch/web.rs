@@ -55,12 +55,12 @@ impl Notch {
     pub(super) fn browse(&mut self, to: Option<String>, tx: &mut Tx) {
         self.web_on(browser::Event::Open { url: to, size: None }, tx);
         // The browser has the keyboard now: fold the island away.
-        self.on(Event::Dismiss, tx);
+        self.on(Event::Fold, tx);
     }
 
     pub(super) fn browser_size(&mut self, size: Size, tx: &mut Tx) {
         self.web_on(browser::Event::Size(size), tx);
-        self.on(Event::Dismiss, tx);
+        self.on(Event::Fold, tx);
     }
 
     pub(super) fn close_browser(&mut self, tx: &mut Tx) {

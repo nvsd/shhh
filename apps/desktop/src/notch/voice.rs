@@ -23,9 +23,12 @@ use crate::talk::VoiceAuth;
 /// How the conversation's model is asked to behave: it talks, and hands every piece of work
 /// to the worker ([`crate::harness`]).
 const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of the user's Mac. \
-You coordinate; you have no hands. For anything beyond small talk (their messages, people, \
-replies, summaries, sending) call delegate with the whole task in plain words, say briefly that \
-you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
+You run the app directly with its quick tools: look (what's on screen and waiting), show and \
+hide (the panel and its inbox, agents and chat drawers), open_message, set_voice_model, \
+set_answerer, hold, write (into the composer), stop_work and hang_up. Use them yourself, at \
+once, whenever the user asks to see, open, switch or control something. For real work (reading \
+whole conversations, finding things, people, replies, summaries, sending) call delegate with \
+the whole task in plain words, say briefly that you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
 lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
 and what it says, and only after the user says yes delegate the send with confirmed_send set \
 and the recipient and exact words in the task. If the user names who should do it (agy, \
@@ -152,6 +155,9 @@ impl Notch {
         let mut functions = Functions::default();
         let (name, description, parameters) = crate::harness::declaration();
         functions.add_app(name, description, parameters);
+        for (name, description, parameters) in super::control::declarations() {
+            functions.add_app(name, description.into(), parameters);
+        }
         self.talk.line = Line::Live { open: None, runs: Vec::new() };
         let out = self.talk.voice.converse_with(functions);
         self.absorb(out, tx);
@@ -170,6 +176,20 @@ impl Notch {
         if let Line::Live { runs, .. } = std::mem::replace(&mut self.talk.line, Line::Idle) {
             self.cancel_runs(runs);
         }
+    }
+
+    /// Stops every worker run the conversation started. Returns how many.
+    pub(super) fn stop_runs(&mut self) -> usize {
+        let runs = match &mut self.talk.line {
+            Line::Live { runs, .. } => std::mem::take(runs),
+            _ => Vec::new(),
+        };
+        let n = runs.len();
+        for id in &runs {
+            self.talk.voice.tool_result(id, json!({ "error": "Stopped by the user." }));
+        }
+        self.cancel_runs(runs);
+        n
     }
 
     fn cancel_runs(&mut self, ids: Vec<String>) {
@@ -195,7 +215,7 @@ impl Notch {
         let idle = matches!(self.talk.voice.state(), State::Idle { .. });
         let live = matches!(self.source, Source::Live(_));
         let waiting = matches!(self.talk.line, Line::Fetching);
-        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Connecting | Island::Talking) {
+        if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Connecting | Island::Talking | Island::Open { call: super::OnCall::Yes, .. }) {
             self.end_line();
             self.on(Event::VoiceEnded, tx);
             return true;
@@ -216,7 +236,7 @@ impl Notch {
                     tx.focus("input", false);
                 }
                 Output::Transcript { user, text } => self.transcript(user, &text),
-                Output::Run { call_id, call, args } => self.run_call(call_id, call, args),
+                Output::Run { call_id, call, args } => self.run_call(call_id, call, args, tx),
                 Output::CancelRuns(ids) => self.cancel_runs(ids),
                 // The notch shows it, and it stays in the Chat drawer.
                 Output::Error(why) => {
@@ -238,7 +258,13 @@ impl Notch {
         }
     }
 
-    fn run_call(&mut self, id: String, call: Call, args: Value) {
+    fn run_call(&mut self, id: String, call: Call, args: Value, tx: &mut Tx) {
+        if let Call::App { name } = &call
+            && let Some(answer) = self.control(name, &args, tx)
+        {
+            self.talk.voice.tool_result(&id, answer);
+            return;
+        }
         match (call, &self.source) {
             (Call::App { name }, Source::Live(feed)) => {
                 if let Line::Live { runs, .. } = &mut self.talk.line {

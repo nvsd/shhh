@@ -9,7 +9,7 @@ use rune::{
 
 use super::sign_in::{self, SignIn};
 use crate::ui::icons::Brand;
-use super::{detail, BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
+use super::{detail, BAR, Drawer, Event, GAP, Island, OnCall, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
 const GROW: Curve = Curve::tween(0.38, Easing::cubic(0.32, 1.25, 0.5, 1.0));
@@ -103,7 +103,7 @@ fn glow(s: &Notch) -> El {
     let (w, h) = island_size(s);
     let color = match s.island {
         Island::Listening => Some(oklcha(0.68, 0.17, 255.0, 0.85)),
-        Island::Talking => Some(oklcha(0.72, 0.16, 165.0, 0.85)),
+        Island::Talking | Island::Open { call: OnCall::Yes, .. } => Some(oklcha(0.72, 0.16, 165.0, 0.85)),
         Island::Arrival { .. } => Some(oklcha(0.76, 0.15, 55.0, 0.6)),
         Island::Problem { .. } => Some(oklcha(0.64, 0.21, 25.0, 0.7)),
         _ => None,
@@ -370,11 +370,11 @@ fn composer(s: &Notch) -> El {
         let talk = el()
             .key("send")
             .role("button")
-            .label("Talk")
+            .label(if matches!(s.island, Island::Open { call: OnCall::Yes, .. }) { "Hang up" } else { "Talk" })
             .size(32.0, 32.0)
             .radius(16.0)
             .center()
-            .fill(INK)
+            .fill(if matches!(s.island, Island::Open { call: OnCall::Yes, .. }) { talk() } else { INK })
             .cursor(Cursor::Pointer)
             .child(icon(&I_WAVE, 16.0).color(BLACK))
             .on_press(|s: &mut Notch, tx: &mut Tx| s.on(Event::Talk, tx));

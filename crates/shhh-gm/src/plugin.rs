@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use shhh_core::model::{Account, AccountState, MessageStatus};
-use shhh_core::{Channel, ThreadId};
+use shhh_core::{Channel, ThreadId, ThreadKind};
 use shhh_plugin::Manifest;
 use shhh_store::ThreadSummary;
 use shhh_sync::{EngineHandle, InboxQuery};
@@ -149,6 +149,7 @@ async fn list(engine: &EngineHandle, input: ListInput) -> ToolResult {
         .map(|t| Conversation {
             conversation: t.id.as_str(),
             with: &t.title,
+            group: t.kind == ThreadKind::Group,
             line: line(t.channel),
             unread: t.unread,
             last_activity: t.last_activity,
@@ -168,6 +169,8 @@ struct ListOutput<'a> {
 struct Conversation<'a> {
     conversation: &'a str,
     with: &'a str,
+    /// A group chat, not a one-on-one conversation.
+    group: bool,
     line: &'static str,
     unread: u32,
     last_activity: u64,
@@ -229,10 +232,11 @@ async fn read(engine: &EngineHandle, input: ReadInput<'_>) -> ToolResult {
     };
     let limit = clamp(input.limit, 20, 100);
     let id = thread.clone();
-    let messages = engine
-        .query(move |s| s.messages(&id, None, limit))
-        .await
-        .map_err(ToolError::from_display)?;
+    let (summary, messages) = engine.query(move |s| (s.thread(&id), s.messages(&id, None, limit))).await;
+    let summary = summary.map_err(ToolError::from_display)?;
+    let messages = messages.map_err(ToolError::from_display)?;
+    let with = summary.as_ref().map_or("", |t| t.title.as_str());
+    let group = summary.as_ref().is_some_and(|t| t.kind == ThreadKind::Group);
     let texts: Vec<Text<'_>> = messages
         .iter()
         .map(|m| Text {
@@ -253,12 +257,15 @@ async fn read(engine: &EngineHandle, input: ReadInput<'_>) -> ToolResult {
             status: status(&m.status),
         })
         .collect();
-    answer(&ReadOutput { conversation: thread.as_str(), texts })
+    answer(&ReadOutput { conversation: thread.as_str(), with, group, texts })
 }
 
 #[derive(Serialize)]
 struct ReadOutput<'a> {
     conversation: &'a str,
+    with: &'a str,
+    /// A group chat, not a one-on-one conversation.
+    group: bool,
     texts: Vec<Text<'a>>,
 }
 
@@ -301,16 +308,28 @@ async fn search(engine: &EngineHandle, input: SearchInput<'_>) -> ToolResult {
     // The store searches every network; ask for more so enough are texts after filtering.
     let query = input.query.into_owned();
     let hits = engine
-        .query(move |s| s.search(&query, limit.saturating_mul(4)))
+        .query(move |s| {
+            let hits = s.search(&query, limit.saturating_mul(4))?;
+            // Whether each hit's conversation is a group chat.
+            Ok::<_, shhh_sync::StoreError>(
+                hits.into_iter()
+                    .filter(|h| is_texts(&h.thread))
+                    .take(limit as usize)
+                    .map(|h| {
+                        let group = s.thread(&h.thread).ok().flatten().is_some_and(|t| t.kind == ThreadKind::Group);
+                        (h, group)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
         .await
         .map_err(ToolError::from_display)?;
     let matches: Vec<Match<'_>> = hits
         .iter()
-        .filter(|h| is_texts(&h.thread))
-        .take(limit as usize)
-        .map(|h| Match {
+        .map(|(h, group)| Match {
             conversation: h.thread.as_str(),
             with: &h.thread_title,
+            group: *group,
             line: line(h.channel),
             from: if h.from_me { "me" } else { &h.sender_name },
             sent_at: h.sent_at,
@@ -329,6 +348,8 @@ struct SearchOutput<'a> {
 struct Match<'a> {
     conversation: &'a str,
     with: &'a str,
+    /// A group chat, not a one-on-one conversation.
+    group: bool,
     line: &'static str,
     from: &'a str,
     sent_at: u64,

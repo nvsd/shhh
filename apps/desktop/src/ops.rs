@@ -183,7 +183,7 @@ impl Ops {
         Ok(json!(rows
             .iter()
             .map(|t| json!({
-                "id": t.id.as_str(), "channel": t.channel.key(), "kind": t.kind.key(),
+                "id": t.id.as_str(), "channel": t.channel.key(), "kind": t.kind.key(), "group": t.kind == ThreadKind::Group,
                 "title": t.title, "subtitle": t.subtitle, "unread": t.unread, "pinned": t.pinned,
                 "last_activity": t.last_activity, "preview": t.preview, "preview_from_me": t.preview_from_me,
             }))
@@ -221,7 +221,8 @@ impl Ops {
         }
         Ok(json!({
             "thread": {"id": summary.id.as_str(), "channel": summary.channel.key(), "title": summary.title,
-                       "subtitle": summary.subtitle, "unread": summary.unread},
+                       "subtitle": summary.subtitle, "unread": summary.unread,
+                       "kind": summary.kind.key(), "group": summary.kind == ThreadKind::Group},
             "participants": people.unwrap_or_default().iter().map(|p| json!({"name": p.name, "handle": p.handle, "me": p.is_me})).collect::<Vec<_>>(),
             "messages": messages,
         }))
@@ -312,20 +313,21 @@ impl Ops {
                     .into_iter()
                     .filter_map(|f| {
                         if let Some(h) = fts_map.get(&f.id) {
+                            let group = s.thread(&h.thread).ok().flatten().is_some_and(|t| t.kind == ThreadKind::Group);
                             return Some(json!({
-                                "message": h.message.as_str(), "thread": h.thread.as_str(), "thread_title": h.thread_title,
+                                "message": h.message.as_str(), "thread": h.thread.as_str(), "thread_title": h.thread_title, "group": group,
                                 "channel": h.channel.key(), "sender": if h.from_me { "Me" } else { &h.sender_name },
                                 "sent_at": h.sent_at, "snippet": h.snippet, "score": f.score,
                             }));
                         }
                         let msg = s.message(&f.id).ok().flatten()?;
                         let thread = s.thread(&msg.thread).ok().flatten();
-                        let (title, ch) = thread
-                            .map(|t| (t.title, t.channel))
-                            .unwrap_or_else(|| (String::new(), Channel::Other));
+                        let (title, ch, group) = thread
+                            .map(|t| (t.title, t.channel, t.kind == ThreadKind::Group))
+                            .unwrap_or_else(|| (String::new(), Channel::Other, false));
                         let snippet: String = msg.text.chars().take(120).collect();
                         Some(json!({
-                            "message": msg.id.as_str(), "thread": msg.thread.as_str(), "thread_title": title,
+                            "message": msg.id.as_str(), "thread": msg.thread.as_str(), "thread_title": title, "group": group,
                             "channel": ch.key(), "sender": if msg.from_me { "Me" } else { &msg.sender_name },
                             "sent_at": msg.sent_at, "snippet": snippet, "score": f.score,
                         }))

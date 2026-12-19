@@ -1,5 +1,5 @@
 //! What a voice conversation needs from the backend: a Gemini credential from the keychain, the
-//! Live model to talk to, and the app's own tools for the model to call.
+//! Live model to talk to, and its one tool, [`crate::harness`].
 //!
 //! The credential is read fresh for every conversation, so a Google sign-in's short-lived
 //! access token is always new. It never leaves memory: not the database, the log or config.
@@ -11,11 +11,13 @@ use shhh_ai::{AiSecret, GEMINI_SCOPES, Provider};
 use shhh_core::Channel;
 use shhh_sync::EngineHandle;
 use shhh_sync::oauth::{self, TokenKeeper};
-use shhh_voice::{GEMINI_DEFAULT_MODEL, GeminiCredential};
+use shhh_voice::GeminiCredential;
 
 use crate::ops::Ops;
 
-/// Overrides the Live model Shhh picks from Gemini's model list.
+/// The Live model conversations use: fast, natural turn-taking, and it only has to coordinate.
+const GEMINI_LIVE: &str = "models/gemini-4-live";
+/// Overrides [`GEMINI_LIVE`].
 const MODEL_ENV: &str = "SHHH_GEMINI_LIVE_MODEL";
 /// The most of a tool's answer the model is sent, so one long thread can't flood the session.
 const ANSWER_CAP: usize = 24 * 1024;
@@ -33,8 +35,7 @@ impl std::fmt::Debug for VoiceAuth {
     }
 }
 
-/// The first Gemini account with an API key or a Google sign-in, and the newest Live model it
-/// can use.
+/// The first Gemini account with an API key or a Google sign-in, and the Live model to use.
 pub async fn auth(engine: &EngineHandle) -> Result<VoiceAuth, String> {
     let accounts = engine.accounts().await.map_err(|e| e.to_string())?;
     let mut web_only = false;
@@ -60,7 +61,7 @@ pub async fn auth(engine: &EngineHandle) -> Result<VoiceAuth, String> {
                 continue;
             }
         };
-        let model = live_model(&credential).await;
+        let model = live_model();
         return Ok(VoiceAuth { credential, model });
     }
     Err(if web_only {
@@ -72,46 +73,23 @@ pub async fn auth(engine: &EngineHandle) -> Result<VoiceAuth, String> {
     .to_owned())
 }
 
-/// The Live model to use: `SHHH_GEMINI_LIVE_MODEL`, else the newest model in Gemini's list that
-/// takes a live session, else the built-in default.
-async fn live_model(credential: &GeminiCredential) -> Box<str> {
-    if let Ok(model) = std::env::var(MODEL_ENV)
-        && !model.trim().is_empty()
-    {
-        let model = model.trim();
-        return if model.starts_with("models/") { model.into() } else { format!("models/{model}").into() };
+/// The Live model to use: `SHHH_GEMINI_LIVE_MODEL`, else Gemini 4 Live.
+fn live_model() -> Box<str> {
+    match std::env::var(MODEL_ENV) {
+        Ok(model) if !model.trim().is_empty() => {
+            let model = model.trim();
+            if model.starts_with("models/") { model.into() } else { format!("models/{model}").into() }
+        }
+        _ => GEMINI_LIVE.into(),
     }
-    let url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000";
-    let http = shhh_ai::providers::http();
-    let req = match credential {
-        GeminiCredential::Key(key) => http.get(url).header("x-goog-api-key", &**key),
-        GeminiCredential::Bearer { token, project } => {
-            let req = http.get(url).bearer_auth(&**token);
-            match project {
-                Some(p) => req.header("x-goog-user-project", &**p),
-                None => req,
-            }
-        }
-    };
-    let list: Value = match req.send().await {
-        Ok(resp) => resp.json().await.unwrap_or_default(),
-        Err(e) => {
-            tracing::warn!(error = %e, "couldn't list Gemini models; using the default Live model");
-            Value::Null
-        }
-    };
-    let live = |m: &&Value| {
-        m["supportedGenerationMethods"].as_array().is_some_and(|ms| ms.iter().any(|x| x == "bidiGenerateContent"))
-    };
-    let names = list["models"].as_array().into_iter().flatten().filter(live).filter_map(|m| m["name"].as_str());
-    // Live models carry "live" in their name; among them the highest version sorts last.
-    let best = names.filter(|n| n.contains("live")).max();
-    best.map_or_else(|| GEMINI_DEFAULT_MODEL.into(), Into::into)
 }
 
 /// Runs one of the app's tools for the model and shapes the answer as Gemini wants it: an
 /// object, small enough to send.
-pub async fn tool(engine: EngineHandle, name: &str, args: Value) -> Value {
+pub async fn tool(engine: EngineHandle, name: &str, args: Value, progress: impl Fn(String) + Send + Sync) -> Value {
+    if name == crate::harness::DELEGATE {
+        return crate::harness::delegate(engine, &args, progress).await;
+    }
     let answer = match crate::mcp::call_tool(Ops::new(engine), name, &args).await {
         Ok(v @ Value::Object(_)) => v,
         Ok(v) => json!({ "result": v }),

@@ -12,6 +12,7 @@ use rune::{Key, KeyEvent};
 
 pub mod backend;
 pub mod connectors;
+pub mod harness;
 pub mod discord_md;
 pub mod live;
 pub mod logs;

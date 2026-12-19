@@ -180,6 +180,7 @@ impl Feed {
                 Update::Error(e) => got.notes.push(e),
                 Update::VoiceAuth(auth) => got.voice_auth = Some(auth),
                 Update::VoiceTool { id, answer } => got.voice_tools.push((id, answer)),
+                Update::VoiceProgress(line) => got.notes.push(line),
                 _ => {}
             }
         }

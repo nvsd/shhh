@@ -60,6 +60,8 @@ pub enum Cmd {
     VoiceAuth,
     /// Run one of the app's tools for a voice conversation.
     VoiceTool { id: String, name: String, args: serde_json::Value },
+    /// Stop these voice tool calls: the conversation ended or the model moved on.
+    VoiceCancel(Vec<String>),
 }
 
 /// What the backend sends back.
@@ -87,6 +89,8 @@ pub enum Update {
     VoiceAuth(Result<crate::talk::VoiceAuth, String>),
     /// A voice conversation's tool call finished.
     VoiceTool { id: String, answer: serde_json::Value },
+    /// What a delegated voice task is doing now, for the Shhh drawer.
+    VoiceProgress(String),
     Error(String),
 }
 
@@ -277,6 +281,8 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     // When the open conversation, shown but not opened on purpose, counts as read.
     let mut dwell: Option<tokio::time::Instant> = None;
     let mut login: Option<tokio::task::JoinHandle<()>> = None;
+    // Voice tool calls still running, by call id, so a hang-up can stop them.
+    let mut voice_runs: std::collections::HashMap<String, tokio::task::AbortHandle> = Default::default();
     let login_input: Arc<tokio::sync::Mutex<Option<UnboundedSender<LoginInput>>>> = Arc::default();
     loop {
         tokio::select! {
@@ -451,7 +457,20 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                         Ok(())
                     }
                     Cmd::VoiceTool { id, name, args } => {
-                        tokio::spawn(async move { o.send(Update::VoiceTool { id, answer: crate::talk::tool(e, &name, args).await }) });
+                        voice_runs.retain(|_, run| !run.is_finished());
+                        let key = id.clone();
+                        let run = tokio::spawn(async move {
+                            let p = o.clone();
+                            let answer = crate::talk::tool(e, &name, args, move |line| p.send(Update::VoiceProgress(line))).await;
+                            o.send(Update::VoiceTool { id, answer });
+                        });
+                        voice_runs.insert(key, run.abort_handle());
+                        Ok(())
+                    }
+                    Cmd::VoiceCancel(ids) => {
+                        for id in ids {
+                            if let Some(run) = voice_runs.remove(&id) { run.abort(); }
+                        }
                         Ok(())
                     }
                     Cmd::Summarize(t) => {

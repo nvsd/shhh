@@ -1,7 +1,8 @@
 //! Voice in the island. The mic dictates through [Hex](https://github.com/anomalyco/hex): press
 //! it, talk, press again, and the words land in the composer. `/talk` holds a conversation
-//! through Gemini Live: Shhh answers out loud, both sides are written into the Shhh drawer, and
-//! the model can use the app's own tools (inbox, read, search, send) while you talk.
+//! through Gemini Live: Shhh answers out loud and both sides are written into the Shhh drawer.
+//! The live model only coordinates: its one tool hands work to Claude ([`crate::harness`]),
+//! which uses the app's own tools (inbox, read, search, send) and reports back.
 //!
 //! [`shhh_voice::Voice`] runs both. This file turns the island's effects into its calls, and
 //! what it reports into the composer, the drawer and tool runs.
@@ -18,12 +19,15 @@ use super::{Event, Island, Notch, Source};
 use crate::live::Cmd;
 use crate::talk::VoiceAuth;
 
-/// How the conversation's model is asked to behave.
-const PERSONA: &str = "You are a voice assistant living in the notch of the user's Mac. \
-It reads the user's messages from every account (email, Google Messages, Discord, AI chats). \
-Answer briefly and conversationally, the way people talk, never with lists or markdown. \
-Use the tools to look things up instead of guessing. Before you send a message for the user, \
-say who it goes to and what it says, and send it only after they say yes.";
+/// How the conversation's model is asked to behave: it talks, and hands every piece of work
+/// to the worker ([`crate::harness`]).
+const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of the user's Mac. \
+You coordinate; you have no hands. For anything beyond small talk (their messages, people, \
+replies, summaries, sending) call delegate with the whole task in plain words, say briefly that \
+you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
+lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
+and what it says, and only after the user says yes delegate the send with confirmed_send set \
+and the recipient and exact words in the task.";
 
 /// The island's side of a conversation.
 enum Line {
@@ -32,8 +36,9 @@ enum Line {
     /// `/talk` was asked for; waiting for the credential and model from the keychain.
     Fetching,
     /// Connected or connecting. `open` is whose line in the drawer the next words join (`true`:
-    /// the user's), since both sides arrive a few words at a time.
-    Live { open: Option<bool> },
+    /// the user's), since both sides arrive a few words at a time. `runs` are the tool calls
+    /// the backend is still working on, stopped if the conversation ends first.
+    Live { open: Option<bool>, runs: Vec<String> },
 }
 
 pub struct Talk {
@@ -118,7 +123,7 @@ impl Notch {
     }
 
     pub(super) fn hangup(&mut self, tx: &mut Tx) {
-        self.talk.line = Line::Idle;
+        self.end_line();
         let out = self.talk.voice.hangup();
         self.absorb(out, tx);
     }
@@ -143,17 +148,35 @@ impl Notch {
         self.talk.voice.set_live_engine(Some(Box::new(engine)));
         self.talk.voice.set_persona(PERSONA.into(), None);
         let mut functions = Functions::default();
-        for (name, description, parameters) in crate::mcp::voice_tools() {
-            functions.add_app(&name, description, parameters);
-        }
-        self.talk.line = Line::Live { open: None };
+        let (name, description, parameters) = crate::harness::declaration();
+        functions.add_app(name, description, parameters);
+        self.talk.line = Line::Live { open: None, runs: Vec::new() };
         let out = self.talk.voice.converse_with(functions);
         self.absorb(out, tx);
     }
 
     /// A tool the model called finished.
     pub(super) fn voice_tool(&mut self, id: &str, answer: Value) {
+        if let Line::Live { runs, .. } = &mut self.talk.line {
+            runs.retain(|r| r != id);
+        }
         self.talk.voice.tool_result(id, answer);
+    }
+
+    /// The conversation is over: stop whatever the backend is still doing for it.
+    fn end_line(&mut self) {
+        if let Line::Live { runs, .. } = std::mem::replace(&mut self.talk.line, Line::Idle) {
+            self.cancel_runs(runs);
+        }
+    }
+
+    fn cancel_runs(&mut self, ids: Vec<String>) {
+        if let Line::Live { runs, .. } = &mut self.talk.line {
+            runs.retain(|r| !ids.contains(r));
+        }
+        if let (false, Source::Live(feed)) = (ids.is_empty(), &self.source) {
+            feed.cmd(Cmd::VoiceCancel(ids));
+        }
     }
 
     /// Reads what the engines reported, and lets the island fold back once voice stops on its
@@ -166,7 +189,7 @@ impl Notch {
         let live = matches!(self.source, Source::Live(_));
         let waiting = matches!(self.talk.line, Line::Fetching);
         if live && idle && !waiting && matches!(self.island, Island::Listening | Island::Talking) {
-            self.talk.line = Line::Idle;
+            self.end_line();
             self.on(Event::VoiceEnded, tx);
             return true;
         }
@@ -187,8 +210,7 @@ impl Notch {
                 }
                 Output::Transcript { user, text } => self.transcript(user, &text),
                 Output::Run { call_id, call, args } => self.run_call(call_id, call, args),
-                // The voice driver already drops answers to these.
-                Output::CancelRuns(_) => {}
+                Output::CancelRuns(ids) => self.cancel_runs(ids),
                 Output::Error(why) => self.note(false, why),
             }
         }
@@ -196,7 +218,7 @@ impl Notch {
 
     /// Words from either side of the conversation: they join that side's open line.
     fn transcript(&mut self, user: bool, text: &str) {
-        let Line::Live { open } = &mut self.talk.line else { return };
+        let Line::Live { open, .. } = &mut self.talk.line else { return };
         let joins = *open == Some(user);
         *open = Some(user);
         match self.chat.last_mut() {
@@ -207,7 +229,12 @@ impl Notch {
 
     fn run_call(&mut self, id: String, call: Call, args: Value) {
         match (call, &self.source) {
-            (Call::App { name }, Source::Live(feed)) => feed.cmd(Cmd::VoiceTool { id, name: name.into(), args }),
+            (Call::App { name }, Source::Live(feed)) => {
+                if let Line::Live { runs, .. } = &mut self.talk.line {
+                    runs.push(id.clone());
+                }
+                feed.cmd(Cmd::VoiceTool { id, name: name.into(), args });
+            }
             _ => self.talk.voice.tool_result(&id, json!({ "error": "That isn't available yet." })),
         }
     }

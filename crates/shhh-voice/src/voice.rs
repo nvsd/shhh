@@ -295,8 +295,7 @@ impl Voice {
         let mut setup = self.setup.clone();
         setup.functions = functions.declarations.clone();
         let session = engine.connect(setup, tx, self.wake.clone());
-        let devices = Speaker::open()
-            .and_then(|speaker| Mic::open(session.audio_input()).map(|mic| (mic, speaker)));
+        let devices = crate::audio::open(session.audio_input());
         let (mic, speaker) = match devices {
             Ok((mic, speaker)) => (Some(mic), Some(speaker)),
             Err(why) => {

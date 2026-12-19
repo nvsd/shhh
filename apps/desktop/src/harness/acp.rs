@@ -78,7 +78,8 @@ struct Process {
 }
 
 /// Does `task` with `agent` and returns what it answered.
-pub async fn run(agent: Agent, task: &str, progress: &super::Progress) -> Result<String, String> {
+/// `extra` are more MCP servers for the session (Google Home), beside Shhh's own.
+pub async fn run(agent: Agent, task: &str, mut extra: Vec<Value>, progress: &super::Progress) -> Result<String, String> {
     let name = agent.name();
     let mut child = command(agent).spawn().map_err(|e| format!("Couldn't start {name}: {e}"))?;
     let stdin = child.stdin.take().ok_or("The agent has no input")?;
@@ -139,7 +140,7 @@ pub async fn run(agent: Agent, task: &str, progress: &super::Progress) -> Result
             Phase::Initializing => {
                 phase = Phase::Opening;
                 send(p, name, json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {
-                    "cwd": home, "mcpServers": mcp_servers(),
+                    "cwd": home, "mcpServers": mcp_servers(std::mem::take(&mut extra)),
                 }}))
                 .await?;
             }
@@ -184,16 +185,15 @@ fn permit(params: &Value) -> Value {
     }
 }
 
-/// Shhh's own tools for agy: `shhh-cli mcp` beside this app, which pipes to the running app.
-fn mcp_servers() -> Value {
+/// Shhh's own tools for agy: `shhh-cli mcp` beside this app, which pipes to the running app,
+/// then `extra`.
+fn mcp_servers(mut extra: Vec<Value>) -> Value {
     let cli = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("shhh-cli"))).filter(|p| p.is_file());
     match cli {
-        Some(cli) => json!([{ "name": "shhh", "command": cli, "args": ["mcp"], "env": [] }]),
-        None => {
-            tracing::warn!("shhh-cli isn't next to the app; the agent runs without Shhh's tools");
-            json!([])
-        }
+        Some(cli) => extra.insert(0, json!({ "name": "shhh", "command": cli, "args": ["mcp"], "env": [] })),
+        None => tracing::warn!("shhh-cli isn't next to the app; the agent runs without Shhh's tools"),
     }
+    Value::Array(extra)
 }
 
 fn direct_agy() -> Option<PathBuf> {
@@ -205,13 +205,21 @@ fn direct_agy() -> Option<PathBuf> {
 
 /// Whether `program` is on the login shell's PATH.
 fn which(program: &str) -> bool {
+    resolve(program).is_some()
+}
+
+/// Where `program` is on the login shell's PATH (an app opened from the Finder has a bare one),
+/// for servers an agent starts itself without a shell.
+pub fn resolve(program: &str) -> Option<PathBuf> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-    std::process::Command::new(shell)
+    let out = std::process::Command::new(shell)
         .args(["-lc", &format!("command -v {program}")])
-        .stdout(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    (out.status.success() && path.is_absolute()).then_some(path)
 }
 
 /// `agent`'s ACP command, found the way the agents connector finds programs (an app opened from

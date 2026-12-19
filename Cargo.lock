@@ -5065,6 +5065,7 @@ dependencies = [
  "shhh-gm",
  "shhh-gmail",
  "shhh-index",
+ "shhh-plugin",
  "shhh-store",
  "shhh-sync",
  "shhh-voice",

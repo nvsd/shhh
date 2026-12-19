@@ -83,6 +83,8 @@ pub enum Category {
     Communications,
     /// Driving the machine itself: Chrome, the desktop and its apps.
     Control,
+    /// The house: lights, plugs, locks, thermostats, speakers (Google Home). Since contract 1.1.
+    Home,
     /// Calendars, notes, documents, tasks.
     Productivity,
     /// Finding and buying things.
@@ -92,10 +94,11 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 6] = [
+    pub const ALL: [Category; 7] = [
         Category::Coding,
         Category::Communications,
         Category::Control,
+        Category::Home,
         Category::Productivity,
         Category::Shopping,
         Category::Other,
@@ -106,6 +109,7 @@ impl Category {
             Category::Coding => "Coding",
             Category::Communications => "Communications",
             Category::Control => "Control",
+            Category::Home => "Home",
             Category::Productivity => "Productivity",
             Category::Shopping => "Shopping",
             Category::Other => "Other",

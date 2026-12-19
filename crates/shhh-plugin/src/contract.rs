@@ -9,6 +9,10 @@
 //!   and contribution kinds that Shhh doesn't know yet are ignored, never an error.
 //! - **Only a new major version may remove or change the meaning of anything.** Shhh refuses a
 //!   plugin whose major version differs from its own.
+//!
+//! What each minor added:
+//!
+//! - **1.1:** the `home` category.
 
 use std::fmt;
 use std::str::FromStr;
@@ -25,7 +29,7 @@ pub struct ContractVersion {
 
 impl ContractVersion {
     /// The contract this build of Shhh implements.
-    pub const CURRENT: ContractVersion = ContractVersion { major: 1, minor: 0 };
+    pub const CURRENT: ContractVersion = ContractVersion { major: 1, minor: 1 };
 
     /// Whether this build of Shhh can run a plugin written for `self`.
     pub fn support(self) -> Support {

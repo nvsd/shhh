@@ -15,6 +15,7 @@
 //! shhh-cli sandbox say <thread> <text…>
 //! shhh-cli tool <plugin> <tool> [json]     run a built-in plugin's tool (discord, gmail, google-messages)
 //! shhh-cli mcp                            serve all of this over MCP (stdio)
+//! shhh-cli google-home [client.json|forget] save Google Home's OAuth client and sign in
 //! ```
 //!
 //! `--json` prints the raw result instead of text, for scripts.
@@ -39,6 +40,7 @@ const USAGE: &str = "usage: shhh-cli [--json] <command>
   chat <claude|openai|gemini> <text>
   sandbox say <thread> <text>
   tool <plugin> <tool> [json]   run a built-in plugin's tool (discord, gmail, google-messages)
+  google-home [client.json|forget]  save Google Home's OAuth client (keychain) and sign in
   mcp [--sandbox]      MCP server on stdio; drives the running app when it's open.
                        --sandbox uses ./.shhh-dev (or SHHH_DATA_DIR) instead of the real data";
 
@@ -83,6 +85,10 @@ async fn run(mut args: Vec<String>, json: bool) -> Result<(), String> {
     if cmd == "logs" {
         println!("{}", logs::tail(args.first().and_then(|n| n.parse().ok()).unwrap_or(60)));
         return Ok(());
+    }
+    if cmd == "google-home" {
+        let (secrets, _) = backend::secret_store();
+        return shhh_app::harness::home::setup(secrets.as_ref(), args.first().map(String::as_str)).await;
     }
     if cmd == "update" {
         let check_only = take_flag(&mut args, "--check");

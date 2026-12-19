@@ -17,7 +17,7 @@ const CONTRACT_RS = join(ROOT, "crates", "shhh-plugin", "src", "contract.rs");
 const CATALOG_RS = join(ROOT, "crates", "shhh-plugin", "src", "catalog.rs");
 
 const RUNTIMES = ["script", "acp", "mcp"];
-const CATEGORIES = ["coding", "communications", "control", "productivity", "shopping", "other"];
+const CATEGORIES = ["coding", "communications", "control", "home", "productivity", "shopping", "other"];
 const LANGS = ["js", "ts", "tsx"];
 
 function usage() {

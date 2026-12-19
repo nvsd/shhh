@@ -31,7 +31,7 @@ The nucleus is the part every install has. It holds:
 Everything else is a plugin, and every plugin, official or community, ships the same
 `plugin.json` manifest (`crates/shhh-plugin`):
 
-- **Category:** Coding, Communications, Control, Productivity, Shopping, or Other. The composer
+- **Category:** Coding, Communications, Control, Home, Productivity, Shopping, or Other. The composer
   groups drawers by category and voice routing narrows by it first.
 - **Publisher:** official or community.
 - **Contract:** the plugin contract version it was written against (`"1.0"`). Minor versions

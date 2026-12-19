@@ -37,6 +37,7 @@ shhh-gm.workspace = true
 shhh-ai.workspace = true
 shhh-auth.workspace = true
 shhh-voice.workspace = true
+shhh-plugin.workspace = true
 # The voice harness's model workers: rig's provider clients and its agent runtime.
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.2", default-features = false }

@@ -5,11 +5,14 @@
 //! - `open <half|most|full|-> [url]`: show the browser (at that size, or as it was with `-`),
 //!   loading `url` when given.
 //! - `size <half|most|full>`, `close`, `back`, `forward`, `reload`, `quit`.
+//! - `cdp <json>`: one Chrome DevTools Protocol message for the page (`{"id", "method",
+//!   "params"}`), sent inside the browser: no debugging port is ever opened.
 //!
 //! Browser → Shhh, each line starting `shhh: `:
 //! - `shown <size>`, `hidden`: the window came or went (Shhh asked, or ⌘W in the browser).
 //! - `title <text>`: the page's title.
 //! - `address`: ⌘L in the browser: Shhh opens its composer to type where to go.
+//! - `cdp <json>`: a DevTools result (with the request's `id`) or event, as Chromium wrote it.
 
 use crate::layout::Size;
 
@@ -22,6 +25,7 @@ pub enum Cmd {
     Forward,
     Reload,
     Quit,
+    Cdp(String),
 }
 
 pub fn parse(line: &str) -> Option<Cmd> {
@@ -40,6 +44,7 @@ pub fn parse(line: &str) -> Option<Cmd> {
         "forward" => Cmd::Forward,
         "reload" => Cmd::Reload,
         "quit" => Cmd::Quit,
+        "cdp" if !rest.is_empty() => Cmd::Cdp(rest.to_owned()),
         _ => return None,
     })
 }
@@ -51,6 +56,7 @@ pub enum Out {
     Hidden,
     Title(String),
     Address,
+    Cdp(String),
 }
 
 pub fn say(out: &Out) {
@@ -61,6 +67,8 @@ pub fn say(out: &Out) {
         // One line, whatever the page put in its title.
         Out::Title(title) => format!("shhh: title {}\n", title.replace(['\n', '\r'], " ")),
         Out::Address => "shhh: address\n".to_owned(),
+        // Chromium writes compact JSON, so it is already one line.
+        Out::Cdp(json) => format!("shhh: cdp {}\n", json.replace(['\n', '\r'], " ")),
     };
     let mut out = std::io::stdout().lock();
     // Shhh gone means the browser is about to be told to quit (stdin closes); nothing to do.

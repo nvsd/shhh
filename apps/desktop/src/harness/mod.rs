@@ -175,6 +175,8 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
     let _hold = (!confirmed).then(Hold::new);
     let hard = args["hard"].as_bool().unwrap_or(false);
     tracing::info!(worker = choice.key(), "delegating a voice task");
+    // Plugins never seen before start once, so the worker gets their tools.
+    crate::plugins::warm().await;
     let run = async {
         if let Some(agent) = choice.agent() {
             return acp::run(agent, task, &progress).await;

@@ -26,7 +26,8 @@ const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of th
 You run the app directly with its quick tools: look (what's on screen and waiting), show and \
 hide (the panel and its inbox, agents and chat drawers), open_message, set_voice_model, \
 set_answerer, hold, write (into the composer), stop_work and hang_up. Use them yourself, at \
-once, whenever the user asks to see, open, switch or control something. For real work (reading \
+once, whenever the user asks to see, open, switch or control something. Tools named \
+plugin__tool come from the user's plugins; call them directly for quick actions they cover. For real work (reading \
 whole conversations, finding things, people, replies, summaries, sending) call delegate with \
 the whole task in plain words, say briefly that you're on it, then tell the user what it found. Answer briefly and conversationally, never with \
 lists or markdown. Before anything is sent, delegate a draft first, read back who it goes to \
@@ -157,6 +158,10 @@ impl Notch {
         functions.add_app(name, description, parameters);
         for (name, description, parameters) in super::control::declarations() {
             functions.add_app(name, description.into(), parameters);
+        }
+        // Plugins' tools, called through the backend like the worker's ([`crate::plugins`]).
+        for (name, description, parameters) in crate::plugins::tools() {
+            functions.add_app(&name, description, parameters);
         }
         self.talk.line = Line::Live { open: None, runs: Vec::new() };
         let out = self.talk.voice.converse_with(functions);

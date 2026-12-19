@@ -38,6 +38,10 @@ shhh-google-home.workspace = true
 shhh-ai.workspace = true
 shhh-auth.workspace = true
 shhh-voice.workspace = true
+shhh-plugin.workspace = true
+shhh-plugin-script.workspace = true
+# Plugin tool calls pass JSON in and out of script plugins.
+rune-psychoscript = { workspace = true, features = ["serde"] }
 # The voice harness's model workers: rig's provider clients and its agent runtime.
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.2", default-features = false }

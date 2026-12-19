@@ -43,6 +43,16 @@ fn tools() -> Vec<Value> {
     let limit = json!({"type": "integer", "minimum": 1});
     let provider = json!({"type": "string", "enum": ["claude", "openai", "gemini"], "description": "Defaults to the first AI added"});
     vec![
+        tool("browser_open", "Shows Shhh Browser (the browser that drops from the notch), goes to `url` when given (an address or words to search) and answers with the page's address and title once it has loaded. Only while the Shhh app runs.", json!({
+            "url": {"type": "string"}, "size": {"type": "string", "enum": ["half", "most", "full"], "description": "Half, 80% or all of the screen; as it was when left out"},
+        }), &[]),
+        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot (returned as an image) and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: while they haven't confirmed a send, commands that act on the page are refused and scripts can only read.", json!({
+            "method": {"type": "string"}, "params": {"type": "object"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
+        }), &["method"]),
+        tool("browser_events", "The page's DevTools events since the last call (oldest first, at most 500 kept): turn a domain on first with browser_cdp (Runtime.enable for console, Network.enable, Log.enable).", json!({
+            "method_prefix": {"type": "string", "description": "Only events whose method starts with this, e.g. Runtime.consoleAPICalled or Network."}, "limit": limit,
+        }), &[]),
+        tool("browser_close", "Folds Shhh Browser back into the notch.", json!({}), &[]),
         tool("status", "Accounts with their connection state and counts, plus everything waiting in the outbox. Start here.", json!({}), &[]),
         tool("doctor", "Checks what connections depend on: keychain, Google sign-in client, the Google Messages helper, and whether each service is reachable.", json!({}), &[]),
         tool("logs", "The last lines of Shhh's log file (connector errors, reconnects, account state changes). Never holds message text or secrets.", json!({"lines": limit}), &[]),
@@ -76,18 +86,20 @@ fn tools() -> Vec<Value> {
     ]
     .into_iter()
     .chain(shhh_google_home::plugin::tools().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
+    .chain(crate::plugins::tools().into_iter().map(|(name, description, input)| json!({"name": name, "description": description, "inputSchema": input})))
     .collect()
 }
 
-/// The tools a voice conversation may call: reading, searching and sending, but not signing in
-/// or removing accounts. Each is `(name, description, parameters)`.
+/// The tools a voice conversation's workers may call: reading, searching and sending, and every
+/// plugin's tools ([`crate::plugins`]), but not signing in or removing accounts. Each is
+/// `(name, description, parameters)`.
 pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
     const VOICE: [&str; 15] = [
         "status", "inbox", "read_thread", "send_message", "search", "salient", "people", "mark_read",
         "ai_ask", "ai_draft", "ai_summarise", "home_devices", "home_control", "home_routines", "home_run_routine",
     ];
     tools().into_iter().filter_map(|mut t| {
-        let name = t["name"].as_str().filter(|n| VOICE.contains(n))?.to_owned();
+        let name = t["name"].as_str().filter(|n| VOICE.contains(n) || n.contains("__"))?.to_owned();
         let description = t["description"].as_str().unwrap_or_default().to_owned();
         Some((name, description, t["inputSchema"].take()))
     })
@@ -147,6 +159,19 @@ impl Server {
                 Ok(json!({"signed_in": true, "devices": devices}))
             }
             n if n.starts_with("home_") => shhh_google_home::plugin::call(&o.engine, n, a).await,
+            "browser_open" | "browser_cdp" | "browser_events" | "browser_close" if self.host != "app" => {
+                Err("Shhh Browser runs inside the Shhh app: start Shhh, then try again.".into())
+            }
+            "browser_open" => crate::browser_agent::open(s(a, "url").filter(|u| !u.is_empty()), s(a, "size")).await,
+            "browser_cdp" => {
+                let params = a.get("params").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
+                crate::browser_agent::cdp(need(a, "method")?, params, Duration::from_secs(n(a, "timeout_seconds", 30).clamp(1, 120))).await
+            }
+            "browser_events" => Ok(json!(crate::browser::events(s(a, "method_prefix").unwrap_or(""), n(a, "limit", 100).min(500) as usize))),
+            "browser_close" => {
+                crate::browser::ask(crate::browser::Ask::Close);
+                Ok(json!({"closing": true}))
+            }
             "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
             "sign_in_start" => {
                 let (channel, variant) = ops::network(need(a, "network")?)?;
@@ -185,7 +210,10 @@ impl Server {
                 }
                 Ok(json!({"flow": id, "step": out}))
             }
-            _ => Err(format!("no tool called {name}")),
+            _ => match crate::plugins::call(name, a).await {
+                Some(answer) => answer,
+                None => Err(format!("no tool called {name}")),
+            },
         }
     }
 
@@ -212,6 +240,11 @@ impl Server {
                 let args = req["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
                 tracing::info!(tool = name, "mcp call");
                 let (text, is_error) = match self.call(name, &args).await {
+                    // A screenshot: an image, not a wall of base64.
+                    Ok(v) if v.get(crate::browser_agent::IMAGE).is_some() => {
+                        let img = &v[crate::browser_agent::IMAGE];
+                        return id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "image", "data": img["data"], "mimeType": img["mimeType"]}], "isError": false}}));
+                    }
                     Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                     Err(e) => (e, true),
                 };

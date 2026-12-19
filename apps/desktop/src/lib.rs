@@ -12,6 +12,7 @@ use rune::{Key, KeyEvent};
 
 pub mod backend;
 pub mod browser;
+pub mod browser_agent;
 pub mod choices;
 pub mod connectors;
 pub mod directory;
@@ -24,6 +25,7 @@ pub mod model;
 pub mod notch;
 pub mod ops;
 pub mod plain;
+pub mod plugins;
 pub mod presence;
 pub mod problems;
 pub mod rank;

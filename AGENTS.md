@@ -13,8 +13,11 @@ for the crates. All commands run from the repository root.
   - `src/notch`: the island UI. `notch/voice.rs` wires dictation (Hex) and `/talk` (Gemini
     Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
     it. With nothing typed, the composer's round button starts talking instead of sending.
-  - `src/harness`: the harness behind voice. The live model only coordinates; its one
-    `delegate` tool hands work to a worker it may name: a coding agent over ACP
+  - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
+    open_message, set_voice_model, set_answerer, hold, write, stop_work, hang_up), run on
+    the island and answered at once. `notch/island.rs` is the island's state machine.
+  - `src/harness`: the harness behind voice. Real work goes through the live model's
+    `delegate` tool, which hands it to a worker it may name: a coding agent over ACP
     (`harness/acp.rs`: agy, Claude Code, Codex, OpenCode, on the user's own subscriptions,
     given the app's tools through `shhh-cli mcp`) or a model through
     [rig](https://docs.rs/rig-core) (`harness/models.rs`: Claude, Gemini, OpenAI keys from the

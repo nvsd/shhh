@@ -1,0 +1,137 @@
+//! The voice model's hands on the app itself: small, instant tools that open drawers, read
+//! what's on screen, open a message, switch models, hold, write in the composer and hang up.
+//! They run here on the island, so they answer at once; real work (reading threads, drafting,
+//! sending) still goes to the worker through `delegate` ([`crate::harness`]).
+
+use rune::Tx;
+use serde_json::{Value, json};
+
+use super::{Drawer, Event, Hold, Island, Notch, OnCall, Source};
+
+/// Each control tool as (name, what it does, JSON Schema of its arguments).
+pub fn declarations() -> Vec<(&'static str, &'static str, Value)> {
+    let drawer = json!({ "type": "string", "enum": ["inbox", "agents", "chat"] });
+    let none = json!({ "type": "object", "properties": {} });
+    vec![
+        ("look", "What the app shows right now: waiting messages (inbox, numbered), accounts needing attention, coding agents, the voice model, who answers typed questions, and whether new messages are held. Instant; use it before naming or opening a message.", none.clone()),
+        ("show", "Open the app's panel on a drawer so the user sees it: inbox (waiting messages), agents (coding agents at work) or chat (the conversation with Shhh).", json!({ "type": "object", "properties": { "drawer": drawer }, "required": ["drawer"] })),
+        ("hide", "Put the panel away, back to the small talking pill.", none.clone()),
+        ("open_message", "Open a waiting message from the inbox, by its number from look, so the user can read and reply to it.", json!({ "type": "object", "properties": { "number": { "type": "integer" } }, "required": ["number"] })),
+        ("set_voice_model", "Choose the voice model for the next conversation.", json!({ "type": "object", "properties": { "model": { "type": "string", "enum": ["duplex-1", "4-live"] } }, "required": ["model"] })),
+        ("set_answerer", "Choose which AI account answers what the user types to Shhh (a name from look).", json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] })),
+        ("hold", "Hold new messages quietly in the inbox (on), or let them drop down again (off).", json!({ "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] })),
+        ("write", "Put text in the composer for the user to edit or send themselves. Sends nothing.", json!({ "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] })),
+        ("stop_work", "Stop every task handed to the worker that is still running.", none.clone()),
+        ("hang_up", "End this conversation. Say goodbye first.", none),
+    ]
+}
+
+impl Notch {
+    /// Runs control tool `name`, or returns `None` when it isn't one.
+    pub(super) fn control(&mut self, name: &str, args: &Value, tx: &mut Tx) -> Option<Value> {
+        let answer = match name {
+            "look" => self.look(),
+            "show" => {
+                let drawer = match args["drawer"].as_str() {
+                    Some("inbox") => Drawer::Inbox,
+                    Some("agents") => Drawer::Agents,
+                    _ => Drawer::Chat,
+                };
+                self.on(Event::Show(drawer), tx);
+                json!({ "ok": true })
+            }
+            "hide" => {
+                self.on(Event::Fold, tx);
+                json!({ "ok": true })
+            }
+            "open_message" => self.open_message(args["number"].as_u64(), tx),
+            "set_voice_model" => {
+                let i = usize::from(args["model"].as_str() == Some("4-live"));
+                let (model, name, _) = crate::choices::VOICE_MODELS[i];
+                let mut choices = crate::choices::load();
+                choices.voice = Some(model.into());
+                crate::choices::save(&choices);
+                json!({ "ok": true, "voice_model": name, "takes_effect": "next conversation" })
+            }
+            "set_answerer" => self.set_answerer(args["name"].as_str().unwrap_or_default()),
+            "hold" => {
+                self.hold = if args["on"].as_bool() == Some(true) { Hold::Holding } else { Hold::Off };
+                json!({ "ok": true, "holding": self.hold == Hold::Holding })
+            }
+            "write" => {
+                self.input.replace_text(args["text"].as_str().unwrap_or_default());
+                json!({ "ok": true })
+            }
+            "stop_work" => json!({ "stopped": self.stop_runs() }),
+            "hang_up" => {
+                // The pill, or the panel on a call: either way this hangs up.
+                let event = if matches!(self.island, Island::Open { call: OnCall::Yes, .. }) { Event::Talk } else { Event::Escape };
+                self.on(event, tx);
+                json!({ "ok": true })
+            }
+            _ => return None,
+        };
+        Some(answer)
+    }
+
+    fn look(&self) -> Value {
+        let inbox: Vec<Value> = self
+            .inbox
+            .iter()
+            .enumerate()
+            .map(|(i, r)| json!({ "number": i + 1, "from": r.title, "says": r.body, "when": r.time }))
+            .collect();
+        let alerts: Vec<Value> = self.alerts.iter().map(|a| json!({ "account": a.name, "problem": a.why })).collect();
+        let agents: Vec<Value> = self
+            .agents
+            .iter()
+            .map(|a| json!({ "agent": a.name, "task": a.task, "status": a.status, "working": a.busy }))
+            .collect();
+        let (answerers, answering) = match &self.source {
+            Source::Live(feed) => {
+                let (all, current) = feed.answerers();
+                let names: Vec<&str> = all.iter().map(|(_, name, _)| name.as_str()).collect();
+                let now = all.iter().find(|(id, ..)| Some(id) == current).map(|(_, name, _)| name.clone());
+                (json!(names), json!(now))
+            }
+            Source::Demo { .. } => (json!([]), Value::Null),
+        };
+        json!({
+            "inbox": inbox,
+            "needs_attention": alerts,
+            "agents": agents,
+            "voice_model": crate::choices::voice().1,
+            "answers_typed_questions": answering,
+            "can_answer": answerers,
+            "holding_new_messages": self.hold == Hold::Holding,
+        })
+    }
+
+    fn open_message(&mut self, number: Option<u64>, tx: &mut Tx) -> Value {
+        let Some(index) = number.and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)) else {
+            return json!({ "error": "Give the message's number from look." });
+        };
+        let Some(row) = self.inbox.get(index) else {
+            return json!({ "error": "There's no message with that number." });
+        };
+        let from = row.title.clone();
+        self.on(Event::Show(Drawer::Inbox), tx);
+        self.open_detail(Drawer::Inbox, index, tx);
+        json!({ "ok": true, "opened": from })
+    }
+
+    fn set_answerer(&mut self, name: &str) -> Value {
+        let Source::Live(feed) = &mut self.source else {
+            return json!({ "error": "No AI accounts in the demo." });
+        };
+        let wanted = name.to_lowercase();
+        let found = feed.answerers().0.iter().find(|(_, n, _)| n.to_lowercase().contains(&wanted)).cloned();
+        match found {
+            Some((id, name, _)) => {
+                feed.ask_with(id);
+                json!({ "ok": true, "answers_typed_questions": name })
+            }
+            None => json!({ "error": "No connected AI account by that name. Use one from look." }),
+        }
+    }
+}

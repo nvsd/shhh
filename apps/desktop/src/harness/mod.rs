@@ -133,7 +133,7 @@ pub fn declaration() -> (&'static str, String, Value) {
         "Hand a task to a worker, which can search, read and summarise the user's messages on \
          every account, draft replies, send them, and (agents only) work on code and files and \
          control Google Home: lights, plugs, thermostats, speakers, automations. \
-         Use it for anything beyond small talk. Describe the task fully in plain words, with \
+         Use it for real work the app's quick tools (look, show, open_message...) can't do. Describe the task fully in plain words, with \
          names and details the user gave. Workers: agy (Antigravity, on the user's Google \
          subscription), claude-code, codex and opencode (coding agents on the user's \
          subscriptions), claude, gemini and openai (direct models, fastest for quick questions \

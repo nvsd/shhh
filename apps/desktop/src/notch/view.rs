@@ -8,6 +8,7 @@ use rune::{
 };
 
 use super::sign_in::{self, SignIn};
+use crate::ui::icons::Brand;
 use super::{detail, BAR, Drawer, Event, GAP, Island, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
@@ -194,8 +195,8 @@ fn wings(s: &Notch) -> El {
     let (nw, nh) = s.notch;
     let (left, right) = match s.island {
         Island::Rest => (el(), el()),
-        Island::Peek { .. } => (el(), count(s.alerts.len() + s.inbox.len())),
-        Island::Arrival { .. } => (el(), text("now").font(META).color(ink3())),
+        Island::Peek { .. } => (newest(s), count(s.alerts.len() + s.inbox.len())),
+        Island::Arrival { .. } => (newest(s), text("now").font(META).color(ink3())),
         Island::Listening => (
             el().size(10.0, 10.0).radius(5.0).fill(live()).looping(LoopSpec::opacity(1.2, 0.0, 0.6, 1.0)),
             waveform(live(), "Listening"),
@@ -304,7 +305,7 @@ fn arrival(s: &Notch) -> El {
         .px(14.0)
         .opacity(1.0)
         .opacity_motion(FADE_IN)
-        .child(line("arrival".into(), &r.title, &r.body, el()))
+        .child(line("arrival".into(), Some(r.brand), &r.title, &r.body, el()))
 }
 
 fn composer(s: &Notch) -> El {
@@ -406,9 +407,9 @@ pub(super) fn scrolling_list(key: &'static str, rows: usize) -> El {
     if rows > MAX_ROWS { list.h(MAX_ROWS as f32 * ROW + 8.0).scroll(rune::ScrollSpec::default()) } else { list }
 }
 
-/// A drawer row: title and one line under it, with `meta` at the end. No decorative icons.
-fn line(key: String, title: &str, body: &str, meta: El) -> El {
-    row()
+/// A drawer row: its service's logo, a title and one line under it, with `meta` at the end.
+fn line(key: String, lead: Option<Brand>, title: &str, body: &str, meta: El) -> El {
+    let mut r = row()
         .key(key)
         .w_full()
         .h(ROW)
@@ -416,7 +417,11 @@ fn line(key: String, title: &str, body: &str, meta: El) -> El {
         .gap(12.0)
         .center_y()
         .radius(14.0)
-        .hover_fill(hover())
+        .hover_fill(hover());
+    if let Some(l) = lead.and_then(logo) {
+        r = r.child(l);
+    }
+    r
         .child(
             col()
                 .grow(1.0)
@@ -425,6 +430,21 @@ fn line(key: String, title: &str, body: &str, meta: El) -> El {
                 .child(text(body.to_owned()).font(BODY).color(ink2()).truncate()),
         )
         .child(meta)
+}
+
+/// A service's logo in its circle. Services without a logo of their own get none: the
+/// generic robot mark is never drawn.
+pub(super) fn logo(brand: Brand) -> Option<El> {
+    (!matches!(brand, Brand::Ai | Brand::Other))
+        .then(|| el().size(32.0, 32.0).radius(16.0).center().fill(well()).child(icon(brand.mark(), 16.0)))
+}
+
+/// The newest waiting message's logo, in the hover wing.
+fn newest(s: &Notch) -> El {
+    match s.inbox.first() {
+        Some(r) if !matches!(r.brand, Brand::Ai | Brand::Other) => icon(r.brand.mark(), 14.0),
+        _ => el(),
+    }
 }
 
 /// The one line an empty drawer shows.
@@ -445,7 +465,7 @@ fn inbox(s: &Notch) -> El {
             .center()
             .fill(live())
             .child(text("Sign in again").font(META).color(INK));
-        let item = line(format!("alert-{i}"), &a.name, &a.why, fix)
+        let item = line(format!("alert-{i}"), Some(a.brand), &a.name, &a.why, fix)
             .role("button")
             .label(format!("Sign {} in again", a.name))
             .cursor(Cursor::Pointer)
@@ -457,6 +477,7 @@ fn inbox(s: &Notch) -> El {
         let on = s.to.is_reply_to(r) || s.highlighted(Drawer::Inbox, s.alerts.len() + i);
         let item = line(
             format!("inbox-{i}"),
+            Some(r.brand),
             &r.title,
             &r.body,
             text(r.time.clone()).font(META).color(ink3()),
@@ -479,6 +500,7 @@ fn agents(s: &Notch) -> El {
         let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
         let item = line(
             format!("agent-{i}"),
+            Some(a.brand),
             &a.name,
             &a.task,
             row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2())),

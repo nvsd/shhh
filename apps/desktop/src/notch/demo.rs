@@ -16,7 +16,7 @@ pub fn sample_row(channel: Channel, title: &str, body: &str, time: &str) -> Row 
 }
 
 fn sample_agent(name: &str, task: &str, status: &str, busy: bool) -> Agent {
-    Agent { brand: Brand::of(Channel::Ai, ""), name: name.into(), task: task.into(), status: status.into(), busy, thread: None }
+    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, thread: None }
 }
 
 impl Notch {
@@ -73,6 +73,7 @@ impl Notch {
                     drawer: Drawer::Inbox,
                     index: 0,
                     title: "Priya".into(),
+                    brand: s.inbox[0].brand,
                     thread: None,
                     lines: vec![
                         Said { mine: false, text: "Are you coming to the cabin?".into() },

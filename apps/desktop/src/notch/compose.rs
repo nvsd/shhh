@@ -39,6 +39,7 @@ pub enum Pick {
 pub struct Opt {
     pub label: String,
     pub sub: String,
+    pub brand: Option<Brand>,
     pub pick: Pick,
 }
 
@@ -79,18 +80,18 @@ impl Notch {
                 let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
                 let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk out loud (Gemini Live)") };
                 let mut all = vec![
-                    (talk.0.to_owned(), talk.1.to_owned(), Command::Talk),
-                    (hold.0.to_owned(), hold.1.to_owned(), Command::Hold),
-                    ("Catch up".into(), "Sum up what you haven't read".into(), Command::CatchUp),
-                    ("Draft a reply".into(), "AI writes it, you send it".into(), Command::Draft),
-                    ("New message".into(), "Pick who it goes to".into(), Command::New),
+                    (talk.0.to_owned(), talk.1.to_owned(), None, Command::Talk),
+                    (hold.0.to_owned(), hold.1.to_owned(), None, Command::Hold),
+                    ("Catch up".into(), "Sum up what you haven't read".into(), None, Command::CatchUp),
+                    ("Draft a reply".into(), "AI writes it, you send it".into(), None, Command::Draft),
+                    ("New message".into(), "Pick who it goes to".into(), None, Command::New),
                 ];
                 for spec in connectors::prompt_specs() {
-                    all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Command::Connect(spec)));
+                    all.push((format!("Connect {}", spec.name), spec.summary.to_owned(), Some(spec.brand), Command::Connect(spec)));
                 }
                 all.into_iter()
                     .filter(|(label, ..)| q.is_empty() || label.to_lowercase().contains(&q))
-                    .map(|(label, sub, cmd)| Opt { label, sub, pick: Pick::Run(cmd) })
+                    .map(|(label, sub, brand, cmd)| Opt { label, sub, brand, pick: Pick::Run(cmd) })
                     .collect()
             }
             Menu::At(q) => {
@@ -98,7 +99,7 @@ impl Notch {
                 self.people
                     .iter()
                     .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.sub.to_lowercase().contains(&q))
-                    .map(|p| Opt { label: p.name.clone(), sub: p.sub.clone(), pick: Pick::To(p.clone()) })
+                    .map(|p| Opt { label: p.name.clone(), sub: p.sub.clone(), brand: Some(p.brand), pick: Pick::To(p.clone()) })
                     .collect()
             }
         }
@@ -198,7 +199,7 @@ pub fn list(s: &Notch) -> El {
     }
     let sel = s.sel % opts.len();
     for (i, opt) in opts.iter().enumerate() {
-        let item = row()
+        let mut item = row()
             .key(format!("opt-{i}"))
             .role("option")
             .label(opt.label.clone())
@@ -209,7 +210,11 @@ pub fn list(s: &Notch) -> El {
             .center_y()
             .radius(14.0)
             .hover_fill(hover())
-            .cursor(Cursor::Pointer)
+            .cursor(Cursor::Pointer);
+        if let Some(logo) = opt.brand.and_then(super::view::logo) {
+            item = item.child(logo);
+        }
+        let item = item
             .child(
                 col()
                     .grow(1.0)

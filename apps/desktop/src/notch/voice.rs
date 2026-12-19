@@ -38,10 +38,15 @@ answers then land in the Chat drawer, and stop_work stops them. For coding, the 
 happens in a project folder: if look shows the coding folder is the home folder and the user didn't name a \
 project, ask which one (such as ~/Projects/shhh) and pass it as folder. Answer briefly and conversationally, never with \
 lists or markdown. Before a message is sent, reacted to, edited or deleted, delegate a draft first, read back who it goes to \
-and what it says, and only after the user says yes delegate the send with confirmed_send set \
-and the recipient and exact words in the task. If the user names who should do it (agy, \
+and what it says, and only after the user says yes, send it: call send_message yourself with the \
+conversation id the worker gave and the exact words, which takes a second; delegate the send with \
+confirmed_send set (and the recipient, conversation id and exact words in the task) only when you \
+have no conversation id, and for reactions, edits and deletes. If the user names who should do it (agy, \
 Claude Code, Codex, OpenCode, Claude, Gemini, OpenAI), pass that as worker, and a model they \
 name as model; otherwise leave them out.";
+
+/// The app's send tool, which the voice model calls itself once the user confirms a draft.
+const SEND: &str = "send_message";
 
 /// The island's side of a conversation.
 enum Line {
@@ -170,6 +175,11 @@ impl Notch {
         functions.add_app(name, description, parameters);
         for (name, description, parameters) in super::control::declarations() {
             functions.add_app(name, description.into(), parameters);
+        }
+        // Sending a message the user already heard and said yes to: no worker run needed.
+        if let Some((name, description, parameters)) = crate::mcp::voice_tools().find(|(n, ..)| n == SEND) {
+            let description = format!("{description} Only for the exact words the user heard read back and said yes to.");
+            functions.add_app(&name, description, parameters);
         }
         // Plugins' tools, called through the backend like the worker's ([`crate::plugins`]).
         for (name, description, parameters) in crate::plugins::tools() {

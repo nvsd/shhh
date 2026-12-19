@@ -175,9 +175,13 @@ Shhh's tools reach the user's messages on every account (email, Google Messages,
 chats), Shhh Browser (browser_open, browser_cdp: read, click, type, fill in forms), Google Home \
 (home_ tools) and every plugin (plugin__tool). Coding agents run in the user's project folder: \
 work there as you always would (read and change files, run builds, tests, git and any other \
-command), then say what you did. Take as long as the task needs. Sending a message, reacting, \
-editing or deleting one only works once the user confirmed it; otherwise answer with who it \
-would go to and what it says, so the voice model can read it back. Likewise ask before you \
+command), then say what you did. Take as long as the task needs, but the user is often waiting \
+on the line: go straight to the tools that do the job (each tool's description is all there is \
+to know about it). Sending a message, reacting, editing or deleting one only works once the user \
+confirmed it; otherwise save the message as a draft in its conversation and answer with who it \
+would go to, what it says and the conversation id, so the voice model can read it back and send \
+it itself when the user says yes. When the task says the user confirmed, do it straight away \
+without checking again, and answer as soon as it's done. Likewise ask before you \
 post, buy or submit anything on a website for the user. Finish with a short answer meant to be \
 spoken (no lists, no markdown), and add any thread ids, links or file paths the voice model \
 may need to open what you found.";
@@ -194,6 +198,14 @@ pub async fn delegate(engine: EngineHandle, args: &Value, progress: Progress) ->
         Err(why) => return json!({ "error": why }),
     };
     let confirmed = args["confirmed_send"].as_bool().unwrap_or(false);
+    // The worker hears that the user said yes, or it spends the run checking for itself.
+    let confirmed_task;
+    let task = if confirmed {
+        confirmed_task = format!("{task}\n\nThe user heard this read back and confirmed it.");
+        confirmed_task.as_str()
+    } else {
+        task
+    };
     let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
     let _hold = (!confirmed).then(|| Hold::new(run));
     let hard = args["hard"].as_bool().unwrap_or(false);

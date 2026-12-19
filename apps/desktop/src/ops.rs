@@ -232,7 +232,9 @@ impl Ops {
         if text.trim().is_empty() {
             return Err("nothing to send".into());
         }
-        let id = self.engine.send(&ThreadId(thread.to_owned()), text, reply_to).await.map_err(err)?;
+        let thread = ThreadId(thread.to_owned());
+        let id = self.engine.send(&thread, text, reply_to).await.map_err(err)?;
+        self.clear_sent_draft(thread, text).await;
         let local = self.local_id(&id).await;
         let status = match &local {
             Some(l) => self.wait_sent(l, wait).await,
@@ -240,6 +242,18 @@ impl Ops {
         };
         Ok(json!({"local_id": local, "status": status.key(),
                   "error": match &status { MessageStatus::Failed(w) => Some(w.clone()), _ => None }}))
+    }
+
+    /// Drops the thread's saved draft once that very text is sent (a voice task saves the draft
+    /// it reads back, then sends it). A different draft is the person's own and stays.
+    async fn clear_sent_draft(&self, thread: ThreadId, text: &str) {
+        let t = thread.clone();
+        let draft = self.engine.query(move |s| s.draft(&t).ok().flatten()).await;
+        if draft.is_some_and(|(body, _)| body.trim() == text.trim())
+            && let Err(e) = self.engine.set_draft(&thread, "", false).await
+        {
+            tracing::warn!(error = %e, "couldn't clear a sent draft");
+        }
     }
 
     /// The outbox id of a message just queued. Its own id changes when the network assigns

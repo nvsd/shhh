@@ -20,6 +20,7 @@ impl Web {
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
+        browser::set_waker(waker.clone());
         self.waker = Some(waker);
     }
 }
@@ -92,6 +93,15 @@ impl Notch {
 
     /// Takes in what the browser said. Returns whether anything changed.
     pub(super) fn poll_web(&mut self, tx: &mut Tx) -> bool {
+        // Agents' asks (the browser_* tools) first, so a page they open shows up.
+        for ask in browser::take_asks() {
+            let event = match ask {
+                browser::Ask::Open { url, size } => browser::Event::Open { url, size },
+                browser::Ask::Size(size) => browser::Event::Size(size),
+                browser::Ask::Close => browser::Event::Close,
+            };
+            self.web_on(event, tx);
+        }
         let heard = self.web.state.drain();
         let changed = !heard.is_empty();
         for said in heard {

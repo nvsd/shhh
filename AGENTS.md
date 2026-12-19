@@ -28,7 +28,9 @@ for the crates. All commands run from the repository root.
   Its own workspace (CEF is a large download and a CMake build): `scripts/build-browser.sh`
   (needs `brew install cmake ninja`), and `scripts/bundle-mac.sh` puts it in `Shhh.app`. Shhh
   starts it on `/browse` and drives it over stdin (`apps/desktop/src/browser.rs`,
-  `notch/web.rs`); put away for two minutes, it quits. Type-check it from anywhere with
+  `notch/web.rs`); put away for two minutes, it quits. Agents drive the page through CDP with
+  the `browser_open` / `browser_cdp` / `browser_close` MCP tools, carried over that same stdin
+  (CEF's `SendDevToolsMessage`): never open a remote-debugging port. Type-check it from anywhere with
   `cargo check --features check --target aarch64-apple-darwin` in its folder.
 - **`crates/shhh-*`**: the nucleus and the built-in plugins.
   - `shhh-plugin`: the plugin system (manifest, contract version, contributions, registry,

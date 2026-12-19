@@ -43,6 +43,13 @@ fn tools() -> Vec<Value> {
     let limit = json!({"type": "integer", "minimum": 1});
     let provider = json!({"type": "string", "enum": ["claude", "openai", "gemini"], "description": "Defaults to the first AI added"});
     vec![
+        tool("browser_open", "Shows Shhh Browser (the browser that drops from the notch) and goes to `url` when given: an address or words to search. Only while the Shhh app runs.", json!({
+            "url": {"type": "string"}, "size": {"type": "string", "enum": ["half", "most", "full"], "description": "Half, 80% or all of the screen; as it was when left out"},
+        }), &[]),
+        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: never send anything on their behalf without their confirmation.", json!({
+            "method": {"type": "string"}, "params": {"type": "object"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
+        }), &["method"]),
+        tool("browser_close", "Folds Shhh Browser back into the notch.", json!({}), &[]),
         tool("status", "Accounts with their connection state and counts, plus everything waiting in the outbox. Start here.", json!({}), &[]),
         tool("doctor", "Checks what connections depend on: keychain, Google sign-in client, the Google Messages helper, and whether each service is reachable.", json!({}), &[]),
         tool("logs", "The last lines of Shhh's log file (connector errors, reconnects, account state changes). Never holds message text or secrets.", json!({"lines": limit}), &[]),
@@ -147,6 +154,22 @@ impl Server {
                 Ok(json!({"signed_in": true, "devices": devices}))
             }
             n if n.starts_with("home_") => shhh_google_home::plugin::call(&o.engine, n, a).await,
+            "browser_open" | "browser_cdp" | "browser_close" if self.host != "app" => {
+                Err("Shhh Browser runs inside the Shhh app: start Shhh, then try again.".into())
+            }
+            "browser_open" => {
+                let size = s(a, "size").map(|w| crate::browser::Size::parse(w).ok_or(format!("unknown size {w}: half, most or full"))).transpose()?;
+                crate::browser::ask(crate::browser::Ask::Open { url: s(a, "url").filter(|u| !u.is_empty()).map(str::to_owned), size });
+                Ok(json!({"opening": true}))
+            }
+            "browser_cdp" => {
+                let params = a.get("params").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
+                crate::browser::cdp(need(a, "method")?, params, Duration::from_secs(n(a, "timeout_seconds", 30).clamp(1, 120))).await
+            }
+            "browser_close" => {
+                crate::browser::ask(crate::browser::Ask::Close);
+                Ok(json!({"closing": true}))
+            }
             "sandbox_say" => o.sandbox_say(need(a, "thread")?, need(a, "text")?, s(a, "from")).await,
             "sign_in_start" => {
                 let (channel, variant) = ops::network(need(a, "network")?)?;

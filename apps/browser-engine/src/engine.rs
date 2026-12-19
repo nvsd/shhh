@@ -37,6 +37,8 @@ struct Engine {
     /// The window, made the first time the browser is shown.
     shell: Option<Shell>,
     client: Client,
+    /// Keeps DevTools messages coming to [`Tap`] while the page lives.
+    devtools: Option<Registration>,
 }
 
 thread_local! {
@@ -211,6 +213,38 @@ fn command(cmd: Cmd) {
                 b.reload();
             }
         }
+        Cmd::Cdp(message) => devtools(&message),
+    }
+}
+
+/// Hands a DevTools message to the page; answers it with an error when there's no page yet.
+fn devtools(message: &str) {
+    let sent = browser().and_then(|b| b.host()).is_some_and(|h| h.send_dev_tools_message(Some(message.as_bytes())) == 1);
+    if !sent {
+        let id = request_id(message).unwrap_or(0);
+        wire::say(&Out::Cdp(format!(r#"{{"id":{id},"error":{{"code":-32000,"message":"No page open in Shhh Browser yet"}}}}"#)));
+    }
+}
+
+/// The `"id"` of a DevTools request, read without a JSON parser.
+fn request_id(message: &str) -> Option<u64> {
+    let at = message.find("\"id\"")? + 4;
+    let rest = message[at..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+// Every DevTools result and event, passed to Shhh as Chromium wrote it.
+wrap_dev_tools_message_observer! {
+    struct Tap;
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(&self, _browser: Option<&mut Browser>, message: Option<&[u8]>) -> ::std::os::raw::c_int {
+            if let Some(json) = message.and_then(|m| std::str::from_utf8(m).ok()) {
+                wire::say(&Out::Cdp(json.to_owned()));
+            }
+            1
+        }
     }
 }
 
@@ -266,7 +300,7 @@ wrap_browser_process_handler! {
             let start = Instant::now();
             let client = PageClient::new();
             let state = State::Hidden { since: 0.0, size: Size::Half };
-            ENGINE.with_borrow_mut(|e| *e = Some(Engine { state, start, page: Page::Unborn { go: None }, shell: None, client }));
+            ENGINE.with_borrow_mut(|e| *e = Some(Engine { state, start, page: Page::Unborn { go: None }, shell: None, client, devtools: None }));
             read_commands();
             // Never opened: quit after a while like any put-away browser.
             run(Effect::WakeAfter(machine::IDLE_QUIT));
@@ -314,6 +348,12 @@ wrap_life_span_handler! {
             }
             if let Some(host) = browser.host() {
                 host.set_focus(1);
+                let registration = host.add_dev_tools_message_observer(Some(&mut Tap::new()));
+                ENGINE.with_borrow_mut(|e| {
+                    if let Some(e) = e.as_mut() {
+                        e.devtools = registration;
+                    }
+                });
             }
         }
 
@@ -355,6 +395,7 @@ wrap_life_span_handler! {
             ENGINE.with_borrow_mut(|e| {
                 if let Some(e) = e.as_mut() {
                     e.page = Page::Closed;
+                    e.devtools = None;
                 }
             });
             quit_message_loop();

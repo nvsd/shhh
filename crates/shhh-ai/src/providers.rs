@@ -146,9 +146,9 @@ impl Client {
     }
 
     async fn post(&self, req: reqwest::RequestBuilder) -> Result<Value, ConnectorError> {
-        let resp = req.send().await.map_err(ConnectorError::transient)?;
+        let resp = req.send().await.map_err(ConnectorError::network)?;
         let status = resp.status();
-        let text = resp.text().await.map_err(ConnectorError::transient)?;
+        let text = resp.text().await.map_err(ConnectorError::network)?;
         if !status.is_success() {
             return Err(status_error(status, &text));
         }

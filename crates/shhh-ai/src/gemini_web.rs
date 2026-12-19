@@ -236,10 +236,10 @@ impl GeminiWebClient {
             .header("Cookie", self.secret.cookie_header())
             .send()
             .await
-            .map_err(ConnectorError::transient)?;
+            .map_err(ConnectorError::network)?;
         let status = resp.status();
         let final_host = resp.url().host_str().map(str::to_owned);
-        let body = resp.text().await.map_err(ConnectorError::transient)?;
+        let body = resp.text().await.map_err(ConnectorError::network)?;
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             tracing::warn!(status = status.as_u16(), ?final_host, cookie_count = self.secret.cookies.len(), has_psidts = self.secret.psidts.is_some(), "gemini /app auth rejected");
@@ -351,10 +351,10 @@ impl GeminiWebClient {
                 )
                 .send()
                 .await
-                .map_err(ConnectorError::transient)?;
+                .map_err(ConnectorError::network)?;
 
             let status = resp.status();
-            let body = resp.text().await.map_err(ConnectorError::transient)?;
+            let body = resp.text().await.map_err(ConnectorError::network)?;
             if (status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED)
                 && attempt == 0
             {
@@ -502,10 +502,10 @@ impl GeminiWebClient {
                 )
                 .send()
                 .await
-                .map_err(ConnectorError::transient)?;
+                .map_err(ConnectorError::network)?;
 
             let status = resp.status();
-            let body = resp.text().await.map_err(ConnectorError::transient)?;
+            let body = resp.text().await.map_err(ConnectorError::network)?;
             if (status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::UNAUTHORIZED)
                 && attempt == 0
             {

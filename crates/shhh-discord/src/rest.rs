@@ -172,7 +172,7 @@ impl Rest {
             if let Some(b) = body {
                 r = r.json(b);
             }
-            let resp = r.send().await.map_err(ConnectorError::transient)?;
+            let resp = r.send().await.map_err(ConnectorError::network)?;
             let status = resp.status();
             if status.as_u16() == 429 {
                 let v: Value = resp.json().await.unwrap_or_default();
@@ -216,12 +216,12 @@ impl Rest {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(ConnectorError::Fatal("Invalid Discord attachment URL".into()));
         }
-        let resp = self.http.get(url).send().await.map_err(ConnectorError::transient)?;
+        let resp = self.http.get(url).send().await.map_err(ConnectorError::network)?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ConnectorError::transient(format!("Discord attachment HTTP {}", status.as_u16())));
         }
-        resp.bytes().await.map(|b| b.to_vec()).map_err(ConnectorError::transient)
+        resp.bytes().await.map(|b| b.to_vec()).map_err(ConnectorError::network)
     }
 
     /// Sends a message with file attachments using `multipart/form-data`.
@@ -260,7 +260,7 @@ impl Rest {
             .body(buf)
             .send()
             .await
-            .map_err(ConnectorError::transient)?;
+            .map_err(ConnectorError::network)?;
         let status = resp.status();
         if status.as_u16() == 401 && self.token.is_some() {
             return Err(ConnectorError::NeedsSignIn("Discord signed this device out".into()));

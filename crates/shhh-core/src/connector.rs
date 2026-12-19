@@ -126,6 +126,24 @@ impl ConnectorError {
         ConnectorError::Transient(e.to_string())
     }
 
+    /// A request that never got an answer (no network, DNS, TLS, reset, timeout). HTTP
+    /// clients wrap the reason several layers deep behind "error sending request for url
+    /// (...)", so this says the innermost reason instead.
+    #[inline]
+    pub fn network(e: impl std::error::Error + 'static) -> Self {
+        Self::network_inner(&e)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn network_inner(e: &(dyn std::error::Error + 'static)) -> Self {
+        let mut root = e;
+        while let Some(next) = root.source() {
+            root = next;
+        }
+        ConnectorError::Transient(format!("Network error: {root}"))
+    }
+
     pub fn fatal(e: impl std::fmt::Display) -> Self {
         ConnectorError::Fatal(e.to_string())
     }

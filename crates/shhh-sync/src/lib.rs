@@ -1001,7 +1001,14 @@ async fn supervise(
             }
             Err(e) => {
                 tracing::info!(%account, elapsed_s = started.elapsed().as_secs(), error = %e, "connector dropped; retrying");
-                emit_state(AccountState::Degraded(e.to_string())).await;
+                // A connection that had been up a while and then drops is usually the network
+                // coming back from sleep: reconnect quietly; failing again right away shows why.
+                let state = if started.elapsed() > Duration::from_secs(120) {
+                    AccountState::Connecting
+                } else {
+                    AccountState::Degraded(e.to_string())
+                };
+                emit_state(state).await;
             }
             Ok(()) => emit_state(AccountState::Connecting).await,
         }

@@ -267,7 +267,13 @@ fn create(model: &str, setup: &LiveSetup) -> Value {
         let tools: Vec<Value> = setup
             .functions
             .iter()
-            .map(|f| json!({ "type": "function", "name": f.name, "description": f.description, "parameters": f.parameters }))
+            .map(|f| {
+                let mut tool = json!({ "type": "function", "name": f.name, "description": f.description });
+                if let Some(params) = super::schema::gemini(&f.parameters) {
+                    tool["parameters"] = params;
+                }
+                tool
+            })
             .collect();
         msg["tools"] = Value::Array(tools);
     }

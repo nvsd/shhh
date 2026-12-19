@@ -349,7 +349,7 @@ impl GmailConnector {
             if let Some(b) = &body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(ConnectorError::transient)?;
+            let resp = req.send().await.map_err(ConnectorError::network)?;
             let status = resp.status();
             if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
@@ -361,7 +361,7 @@ impl GmailConnector {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok());
-            let text = resp.text().await.map_err(ConnectorError::transient)?;
+            let text = resp.text().await.map_err(ConnectorError::network)?;
             if status.is_success() {
                 return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
             }

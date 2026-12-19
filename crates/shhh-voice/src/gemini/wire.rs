@@ -27,7 +27,13 @@ pub fn setup(model: &str, setup: &LiveSetup) -> Value {
         let decls: Vec<Value> = setup
             .functions
             .iter()
-            .map(|f| json!({ "name": f.name, "description": f.description, "parameters": f.parameters }))
+            .map(|f| {
+                let mut decl = json!({ "name": f.name, "description": f.description });
+                if let Some(params) = super::schema::gemini(&f.parameters) {
+                    decl["parameters"] = params;
+                }
+                decl
+            })
             .collect();
         body["tools"] = json!([{ "functionDeclarations": decls }]);
     }

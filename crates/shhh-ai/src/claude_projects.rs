@@ -110,9 +110,9 @@ impl WebCreds {
             .header("User-Agent", WEB_UA)
             .send()
             .await
-            .map_err(ConnectorError::transient)?;
+            .map_err(ConnectorError::network)?;
         let status = resp.status();
-        let text = resp.text().await.map_err(ConnectorError::transient)?;
+        let text = resp.text().await.map_err(ConnectorError::network)?;
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ConnectorError::NeedsSignIn(format!(
                 "claude.ai didn't accept your browser's session (HTTP {}). Sign in at claude.ai in your browser, then try again.",
@@ -609,9 +609,9 @@ impl ClaudeProjectsClient {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let resp = req.send().await.map_err(ConnectorError::transient)?;
+            let resp = req.send().await.map_err(ConnectorError::network)?;
             let status = resp.status();
-            let text = resp.text().await.map_err(ConnectorError::transient)?;
+            let text = resp.text().await.map_err(ConnectorError::network)?;
             if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 continue;
             }
@@ -1014,6 +1014,39 @@ async fn send_via_claude_cli(session_id: &str, body: &str) -> Result<SendReceipt
     })
 }
 
+/// How soon a failed poll is tried again before it is shown.
+const RETRY_SOON: Duration = Duration::from_secs(5);
+
+/// Whether polling is getting through, as the account shows it.
+enum Link {
+    Live,
+    /// One poll failed; not shown yet, since one miss is usually the network waking up.
+    Missed,
+    /// Failed twice in a row: the account shows why until a poll gets through.
+    Degraded,
+}
+
+enum Poll {
+    Ok,
+    Failed(String),
+}
+
+impl Link {
+    /// The account state to report, if it changes.
+    fn step(&mut self, poll: Poll) -> Option<AccountState> {
+        let (next, report) = match (std::mem::replace(self, Link::Live), poll) {
+            (Link::Live | Link::Missed, Poll::Ok) => (Link::Live, None),
+            (Link::Degraded, Poll::Ok) => (Link::Live, Some(AccountState::Live)),
+            (Link::Live, Poll::Failed(_)) => (Link::Missed, None),
+            (Link::Missed | Link::Degraded, Poll::Failed(why)) => {
+                (Link::Degraded, Some(AccountState::Degraded(why)))
+            }
+        };
+        *self = next;
+        report
+    }
+}
+
 #[async_trait]
 impl Connector for ClaudeProjectsConnector {
     fn channel(&self) -> Channel {
@@ -1025,20 +1058,24 @@ impl Connector for ClaudeProjectsConnector {
         self.sync_once(true).await?;
         self.sink.emit(Event::Account { state: AccountState::Live }).await?;
 
+        let mut link = Link::Live;
         loop {
-            let interval = self.poll_interval().await;
+            let interval = match link {
+                // Right after waking from sleep the network isn't back yet: try again soon.
+                Link::Missed => RETRY_SOON,
+                _ => self.poll_interval().await,
+            };
             let _ = tokio::time::timeout(interval, self.wake.notified()).await;
-            match self.sync_once(false).await {
-                Ok(()) => {}
+            let polled = match self.sync_once(false).await {
                 Err(e @ ConnectorError::NeedsSignIn(_)) => return Err(e),
                 Err(e) => {
                     warn!("claude-projects poll failed: {e}");
-                    self.sink
-                        .emit(Event::Account {
-                            state: AccountState::Degraded(e.to_string()),
-                        })
-                        .await?;
+                    Poll::Failed(e.to_string())
                 }
+                Ok(()) => Poll::Ok,
+            };
+            if let Some(state) = link.step(polled) {
+                self.sink.emit(Event::Account { state }).await?;
             }
         }
     }

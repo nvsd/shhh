@@ -8,6 +8,7 @@
 //! it reads on the conversation's channel.
 
 mod duplex;
+mod schema;
 mod wire;
 
 pub use duplex::{DUPLEX_MODEL, GeminiDuplex};

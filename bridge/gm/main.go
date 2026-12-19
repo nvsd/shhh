@@ -369,7 +369,8 @@ func (h *helper) onEvent(evt any) {
 	case *events.GaiaLoggedOut, *gmproto.RevokePairData:
 		h.emit("status", map[string]any{"state": "logged_out", "detail": "Google signed this device out"})
 	case *events.NoDataReceived:
-		h.emit("status", map[string]any{"state": "degraded", "detail": "No data from Google; reconnecting"})
+		// The client reconnects by itself; only a failure after that is worth showing.
+		h.emit("status", map[string]any{"state": "connecting"})
 	}
 }
 

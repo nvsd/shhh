@@ -459,6 +459,20 @@ impl Notch {
         }
     }
 
+    /// Keep an API key pasted into the composer: it's checked with the provider and saved to
+    /// the keychain as that provider's AI account. It never shows in the chat.
+    fn save_key(&mut self, provider: &'static str, name: &'static str, key: String, tx: &mut Tx) {
+        match &self.source {
+            Source::Demo { .. } => self.note(false, format!("Saving a {name} key needs your real accounts: run without --demo.")),
+            Source::Live(feed) => {
+                feed.cmd(crate::live::Cmd::LoginKey(provider, key));
+                let fx = sign_in::advance(&mut self.sign_in, sign_in::Event::Start { who: name });
+                self.sign_in_effects(fx);
+            }
+        }
+        self.show(Drawer::Chat, tx);
+    }
+
     /// Return in the composer: pick from an open list, or send.
     fn submit(&mut self, tx: &mut Tx) {
         if compose::menu(&self.input.text).is_some() {
@@ -476,6 +490,20 @@ impl Notch {
                 feed.cmd(crate::live::Cmd::LoginSecret(secret));
             }
             return;
+        }
+        match compose::pasted_key(&self.input.text) {
+            Some(compose::Pasted::Key { provider, name, key }) => {
+                self.input.replace_text("");
+                self.save_key(provider, name, key, tx);
+                return;
+            }
+            Some(compose::Pasted::Unknown) => {
+                // Left in the composer, unsent: the person adds whose it is in front.
+                self.note(false, "That looks like an API key, but I can't tell whose. Put claude, openai or gemini in front of it and press Return.".into());
+                self.show(Drawer::Chat, tx);
+                return;
+            }
+            None => {}
         }
         let said = self.input.text.trim().to_owned();
         if said.is_empty() {

@@ -570,99 +570,93 @@ impl Drop for SigningIn {
     }
 }
 
-async fn drive(mut flow: LoginFlow, mut key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
+async fn drive(mut flow: LoginFlow, key: Option<String>, mut input: UnboundedReceiver<LoginInput>, out: Out) {
     let _busy = SigningIn::start();
-    let mut answer: Option<LoginInput> = None;
+    // A key handed over up front (pasted into the composer) answers before anything is asked.
+    let mut answer: Option<LoginInput> = key.map(LoginInput::Secret);
     // Opened by the first step that needs a web page; kept for the rest of this sign-in.
     let mut web: Option<(shhh_sync::web_window::WebWindow, String)> = None;
     // A session picked up from the person's browser, set in the window if a later step needs it.
     let mut picked: Vec<(String, String, String)> = Vec::new();
     loop {
         let step = flow.next(answer.take()).await;
-        match &step {
-            LoginStep::AskSecret { .. } if key.is_some() => {
-                answer = key.take().map(LoginInput::Secret);
-                continue;
-            }
-            LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible } => {
-                out.send(Update::Login(step.clone()));
-                // Cookies come from the person's own browser, where they're likely signed in;
-                // open the page there and wait. The built-in window is the fallback when their
-                // browsers can't be read.
-                if !cookies.is_empty() {
-                    let cookies_wanted = cookies.clone();
-                    match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
-                        Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
-                            tracing::info!(%browser, "picked up a browser session");
-                            for (name, value) in &cookies {
-                                let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-                                if let Some(w) = cookies_wanted.iter().find(|w| w.name == *name || w.name.trim_end_matches('*') == base) {
-                                    picked.push((name.clone(), value.clone(), w.domain.clone()));
-                                }
+        if let LoginStep::WebSignIn { url, cookies, extract_js, local_storage, visible } = &step {
+            out.send(Update::Login(step.clone()));
+            // Cookies come from the person's own browser, where they're likely signed in;
+            // open the page there and wait. The built-in window is the fallback when their
+            // browsers can't be read.
+            if !cookies.is_empty() {
+                let cookies_wanted = cookies.clone();
+                match shhh_sync::browser_sign_in::sign_in(&crate::backend::data_dir(), url, cookies, |_| {}).await {
+                    Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
+                        tracing::info!(%browser, "picked up a browser session");
+                        for (name, value) in &cookies {
+                            let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+                            if let Some(w) = cookies_wanted.iter().find(|w| w.name == *name || w.name.trim_end_matches('*') == base) {
+                                picked.push((name.clone(), value.clone(), w.domain.clone()));
                             }
-                            answer = Some(LoginInput::Cookies(cookies));
-                            continue;
                         }
-                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
-                        Err(reason) => {
-                            out.send(Update::Login(LoginStep::Failed { reason }));
-                            return;
-                        }
+                        answer = Some(LoginInput::Cookies(cookies));
+                        continue;
                     }
-                } else if !local_storage.is_empty() {
-                    // A local-storage token (Discord). Read it from the person's own browser
-                    // WITHOUT opening a tab: Discord erases the token from localStorage while a
-                    // tab is open, so they close the tab and Shhh picks the session straight up.
-                    // The built-in window is only a last resort, when no browser can be read.
-                    match shhh_sync::browser_sign_in::pick_up_storage(&crate::backend::data_dir(), url, local_storage).await {
-                        Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
-                            tracing::info!(%browser, "picked up a Discord session from the browser");
-                            answer = Some(LoginInput::Cookies(cookies));
-                            continue;
-                        }
-                        Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {
-                            out.send(Update::Login(LoginStep::WebSignIn {
-                                url: url.clone(),
-                                cookies: cookies.clone(),
-                                extract_js: extract_js.clone(),
-                                local_storage: Vec::new(),
-                                visible: *visible,
-                            }));
-                        }
-                        Err(reason) => {
-                            out.send(Update::Login(LoginStep::Failed { reason }));
-                            return;
-                        }
-                    }
-                }
-                if web.is_none() {
-                    let prof = format!("acct-{}", shhh_core::local_id());
-                    match shhh_sync::web_window::WebWindow::open_profile(&prof) {
-                        Ok(mut w) => {
-                            w.set_session(std::mem::take(&mut picked));
-                            web = Some((w, prof));
-                        }
-                        Err(reason) => {
-                            out.send(Update::Login(LoginStep::Failed { reason }));
-                            return;
-                        }
-                    }
-                }
-                let (w, prof) = web.as_mut().expect("opened");
-                match w.ask(&shhh_sync::browser_sign_in::sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
-                    Ok(mut map) => {
-                        map.insert("__shhh_profile".into(), prof.clone());
-                        answer = Some(LoginInput::Cookies(map));
-                    }
+                    Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {}
                     Err(reason) => {
-                        tracing::warn!(%url, %reason, "sign-in window failed");
                         out.send(Update::Login(LoginStep::Failed { reason }));
                         return;
                     }
                 }
-                continue;
+            } else if !local_storage.is_empty() {
+                // A local-storage token (Discord). Read it from the person's own browser
+                // WITHOUT opening a tab: Discord erases the token from localStorage while a
+                // tab is open, so they close the tab and Shhh picks the session straight up.
+                // The built-in window is only a last resort, when no browser can be read.
+                match shhh_sync::browser_sign_in::pick_up_storage(&crate::backend::data_dir(), url, local_storage).await {
+                    Ok(shhh_sync::browser_sign_in::Outcome::Found { browser, cookies }) => {
+                        tracing::info!(%browser, "picked up a Discord session from the browser");
+                        answer = Some(LoginInput::Cookies(cookies));
+                        continue;
+                    }
+                    Ok(shhh_sync::browser_sign_in::Outcome::Unavailable) => {
+                        out.send(Update::Login(LoginStep::WebSignIn {
+                            url: url.clone(),
+                            cookies: cookies.clone(),
+                            extract_js: extract_js.clone(),
+                            local_storage: Vec::new(),
+                            visible: *visible,
+                        }));
+                    }
+                    Err(reason) => {
+                        out.send(Update::Login(LoginStep::Failed { reason }));
+                        return;
+                    }
+                }
             }
-            _ => {}
+            if web.is_none() {
+                let prof = format!("acct-{}", shhh_core::local_id());
+                match shhh_sync::web_window::WebWindow::open_profile(&prof) {
+                    Ok(mut w) => {
+                        w.set_session(std::mem::take(&mut picked));
+                        web = Some((w, prof));
+                    }
+                    Err(reason) => {
+                        out.send(Update::Login(LoginStep::Failed { reason }));
+                        return;
+                    }
+                }
+            }
+            let (w, prof) = web.as_mut().expect("opened");
+            match w.ask(&shhh_sync::browser_sign_in::sign_in_title(url), url, cookies, extract_js.as_deref(), *visible).await {
+                Ok(mut map) => {
+                    map.insert("__shhh_profile".into(), prof.clone());
+                    answer = Some(LoginInput::Cookies(map));
+                }
+                Err(reason) => {
+                    tracing::warn!(%url, %reason, "sign-in window failed");
+                    out.send(Update::Login(LoginStep::Failed { reason }));
+                    return;
+                }
+            }
+            continue;
         }
         if let LoginStep::Failed { reason } = &step {
             tracing::warn!(%reason, "sign-in flow failed");

@@ -190,16 +190,24 @@ impl ConnectorFactory for AiFactory {
         }
         Box::new(AiLogin {
             provider: variant.and_then(Provider::from_key).unwrap_or(Provider::Claude),
-            pending: None,
-            asked: false,
+            phase: AiPhase::Fresh,
         })
     }
 }
 
 pub struct AiLogin {
     provider: Provider,
-    pending: Option<PendingAuth>,
-    asked: bool,
+    phase: AiPhase,
+}
+
+/// Where an AI sign-in is.
+enum AiPhase {
+    /// Nothing asked yet. A key handed over now (pasted straight into the composer) is taken.
+    Fresh,
+    /// Waiting on Sign in with Google in the browser (Gemini only).
+    Browser(Box<PendingAuth>),
+    /// The key field is showing.
+    Asked,
 }
 
 impl AiLogin {
@@ -239,7 +247,7 @@ impl AiLogin {
     }
 
     fn ask(&mut self) -> LoginStep {
-        self.asked = true;
+        self.phase = AiPhase::Asked;
         let p = self.provider;
         LoginStep::AskSecret {
             label: format!("{} API key", p.name()),
@@ -254,7 +262,7 @@ impl Login for AiLogin {
     async fn next(&mut self, input: Option<LoginInput>) -> LoginStep {
         match input {
             Some(LoginInput::Cancel) => return LoginStep::Failed { reason: "Cancelled".into() },
-            Some(LoginInput::Secret(key)) if self.asked => {
+            Some(LoginInput::Secret(key)) if matches!(self.phase, AiPhase::Fresh | AiPhase::Asked) => {
                 let key = key.trim().to_owned();
                 if key.len() < 10 || key.contains(char::is_whitespace) {
                     return LoginStep::Failed { reason: "That doesn't look like an API key.".into() };
@@ -283,8 +291,8 @@ impl Login for AiLogin {
             }
             _ => {}
         }
-        if self.provider == Provider::Gemini && !self.asked {
-            if let Some(pending) = self.pending.take() {
+        match std::mem::replace(&mut self.phase, AiPhase::Asked) {
+            AiPhase::Browser(pending) => {
                 return match pending.finish(&providers::http()).await {
                     Ok(tokens) if tokens.refresh_token.is_some() => self.done(AiSecret {
                         provider: Provider::Gemini,
@@ -298,13 +306,17 @@ impl Login for AiLogin {
                     Err(e) => LoginStep::Failed { reason: e.to_string() },
                 };
             }
-            if let Some(client) = oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some())
-                && let Ok(p) = PendingAuth::start(client).await {
+            AiPhase::Fresh if self.provider == Provider::Gemini => {
+                if let Some(client) = oauth::google(GEMINI_SCOPES).filter(|_| providers::google_project().is_some())
+                    && let Ok(p) = PendingAuth::start(client).await
+                {
                     let url = p.url.clone();
                     oauth::open_in_browser(&url);
-                    self.pending = Some(p);
+                    self.phase = AiPhase::Browser(Box::new(p));
                     return LoginStep::OpenBrowser { url };
                 }
+            }
+            _ => {}
         }
         self.ask()
     }

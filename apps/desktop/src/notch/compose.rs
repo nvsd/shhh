@@ -228,3 +228,51 @@ pub fn list(s: &Notch) -> El {
     }
     list
 }
+
+/// What an API key pasted on its own into the composer is for. A pasted key is saved, never
+/// sent anywhere as a message.
+pub enum Pasted {
+    /// A key for this provider (`claude`, `openai`, `gemini`), named for people.
+    Key { provider: &'static str, name: &'static str, key: String },
+    /// It looks like a key, but its shape doesn't say whose.
+    Unknown,
+}
+
+const PROVIDERS: [(&str, &str); 3] = [("claude", "Claude"), ("openai", "OpenAI"), ("gemini", "Gemini")];
+
+/// Reads the composer as a pasted key: the key alone, told apart by its shape, or a service
+/// name and the key (`gemini AQ.…`) when the shape doesn't say.
+pub fn pasted_key(text: &str) -> Option<Pasted> {
+    let mut words = text.split_whitespace();
+    let (first, second, rest) = (words.next()?, words.next(), words.next());
+    if rest.is_some() {
+        return None;
+    }
+    if let Some(key) = second {
+        let named = first.to_ascii_lowercase();
+        let (provider, name) = PROVIDERS.into_iter().find(|(p, n)| named == *p || named == n.to_ascii_lowercase())?;
+        return looks_like_key(key).then(|| Pasted::Key { provider, name, key: key.to_owned() });
+    }
+    if !looks_like_key(first) {
+        return None;
+    }
+    let (provider, name) = if first.starts_with("sk-ant-") {
+        PROVIDERS[0]
+    } else if first.starts_with("sk-") {
+        PROVIDERS[1]
+    } else if first.starts_with("AIza") || first.starts_with("AQ.") {
+        // AI Studio's older keys, and its newer authentication keys.
+        PROVIDERS[2]
+    } else {
+        return Some(Pasted::Unknown);
+    };
+    Some(Pasted::Key { provider, name, key: first.to_owned() })
+}
+
+/// One long token of key characters, with letters and digits, that isn't a link or an address.
+fn looks_like_key(t: &str) -> bool {
+    t.len() >= 30
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && t.bytes().any(|b| b.is_ascii_digit())
+        && t.bytes().any(|b| b.is_ascii_alphabetic())
+}

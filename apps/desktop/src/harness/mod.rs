@@ -19,6 +19,7 @@
 
 pub mod acp;
 pub mod models;
+pub mod toolbox;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

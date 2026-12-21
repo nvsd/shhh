@@ -107,7 +107,8 @@ carry older tests; don't add to them.)
 - **Before opening a PR:** run `scripts/guardrails.sh` (or `pwsh scripts/guardrails.ps1`). It
   needs Bun or Node.js 18+ and runs the checks in `scripts/guardrails/run.mjs`: the 800 / 1,500
   line file-size ratchet (`scripts/file-size-exceptions.txt`), folder shape, descender-clipping
-  text layouts, private strings, and Google API keys.
+  text layouts, private strings, and committed secrets (API keys, OAuth
+  secrets, tokens, private keys).
 - **Slow check:** `scripts/clippy.sh` (zero clippy diagnostics, `-D warnings`).
 - **Build and run:** `cargo run -p shhh-app --bin shhh`. `scripts/bundle-mac.sh` builds
   `Shhh.app`. Releases: [`docs/releasing.md`](docs/releasing.md).

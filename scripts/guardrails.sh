@@ -4,7 +4,7 @@
 #   - folder-shape     (prefix families and folder breadth)
 #   - text-clip        (no descender-clipping text layouts)
 #   - private-strings  (no private tailnet hosts, CGNAT IPs, personal home paths, or machine hostname guards)
-#   - google-api-key   (no Google API keys in the repository)
+#   - secrets          (no API keys, tokens or private keys in the repository)
 #
 # The slow compile/lint check stays separate: scripts/clippy.sh
 #

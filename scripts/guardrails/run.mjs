@@ -17,7 +17,7 @@ const checks = [
   { name: "folder-shape", script: join(here, "folder-shape.mjs") },
   { name: "text-clip", script: join(here, "text-clip.mjs") },
   { name: "private-strings", script: join(here, "private-strings.mjs") },
-  { name: "google-api-key", script: join(here, "google-api-key.mjs") },
+  { name: "secrets", script: join(here, "secrets.mjs") },
 ];
 
 const started = Date.now();

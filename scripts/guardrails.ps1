@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Runs the checks in scripts/guardrails/run.mjs (file-size, folder-shape,
-  text-clip, private-strings, google-api-key) using Bun (preferred) or
+  text-clip, private-strings, secrets) using Bun (preferred) or
   Node.js >= 18, and exits non-zero if any check fails or if neither runtime is
   installed.
 

@@ -68,5 +68,5 @@ Release infrastructure, not linked by the app yet ([`docs/releasing.md`](docs/re
 ## Guardrails
 
 `scripts/guardrails.sh` runs the cheap checks in `scripts/guardrails/run.mjs` (file size, folder
-shape, text clipping, private strings, Google API keys); `scripts/clippy.sh` runs clippy with
+shape, text clipping, private strings, committed secrets); `scripts/clippy.sh` runs clippy with
 `-D warnings`. CI runs the guardrails and `cargo check --workspace` on every pull request.

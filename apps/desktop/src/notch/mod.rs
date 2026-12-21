@@ -9,7 +9,7 @@
 //! The island is one black shape that always touches the top edge of the screen. At rest it is
 //! exactly the notch, so it can't be seen. Hovering widens it into two wings beside the camera,
 //! a new message drops it down to show who wrote, clicking opens the composer under the camera
-//! with its drawers below it, and the mic shrinks it back to a listening pill (dictation
+//! with the feed below it, and the mic shrinks it back to a listening pill (dictation
 //! through Hex) and `/talk` to a talking one (a conversation through Gemini Live; [`voice`]). Every change of
 //! shape is one transition of [`Island`].
 //!
@@ -61,30 +61,32 @@ const BAR: f32 = 44.0;
 const ROW: f32 = 56.0;
 /// The most rows a drawer shows, so the island always fits its canvas.
 const MAX_ROWS: usize = 5;
-/// The drawer tabs.
+/// The line between the composer and the feed: where you are, and the model pickers.
 const TABS: f32 = 28.0;
 const GAP: f32 = 10.0;
 /// The transparent canvas the island draws in. Only the island takes clicks.
 pub const SIZE: (f32, f32) = (OPEN_W + 80.0, 480.0);
 /// The fake screen headless renders draw on: wide enough for a menu bar either side.
 const STAGE: (f32, f32) = (1000.0, 480.0);
-/// The most lines the Shhh drawer keeps.
+/// The most lines a conversation keeps.
 const CHAT_CAP: usize = 50;
 
 // ── Model ───────────────────────────────────────────────────────────────────────────────────
 
-/// Something waiting in the inbox drawer.
+/// A conversation waiting in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub brand: Brand,
     pub title: String,
     pub body: String,
     pub time: String,
+    /// Its last activity, in Unix seconds: where it falls in the feed.
+    pub at: u64,
     /// The conversation a reply goes to. Sample rows have none.
     pub thread: Option<ThreadId>,
 }
 
-/// A coding agent's session in the agents drawer.
+/// A coding agent's session, or a Claude Project, in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agent {
     pub brand: Brand,
@@ -92,6 +94,8 @@ pub struct Agent {
     pub task: String,
     pub status: String,
     pub busy: bool,
+    /// Its last activity, in Unix seconds: where it falls in the feed.
+    pub at: u64,
     /// The session's conversation: writing to it talks to the agent. For a Claude Project,
     /// its conversation with the coordinator, once Claude Projects is connected. Sample agents
     /// have none.
@@ -100,7 +104,7 @@ pub struct Agent {
     pub kind: AgentKind,
 }
 
-/// What a row of the agents drawer stands for.
+/// What an agent's row stands for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentKind {
     /// One coding agent's session.
@@ -109,7 +113,7 @@ pub enum AgentKind {
     Project(Box<Project>),
 }
 
-/// A Claude Project in the agents drawer.
+/// A Claude Project in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     /// The project's `chan_…` id.
@@ -166,7 +170,7 @@ impl Agent {
     }
 }
 
-/// One line in the Shhh drawer.
+/// One line in a conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Said {
     pub mine: bool,
@@ -183,6 +187,16 @@ pub struct Alert {
     pub spec: Option<&'static ConnectorSpec>,
 }
 
+/// One row of the feed, and what it stands for: an index into [`Notch::alerts`],
+/// [`Notch::inbox`] or [`Notch::agents`], or Shhh's own conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Alert(usize),
+    Message(usize),
+    Agent(usize),
+    Shhh,
+}
+
 /// Whether new messages drop the island down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
@@ -194,7 +208,7 @@ pub enum Hold {
 /// Who the composer sends to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
-    /// Shhh itself: the AI answers in the Shhh drawer.
+    /// Shhh itself: the AI answers in Shhh's conversation.
     Shhh,
     /// A reply to someone in the inbox.
     Person { name: String, thread: Option<ThreadId> },
@@ -232,9 +246,9 @@ pub struct Notch {
     pub to: To,
     /// The highlighted row of the `/` or `@` list.
     pub sel: usize,
-    /// What the open drawer shows: its rows, or one of them opened up.
+    /// What the feed shows: its rows, or one of them opened up.
     pub panel: detail::Panel,
-    /// The highlighted row of the open drawer.
+    /// The highlighted row of the feed.
     pub row: usize,
     pub hold: Hold,
     pub alerts: Vec<Alert>,
@@ -246,6 +260,8 @@ pub struct Notch {
     pub sign_in: SignIn,
     pub agents: Vec<Agent>,
     pub chat: Vec<Said>,
+    /// When Shhh's conversation last moved, in Unix seconds: where its row falls in the feed.
+    pub chat_at: u64,
     pub source: Source,
     /// The latest thing that stopped working, shown while the island is [`Island::Problem`].
     pub problem: Box<str>,
@@ -277,6 +293,7 @@ impl Notch {
             sign_in: SignIn::Idle,
             agents: Vec::new(),
             chat: Vec::new(),
+            chat_at: 0,
             source,
             problem: "".into(),
             talk: voice::Talk::new(),
@@ -300,9 +317,24 @@ impl Notch {
         matches!(self.source, Source::Demo { .. }) || self.talk.can_dictate()
     }
 
+    /// The feed: one timeline of everything, newest first. Accounts that need signing in
+    /// again lead it, since they are true now; Shhh's conversation has a row once it has
+    /// anything in it.
+    pub fn timeline(&self) -> Vec<Entry> {
+        let mut dated: Vec<(u64, Entry)> = Vec::with_capacity(self.inbox.len() + self.agents.len() + 1);
+        dated.extend(self.inbox.iter().enumerate().map(|(i, r)| (r.at, Entry::Message(i))));
+        dated.extend(self.agents.iter().enumerate().map(|(i, a)| (a.at, Entry::Agent(i))));
+        if !self.chat.is_empty() || self.sign_in != SignIn::Idle {
+            dated.push((self.chat_at, Entry::Shhh));
+        }
+        // Stable, so rows with the same time keep the order their source gave them.
+        dated.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        (0..self.alerts.len()).map(Entry::Alert).chain(dated.into_iter().map(|(_, e)| e)).collect()
+    }
+
     /// Feed one event through the machine and run what it asks for.
     pub fn on(&mut self, event: Event, tx: &mut Tx) {
-        if matches!(event, Event::Pick(_) | Event::Press) {
+        if matches!(event, Event::Press) {
             self.row = 0;
             self.close_detail();
         }
@@ -319,14 +351,15 @@ impl Notch {
                 Effect::CancelListen => self.cancel_listen(tx),
                 Effect::Converse => self.converse(tx),
                 Effect::Hangup => self.hangup(tx),
-                Effect::OpenNewest => self.open_detail(Drawer::Inbox, 0, tx),
+                Effect::OpenNewest => self.open_detail(detail::Kind::Message, 0, tx),
             }
         }
     }
 
-    /// A line in the Shhh drawer, keeping only the newest [`CHAT_CAP`].
+    /// A line in Shhh's conversation, keeping only the newest [`CHAT_CAP`].
     fn note(&mut self, mine: bool, text: String) {
         self.chat.push(Said { mine, text });
+        self.chat_at = shhh_core::now_unix();
         if self.chat.len() > CHAT_CAP {
             let extra = self.chat.len() - CHAT_CAP;
             self.chat.drain(..extra);
@@ -352,7 +385,7 @@ impl Notch {
             self.on(Event::Press, tx);
         }
         if !matches!(self.island, Island::Open { drawer: Some(d), .. } if d == drawer) {
-            self.on(Event::Pick(drawer), tx);
+            self.on(Event::Show(drawer), tx);
         }
     }
 
@@ -560,6 +593,9 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
             if let Some(chat) = got.chat {
                 s.chat = chat;
             }
+            if let Some(at) = got.chat_at {
+                s.chat_at = s.chat_at.max(at);
+            }
             if let Some((thread, said)) = got.followed {
                 s.detail_messages(&thread, said);
             }
@@ -641,9 +677,8 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("rest", |s| *s = Notch::scene("rest")),
             ("peek", |s| *s = Notch::scene("peek")),
             ("open", |s| *s = Notch::scene("open")),
-            ("inbox", |s| *s = Notch::scene("inbox")),
+            ("feed", |s| *s = Notch::scene("feed")),
             ("reply", |s| *s = Notch::scene("reply")),
-            ("agents", |s| *s = Notch::scene("agents")),
             ("chat", |s| *s = Notch::scene("chat")),
             ("listening", |s| *s = Notch::scene("listening")),
             ("talking", |s| *s = Notch::scene("talking")),

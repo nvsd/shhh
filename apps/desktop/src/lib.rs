@@ -3,7 +3,7 @@
 //!
 //! `cargo run -p shhh-app` opens Shhh on your real accounts (the backend in `live`).
 //! `cargo run -p shhh-app -- --demo` opens it on sample data instead.
-//! `cargo run -p shhh-app -- --snap target/notch.png --scene inbox` renders one state
+//! `cargo run -p shhh-app -- --snap target/notch.png --scene feed` renders one state
 //! headless; `--list-scenes` names the scenes.
 
 #![forbid(unsafe_code)]

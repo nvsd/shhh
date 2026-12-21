@@ -1,4 +1,4 @@
-//! A Claude Project opened up in the agents drawer: its coordinator's conversation on the left,
+//! A Claude Project opened up from the feed: its coordinator's conversation on the left,
 //! where the composer talks, and its threads on the right, grouped the way Claude's own
 //! Overview groups them (waiting on you, working, idle). Clicking a thread opens it.
 

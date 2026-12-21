@@ -1,6 +1,6 @@
-//! A row opened up: clicking a message or an agent swaps its drawer for a panel with the whole
-//! conversation, where the composer replies to it. Back (or Esc) returns to the list, and
-//! Ctrl+N / Ctrl+P step to the next or previous row's panel.
+//! A row opened up: clicking a message or an agent in the feed swaps the feed for a panel with
+//! the whole conversation, where the composer replies to it. Back (or Esc) returns to the feed,
+//! and Ctrl+N / Ctrl+P step to the next or previous item in the feed.
 //!
 //! A Claude Project opens on its coordinator's conversation, with the project's threads grouped
 //! beside it ([`project`]). Clicking a thread opens it like any session, and back returns to
@@ -11,20 +11,38 @@ use shhh_core::ThreadId;
 
 use crate::ui::icons::Brand;
 use super::view::{BLACK, BODY, INK, META, TITLE, hover, ink2, ink3, well};
-use super::{AgentKind, CHAT_CAP, Drawer, Island, MAX_ROWS, Notch, OPEN_W, ROW, Said, Source, To};
+use super::{AgentKind, CHAT_CAP, Drawer, Entry, Island, MAX_ROWS, Notch, OPEN_W, ROW, Said, Source, To};
 
 /// The panel's header, above the conversation.
 pub const HEAD: f32 = 32.0;
 /// The conversation's scrolling height.
 pub const BODY_H: f32 = MAX_ROWS as f32 * ROW;
 
-/// What a drawer shows.
+/// Which of the feed's lists an opened row came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A conversation ([`Notch::inbox`]).
+    Message,
+    /// A coding agent's session or a Claude Project ([`Notch::agents`]).
+    Agent,
+}
+
+impl Kind {
+    fn entry(self, index: usize) -> Entry {
+        match self {
+            Kind::Message => Entry::Message(index),
+            Kind::Agent => Entry::Agent(index),
+        }
+    }
+}
+
+/// What the feed shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Panel {
     /// Its rows.
     List,
-    /// One row opened up: the `index`th row of `drawer`.
-    Detail { drawer: Drawer, index: usize, title: String, brand: Brand, thread: Option<ThreadId>, lines: Vec<Said>, back: Back },
+    /// One row opened up: the `index`th of `kind`.
+    Detail { kind: Kind, index: usize, title: String, brand: Brand, thread: Option<ThreadId>, lines: Vec<Said>, back: Back },
     /// A Claude Project (the `index`th agents row): its coordinator's conversation, when Claude
     /// Projects is connected, and its threads.
     Project { index: usize, key: Box<str>, title: String, coordinator: Option<ThreadId>, lines: Vec<Said> },
@@ -33,7 +51,7 @@ pub enum Panel {
 /// Where back goes from an opened row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Back {
-    /// The drawer's rows.
+    /// The feed.
     List,
     /// The project the thread is in.
     Project { index: usize },
@@ -43,31 +61,52 @@ pub enum Back {
 const COORDINATOR: &str = "the coordinator";
 
 impl Notch {
-    /// Open the `index`th message (inbox) or session (agents) in its own panel.
-    pub(super) fn open_detail(&mut self, drawer: Drawer, index: usize, tx: &mut Tx) {
-        let (title, brand, thread, first) = match drawer {
-            Drawer::Inbox => match self.inbox.get(index) {
+    /// Open the `index`th message or agent session in its own panel.
+    pub(super) fn open_detail(&mut self, kind: Kind, index: usize, tx: &mut Tx) {
+        let (title, brand, thread, first) = match kind {
+            Kind::Message => match self.inbox.get(index) {
                 Some(r) => (r.title.clone(), r.brand, r.thread.clone(), r.body.clone()),
                 None => return,
             },
-            Drawer::Agents => match self.agents.get(index) {
+            Kind::Agent => match self.agents.get(index) {
                 Some(a) if matches!(a.kind, AgentKind::Project(_)) => return self.open_project(index, tx),
                 Some(a) => (a.name.clone(), a.brand, a.thread.clone(), format!("{} · {}", a.task, a.status)),
                 None => return,
             },
-            Drawer::Chat => return,
         };
-        self.open_thread(drawer, index, title, brand, thread, first, Back::List, tx);
+        self.open_thread(kind, index, title, brand, thread, first, Back::List, tx);
+    }
+
+    /// Open what a feed row stands for: a sign-in for an alert, Shhh's conversation, or the
+    /// row's own panel.
+    pub(super) fn open_entry(&mut self, entry: Entry, tx: &mut Tx) {
+        match entry {
+            Entry::Alert(i) => self.fix_alert(i, tx),
+            Entry::Message(i) => self.open_detail(Kind::Message, i, tx),
+            Entry::Agent(i) => self.open_detail(Kind::Agent, i, tx),
+            Entry::Shhh => {
+                self.close_detail();
+                self.show(Drawer::Chat, tx);
+                tx.focus("input", false);
+            }
+        }
+    }
+
+    /// Keep the feed's highlight on `entry`, so back lands where you were.
+    fn highlight(&mut self, entry: Entry) {
+        if let Some(i) = self.timeline().iter().position(|e| *e == entry) {
+            self.row = i;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_thread(&mut self, drawer: Drawer, index: usize, title: String, brand: Brand, thread: Option<ThreadId>, first: String, back: Back, tx: &mut Tx) {
+    fn open_thread(&mut self, kind: Kind, index: usize, title: String, brand: Brand, thread: Option<ThreadId>, first: String, back: Back, tx: &mut Tx) {
         self.follow(thread.as_ref());
         self.to = To::Person { name: title.clone(), thread: thread.clone() };
         let lines = vec![Said { mine: false, text: first }];
-        self.panel = Panel::Detail { drawer, index, title, brand, thread, lines, back };
-        self.row = if drawer == Drawer::Inbox { self.alerts.len() + index } else { index };
-        self.show(drawer, tx);
+        self.panel = Panel::Detail { kind, index, title, brand, thread, lines, back };
+        self.highlight(kind.entry(index));
+        self.show(Drawer::Feed, tx);
         tx.focus("input", false);
     }
 
@@ -82,8 +121,8 @@ impl Notch {
             None => To::Shhh,
         };
         self.panel = Panel::Project { index, key, title, coordinator, lines: Vec::new() };
-        self.row = index;
-        self.show(Drawer::Agents, tx);
+        self.highlight(Entry::Agent(index));
+        self.show(Drawer::Feed, tx);
         tx.focus("input", false);
     }
 
@@ -97,7 +136,7 @@ impl Notch {
         }
         let Some(t) = p.threads.get(thread) else { return };
         let (title, brand, id, first) = (t.title.clone(), t.brand, t.thread.clone(), format!("{} · {}", t.state.label(), t.age));
-        self.open_thread(Drawer::Agents, index, title, brand, Some(id), first, Back::Project { index }, tx);
+        self.open_thread(Kind::Agent, index, title, brand, Some(id), first, Back::Project { index }, tx);
     }
 
     /// Follow a conversation's messages in the backend, or nothing.
@@ -110,7 +149,7 @@ impl Notch {
         }
     }
 
-    /// Back one step: a project's thread returns to the project, anything else to the list.
+    /// Back one step: a project's thread returns to the project, anything else to the feed.
     pub(super) fn back_out(&mut self, tx: &mut Tx) {
         match &self.panel {
             Panel::Detail { back: Back::Project { index }, .. } => {
@@ -121,7 +160,7 @@ impl Notch {
         }
     }
 
-    /// Back to the list: the composer talks to Shhh again.
+    /// Back to the feed: the composer talks to Shhh again.
     pub(super) fn close_detail(&mut self) {
         if !matches!(std::mem::replace(&mut self.panel, Panel::List), Panel::List) {
             self.to = To::Shhh;
@@ -131,21 +170,22 @@ impl Notch {
         }
     }
 
-    /// Ctrl+N / Ctrl+P in a panel: open the next or previous row instead.
+    /// Ctrl+N / Ctrl+P in a panel: open the next or previous message or agent in the feed
+    /// instead, wrapping. Alerts and Shhh's own row are passed over: they open elsewhere.
     pub(super) fn step_detail(&mut self, by: isize, tx: &mut Tx) -> bool {
-        let (drawer, index) = match self.panel {
+        let here = match self.panel {
             Panel::List => return false,
-            Panel::Detail { drawer, index, .. } => (drawer, index),
-            Panel::Project { index, .. } => (Drawer::Agents, index),
+            Panel::Detail { kind, index, .. } => kind.entry(index),
+            Panel::Project { index, .. } => Entry::Agent(index),
         };
-        let n = match drawer {
-            Drawer::Inbox => self.inbox.len(),
-            Drawer::Agents => self.agents.len(),
-            Drawer::Chat => 0,
-        };
-        if n > 0 {
-            let next = (index % n).wrapping_add_signed(by + n as isize) % n;
-            self.open_detail(drawer, next, tx);
+        let feed = self.timeline();
+        let n = feed.len();
+        let Some(at) = feed.iter().position(|e| *e == here) else { return true };
+        let next = (1..n)
+            .map(|k| feed[(at as isize + by * k as isize).rem_euclid(n as isize) as usize])
+            .find(|e| matches!(e, Entry::Message(_) | Entry::Agent(_)));
+        if let Some(next) = next {
+            self.open_entry(next, tx);
         }
         true
     }
@@ -171,15 +211,11 @@ impl Notch {
         }
     }
 
-    /// The panel the open drawer shows, if a row is open in it.
+    /// The panel the feed shows, if a row is open in it.
     pub(super) fn open_panel(&self) -> Option<&Panel> {
-        let drawer = match &self.panel {
-            Panel::List => return None,
-            Panel::Detail { drawer, .. } => *drawer,
-            Panel::Project { .. } => Drawer::Agents,
-        };
-        match self.island {
-            Island::Open { drawer: Some(d), .. } if d == drawer => Some(&self.panel),
+        match (&self.panel, self.island) {
+            (Panel::List, _) => None,
+            (panel, Island::Open { drawer: Some(Drawer::Feed), .. }) => Some(panel),
             _ => None,
         }
     }
@@ -236,11 +272,10 @@ pub(super) fn bubbles_in(key: &str, lines: &[Said], width: f32, height: f32) -> 
 
 pub fn view(s: &Notch) -> El {
     match s.open_panel() {
-        Some(Panel::Detail { title, brand, lines, drawer, back: to, .. }) => {
+        Some(Panel::Detail { title, brand, lines, back: to, .. }) => {
             let back_to = match to {
-                Back::Project { index } => s.agents.get(*index).map_or_else(|| "Agents".to_owned(), |a| a.name.clone()),
-                Back::List if *drawer == Drawer::Agents => "Agents".to_owned(),
-                Back::List => "Inbox".to_owned(),
+                Back::Project { index } => s.agents.get(*index).map_or_else(|| "Feed".to_owned(), |a| a.name.clone()),
+                Back::List => "Feed".to_owned(),
             };
             let head = row()
                 .key("detail-head")

@@ -2,7 +2,7 @@
 
 use shhh_core::Channel;
 
-use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, To, sign_in};
+use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, To, detail::Kind, sign_in};
 use crate::ui::icons::Brand;
 use sign_in::SignIn;
 
@@ -11,15 +11,23 @@ pub const HEARD: &str = "Tell Priya I'm in for the cabin, and ask Claude Code ho
 pub const CATCH_UP: &str = "Priya needs a cabin answer tonight and Jordan booked dinner Thursday at 7. Codex is waiting on you in shhh-voice.";
 pub const DEMO_DRAFT: &str = "Yes, I'm in for the 9th to 11th!";
 
-pub fn sample_row(channel: Channel, title: &str, body: &str, time: &str) -> Row {
-    Row { brand: Brand::of(channel, ""), title: title.into(), body: body.into(), time: time.into(), thread: None }
+/// `minutes` ago, in Unix seconds.
+fn ago(minutes: u64) -> u64 {
+    shhh_core::now_unix().saturating_sub(minutes * 60)
 }
 
-fn sample_agent(name: &str, task: &str, status: &str, busy: bool) -> Agent {
-    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, thread: None, kind: super::AgentKind::Session }
+/// A sample conversation whose last word came `minutes` ago.
+pub fn sample_row(channel: Channel, title: &str, body: &str, minutes: u64) -> Row {
+    let at = ago(minutes);
+    let time = crate::ui::time::age(at, shhh_core::now_unix());
+    Row { brand: Brand::of(channel, ""), title: title.into(), body: body.into(), time, at, thread: None }
 }
 
-/// A sample Claude Project with a few threads, as the agents drawer groups them.
+fn sample_agent(name: &str, task: &str, status: &str, busy: bool, minutes: u64) -> Agent {
+    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, at: ago(minutes), thread: None, kind: super::AgentKind::Session }
+}
+
+/// A sample Claude Project with a few threads, as its panel groups them.
 fn sample_project() -> Agent {
     use super::{AgentKind, Project, ProjectThread, ThreadState};
     let brand = Brand::of(Channel::Ai, "ai:claude-projects");
@@ -46,6 +54,7 @@ fn sample_project() -> Agent {
         task: super::feed::project_summary(&project),
         status: "Working".into(),
         busy: true,
+        at: ago(0),
         thread: None,
         kind: AgentKind::Project(Box::new(project)),
     }
@@ -56,14 +65,14 @@ impl Notch {
     pub fn demo(notch: (f32, f32)) -> Notch {
         Notch {
             inbox: vec![
-                sample_row(Channel::GoogleMessages, "Priya", "Cabin weekend is the 9th–11th. Can you confirm by tonight?", "2m"),
-                sample_row(Channel::Discord, "Jordan · #dinner", "Thursday at 7 works, booking now", "14m"),
-                sample_row(Channel::Email, "GitHub", "Review requested on nvsd/shhh#5", "1h"),
+                sample_row(Channel::GoogleMessages, "Priya", "Cabin weekend is the 9th–11th. Can you confirm by tonight?", 2),
+                sample_row(Channel::Discord, "Jordan · #dinner", "Thursday at 7 works, booking now", 14),
+                sample_row(Channel::Email, "GitHub", "Review requested on nvsd/shhh#5", 60),
             ],
             agents: vec![
                 sample_project(),
-                sample_agent("Claude Code", "shhh: wire plugins into the app", "Running tests", true),
-                sample_agent("Codex", "shhh-voice: Gemini Live session", "Waiting for you", false),
+                sample_agent("Claude Code", "shhh: wire plugins into the app", "Running tests", true, 5),
+                sample_agent("Codex", "shhh-voice: Gemini Live session", "Waiting for you", false, 30),
             ],
             alerts: vec![Alert {
                 brand: Brand::of(Channel::Email, ""),
@@ -78,7 +87,7 @@ impl Notch {
                     answers: Vec::new(),
                     arrival: Some((
                         2.0,
-                        sample_row(Channel::GoogleMessages, "Jordan Ellis", "are we still doing dinner thursday?", "now"),
+                        sample_row(Channel::GoogleMessages, "Jordan Ellis", "are we still doing dinner thursday?", 0),
                     )),
                 },
             )
@@ -94,18 +103,22 @@ impl Notch {
         s.island = match name {
             "peek" => Island::Peek { at: 0.0 },
             "open" => Island::Open { drawer: None, pointer: Pointer::Inside, call: OnCall::No },
-            "inbox" => Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No },
+            "feed" => {
+                s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
+                s.chat.push(Said { mine: false, text: answer("What's left before the demo?") });
+                s.chat_at = ago(20);
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            }
             "reply" => {
                 s.to = To::Person { name: "Priya".into(), thread: None };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
-            "agents" => Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside, call: OnCall::No },
             // The voice model opened the inbox mid-conversation.
-            "on-call" => Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::Yes },
+            "on-call" => Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::Yes },
             "detail" => {
                 s.to = To::Person { name: "Priya".into(), thread: None };
                 s.panel = super::detail::Panel::Detail {
-                    drawer: Drawer::Inbox,
+                    kind: Kind::Message,
                     index: 0,
                     title: "Priya".into(),
                     brand: s.inbox[0].brand,
@@ -117,7 +130,7 @@ impl Notch {
                     ],
                     back: super::detail::Back::List,
                 };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             // A Claude Project opened: its coordinator and its threads.
             "project" => {
@@ -134,13 +147,13 @@ impl Notch {
                         Said { mine: false, text: "Two threads need you: the Safari fix wants approval to push.".into() },
                     ],
                 };
-                Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             // One of the project's threads opened from it.
             "project-thread" => {
                 s.to = To::Person { name: "Fix Safari export button".into(), thread: None };
                 s.panel = super::detail::Panel::Detail {
-                    drawer: Drawer::Agents,
+                    kind: Kind::Agent,
                     index: 0,
                     title: "Fix Safari export button".into(),
                     brand: s.agents[0].brand,
@@ -151,7 +164,7 @@ impl Notch {
                     ],
                     back: super::detail::Back::Project { index: 0 },
                 };
-                Island::Open { drawer: Some(Drawer::Agents), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "chat" => {
                 s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
@@ -167,20 +180,20 @@ impl Notch {
             }
             "slash" => {
                 s.input.replace_text("/");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at" => {
                 s.input.replace_text("@");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at-search" => {
                 s.input.replace_text("@cl");
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "at-server" => {
                 s.input.replace_text("@");
                 s.at = super::at::Scope::Server { id: "rune".into(), name: "Rune".into() };
-                Island::Open { drawer: Some(Drawer::Inbox), pointer: Pointer::Inside, call: OnCall::No }
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "sign-in" => {
                 s.sign_in = SignIn::Active {

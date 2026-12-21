@@ -14,11 +14,10 @@ const PEEK_SHOW: f64 = 6.0;
 /// What the open island shows under the composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drawer {
-    /// What came to you.
-    Inbox,
-    /// Coding agents at work.
-    Agents,
-    /// Your conversation with Shhh.
+    /// Everything that came in, one timeline: messages, agents, sign-in alerts and Shhh's own
+    /// conversation, newest first.
+    Feed,
+    /// Your conversation with Shhh, opened from its row in the feed. Back returns to the feed.
     Chat,
 }
 
@@ -83,7 +82,6 @@ pub enum Event {
     Show(Drawer),
     /// The voice model put the island away: back to the talking pill, or into the notch.
     Fold,
-    Pick(Drawer),
     Sent,
     /// A message arrived at `now` and nothing is holding it back.
     Arrive { now: f64 },
@@ -129,7 +127,7 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         (Peek { at }, Event::Tick { now, .. }) if now - at >= PEEK_SHOW => Rest,
         (Rest | Peek { .. }, Event::Press) => {
             fx.push(Effect::FocusInput);
-            open(Drawer::Inbox)
+            open(Drawer::Feed)
         }
         // On a call, the round button hangs up; dictating waits until the call is over.
         (Open { drawer, pointer, call: OnCall::Connecting | OnCall::Yes }, Event::Talk | Event::Hangup) => {
@@ -154,7 +152,7 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         (Arrival { .. }, Event::Press) => {
             fx.push(Effect::OpenNewest);
             fx.push(Effect::FocusInput);
-            open(Drawer::Inbox)
+            open(Drawer::Feed)
         }
         (Arrival { at }, Event::Tick { now, .. }) if now - at >= ARRIVAL_SHOW => Rest,
         (Arrival { .. }, Event::Escape) => Rest,
@@ -176,12 +174,11 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         (Open { pointer: Pointer::Gone { at }, call, .. }, Event::Tick { now, typing: false }) if now - at >= LEAVE_GRACE => {
             folded(call)
         }
-        (Open { drawer: Some(_), pointer, call }, Event::Escape) => Open { drawer: None, pointer, call },
+        // Escape backs out a level at a time: Shhh's conversation to the feed, the feed to
+        // the bare composer, then the island folds.
+        (Open { drawer: Some(Drawer::Chat), pointer, call }, Event::Escape) => Open { drawer: Some(Drawer::Feed), pointer, call },
+        (Open { drawer: Some(Drawer::Feed), pointer, call }, Event::Escape) => Open { drawer: None, pointer, call },
         (Open { drawer: None, call, .. }, Event::Escape) => folded(call),
-        (Open { drawer, pointer, call }, Event::Pick(pick)) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: if drawer == Some(pick) { None } else { Some(pick) }, pointer, call }
-        }
         (Open { pointer, call, .. }, Event::Sent) => {
             fx.push(Effect::FocusInput);
             Open { drawer: Some(Drawer::Chat), pointer, call }

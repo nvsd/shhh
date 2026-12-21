@@ -1,5 +1,5 @@
 //! How the island looks: one black shape around the camera, its wings, and under it the
-//! composer, the drawer tabs and the open drawer.
+//! composer and the feed: one timeline of everything that came in.
 
 use rune::tok::TextStyle;
 use rune::{
@@ -9,7 +9,7 @@ use rune::{
 
 use super::sign_in::{self, SignIn};
 use crate::ui::icons::Brand;
-use super::{detail, BAR, Drawer, Event, GAP, Island, OnCall, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
+use super::{detail, BAR, Drawer, Entry, Event, GAP, Island, OnCall, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
 const GROW: Curve = Curve::tween(0.38, Easing::cubic(0.32, 1.25, 0.5, 1.0));
@@ -53,11 +53,6 @@ const ARRIVAL_W: f32 = 420.0;
 /// The most chat lines shown under a sign-in.
 const UNDER_SIGN_IN: usize = 2;
 
-/// How many rows the inbox drawer shows: alerts first, then messages.
-fn inbox_rows(s: &Notch) -> usize {
-    (s.alerts.len() + s.inbox.len()).clamp(1, MAX_ROWS)
-}
-
 /// The island's size in each state.
 fn island_size(s: &Notch) -> (f32, f32) {
     let (nw, nh) = s.notch;
@@ -76,8 +71,7 @@ fn island_size(s: &Notch) -> (f32, f32) {
             let rows = match drawer {
                 _ if listing => s.options().len().clamp(1, MAX_ROWS),
                 None => 0,
-                Some(Drawer::Inbox) => inbox_rows(s),
-                Some(Drawer::Agents) => s.agents.len().clamp(1, MAX_ROWS),
+                Some(Drawer::Feed) => s.timeline().len().clamp(1, MAX_ROWS),
                 Some(Drawer::Chat) if s.sign_in != SignIn::Idle => s.chat.len().min(UNDER_SIGN_IN),
                 Some(Drawer::Chat) => s.chat.len().clamp(1, 4),
             };
@@ -274,7 +268,7 @@ fn agents_glance(s: &Notch) -> El {
         .child(text(format!("{busy} working")).font(META).color(ink2()))
 }
 
-/// Everything under the camera: composer, tabs, drawer. Only drawn while open.
+/// Everything under the camera: composer, the line under it, the feed. Only drawn while open.
 fn body(s: &Notch) -> El {
     let drawer = match s.island {
         Island::Open { drawer, .. } => drawer,
@@ -292,13 +286,12 @@ fn body(s: &Notch) -> El {
         .opacity(1.0)
         .opacity_motion(FADE_IN)
         .child(composer(s))
-        .child(tabs(s, drawer))
+        .child(heading(s, drawer))
         .child(match drawer {
             _ if listing => compose::list(s),
             _ if s.open_panel().is_some() => detail::view(s),
             None => el().key("drawer"),
-            Some(Drawer::Inbox) => inbox(s),
-            Some(Drawer::Agents) => agents(s),
+            Some(Drawer::Feed) => feed(s),
             Some(Drawer::Chat) => chat(s),
         })
 }
@@ -413,12 +406,13 @@ fn composer_row(input: El, mic: El, button: El) -> El {
         .child(button)
 }
 
-fn tabs(s: &Notch, open: Option<Drawer>) -> El {
-    let tab = |key: &'static str, label: String, d: Drawer| {
-        let on = open == Some(d);
+/// The line under the composer: where you are on the left (the feed, or Shhh's conversation
+/// with the way back to it), the model pickers on the right.
+fn heading(s: &Notch, open: Option<Drawer>) -> El {
+    let chip = |key: &'static str, label: String, on: bool| {
         row()
             .key(key)
-            .role("tab")
+            .role("button")
             .label(label.clone())
             .h(TABS)
             .px(12.0)
@@ -428,16 +422,34 @@ fn tabs(s: &Notch, open: Option<Drawer>) -> El {
             .hover_fill(hover())
             .cursor(Cursor::Pointer)
             .child(text(label).font(META).color(if on { INK } else { ink2() }))
-            .on_press(move |s: &mut Notch, tx: &mut Tx| s.on(Event::Pick(d), tx))
+    };
+    let left = match open {
+        // In Shhh's conversation: back to the feed.
+        Some(Drawer::Chat) => row()
+            .gap(4.0)
+            .center_y()
+            .child(chip("to-feed", "‹ Feed".into(), false).on_press(|s: &mut Notch, tx: &mut Tx| {
+                s.on(Event::Show(Drawer::Feed), tx);
+                tx.focus("input", false);
+            }))
+            .child(text("Shhh").font(META).color(INK)),
+        // The feed, or the bare composer with the way back to it.
+        _ => {
+            let n = s.timeline().len();
+            let label = if n == 0 { "Feed".to_owned() } else { format!("Feed {n}") };
+            row().child(chip("to-feed", label, open == Some(Drawer::Feed)).on_press(|s: &mut Notch, tx: &mut Tx| {
+                s.close_detail();
+                s.on(Event::Show(Drawer::Feed), tx);
+                tx.focus("input", false);
+            }))
+        }
     };
     row()
-        .key("tabs")
+        .key("heading")
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(tab("tab-inbox", format!("Inbox {}", s.inbox.len()), Drawer::Inbox))
-        .child(tab("tab-agents", format!("Agents {}", s.agents.len()), Drawer::Agents))
-        .child(tab("tab-chat", "Chat".into(), Drawer::Chat))
+        .child(left)
         .child(spacer())
         .child(model_chip("pick-voice", "/voice", s.voice_chip()))
         .child(model_chip("pick-ask", "/ask", s.ask_chip()))
@@ -475,6 +487,11 @@ pub(super) fn scrolling_list(key: &'static str, rows: usize) -> El {
 
 /// A drawer row: its service's logo, a title and one line under it, with `meta` at the end.
 fn line(key: String, lead: Option<Brand>, title: &str, body: &str, meta: El) -> El {
+    line_led(key, lead.and_then(logo), title, body, meta)
+}
+
+/// [`line`] led by `lead` instead of a service's logo.
+fn line_led(key: String, lead: Option<El>, title: &str, body: &str, meta: El) -> El {
     let mut r = row()
         .key(key)
         .w_full()
@@ -484,7 +501,7 @@ fn line(key: String, lead: Option<Brand>, title: &str, body: &str, meta: El) -> 
         .center_y()
         .radius(14.0)
         .hover_fill(hover());
-    if let Some(l) = lead.and_then(logo) {
+    if let Some(l) = lead {
         r = r.child(l);
     }
     r
@@ -518,65 +535,51 @@ fn empty(list: El, says: &str) -> El {
     list.child(row().h(ROW - 6.0).px(8.0).center_y().child(text(says.to_owned()).font(BODY).color(ink3())))
 }
 
-fn inbox(s: &Notch) -> El {
-    let mut list = scrolling_list("inbox", s.alerts.len() + s.inbox.len());
-    if s.inbox.is_empty() && s.alerts.is_empty() {
-        return empty(list, "Nothing is waiting for you.");
+/// The feed: every row in one timeline, newest first. Clicking a row opens it.
+fn feed(s: &Notch) -> El {
+    let entries = s.timeline();
+    let n = entries.len();
+    let list = scrolling_list("feed", n);
+    if n == 0 {
+        return empty(list, "Nothing yet. Messages, agents and Shhh's answers show up here.");
     }
-    for (i, a) in s.alerts.iter().enumerate() {
-        let fix = row()
-            .h(24.0)
-            .px(10.0)
-            .radius(12.0)
-            .center()
-            .fill(live())
-            .child(text("Sign in again").font(META).color(INK));
-        let item = line(format!("alert-{i}"), Some(a.brand), &a.name, &a.why, fix)
-            .role("button")
-            .label(format!("Sign {} in again", a.name))
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut Notch, tx: &mut Tx| s.fix_alert(i, tx));
-        list = list.child(if s.highlighted(Drawer::Inbox, i) { item.fill(well()) } else { item });
-    }
-
-    s.inbox.iter().enumerate().fold(list, |list, (i, r)| {
-        let on = s.to.is_reply_to(r) || s.highlighted(Drawer::Inbox, s.alerts.len() + i);
-        let item = line(
-            format!("inbox-{i}"),
-            Some(r.brand),
-            &r.title,
-            &r.body,
-            text(r.time.clone()).font(META).color(ink3()),
-        )
-        .role("button")
-        .label(format!("Open {}", r.title))
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Notch, tx: &mut Tx| s.open_detail(Drawer::Inbox, i, tx));
+    entries.into_iter().enumerate().fold(list, |list, (i, entry)| {
+        let Some((item, on)) = feed_row(s, i, entry) else { return list };
+        let on = on || s.highlighted(i, n);
+        let item = item.cursor(Cursor::Pointer).on_press(move |s: &mut Notch, tx: &mut Tx| s.open_entry(entry, tx));
         list.child(if on { item.fill(well()) } else { item })
     })
 }
 
-fn agents(s: &Notch) -> El {
-    let list = scrolling_list("agents", s.agents.len());
-    if s.agents.is_empty() {
-        return empty(list, "No coding agents are running.");
-    }
-    s.agents.iter().enumerate().fold(list, |list, (i, a)| {
-        let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.busy { accent() } else { oklch(0.8, 0.15, 85.0) });
-        let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
-        let item = line(
-            format!("agent-{i}"),
-            Some(a.brand),
-            &a.name,
-            &a.task,
-            row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2())),
-        )
-        .role("button")
-        .label(format!("Open {}", a.name))
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Notch, tx: &mut Tx| s.open_detail(Drawer::Agents, i, tx));
-        let writing = a.thread.is_some() && matches!(&s.to, To::Person { thread, .. } if *thread == a.thread);
-        list.child(if writing || s.highlighted(Drawer::Agents, i) { item.fill(well()) } else { item })
+/// One row of the feed, and whether the composer is writing to it.
+fn feed_row(s: &Notch, i: usize, entry: Entry) -> Option<(El, bool)> {
+    let key = super::nav::row_key(i);
+    Some(match entry {
+        Entry::Alert(j) => {
+            let a = s.alerts.get(j)?;
+            let fix = row().h(24.0).px(10.0).radius(12.0).center().fill(live()).child(text("Sign in again").font(META).color(INK));
+            (line(key, Some(a.brand), &a.name, &a.why, fix).role("button").label(format!("Sign {} in again", a.name)), false)
+        }
+        Entry::Message(j) => {
+            let r = s.inbox.get(j)?;
+            let item = line(key, Some(r.brand), &r.title, &r.body, text(r.time.clone()).font(META).color(ink3()));
+            (item.role("button").label(format!("Open {}", r.title)), s.to.is_reply_to(r))
+        }
+        Entry::Agent(j) => {
+            let a = s.agents.get(j)?;
+            let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.busy { accent() } else { oklch(0.8, 0.15, 85.0) });
+            let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
+            let status = row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2()));
+            let writing = a.thread.is_some() && matches!(&s.to, To::Person { thread, .. } if *thread == a.thread);
+            (line(key, Some(a.brand), &a.name, &a.task, status).role("button").label(format!("Open {}", a.name)), writing)
+        }
+        Entry::Shhh => {
+            let last = s.chat.last().map_or_else(String::new, |said| if said.mine { format!("You: {}", said.text) } else { said.text.clone() });
+            let when = crate::ui::time::age(s.chat_at, shhh_core::now_unix());
+            let mark = el().size(32.0, 32.0).radius(16.0).center().fill(well()).child(icon(&I_WAVE, 16.0).color(INK));
+            let item = line_led(key, Some(mark), "Shhh", &last, text(when).font(META).color(ink3()));
+            (item.role("button").label("Open the chat with Shhh"), false)
+        }
     })
 }
 

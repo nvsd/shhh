@@ -92,6 +92,8 @@ pub struct Got {
     pub alerts: Option<Vec<Alert>>,
     pub agents: Option<Vec<Agent>>,
     pub chat: Option<Vec<Said>>,
+    /// When Shhh's conversation last moved, from the store.
+    pub chat_at: Option<u64>,
     /// Messages of the conversation open in a panel.
     pub followed: Option<(ThreadId, Vec<Said>)>,
     /// What a voice conversation needs to connect.
@@ -231,6 +233,9 @@ impl Feed {
                         Lookup::Stale | Lookup::Current => Lookup::Stale,
                     };
                     got.alerts = Some(alerts(&accounts));
+                    if let Chat::Open(thread) = &self.chat {
+                        got.chat_at = convos.iter().find(|c| c.id == *thread).map(|c| c.last_activity);
+                    }
                     got.changed = true;
                 }
                 Update::Started(thread) => {
@@ -357,6 +362,7 @@ fn inbox(convos: &[Convo]) -> Vec<Row> {
             title: c.title.clone(),
             body,
             time: crate::ui::time::age(c.last_activity, now),
+            at: c.last_activity,
             thread: Some(c.id.clone()),
         }
     })
@@ -400,6 +406,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
                 task: task.to_owned(),
                 status: status(activity).to_owned(),
                 busy: activity == Activity::Working,
+                at: c.last_activity,
                 thread: Some(c.id.clone()),
                 kind: AgentKind::Session,
             },
@@ -448,6 +455,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
                 task: project_summary(&project),
                 status: status.to_owned(),
                 busy: working > 0,
+                at: last,
                 thread: coordinator.map(|c| c.id.clone()),
                 kind: AgentKind::Project(Box::new(project)),
             },

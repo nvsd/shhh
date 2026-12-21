@@ -14,7 +14,7 @@ for the crates. All commands run from the repository root.
     Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
     it. With nothing typed, the composer's round button starts talking instead of sending.
   - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
-    open_message, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
+    open_item, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
     the island and answered at once. `notch/island.rs` is the island's state machine.
   - `src/harness`: the harness behind voice. The live model does quick work (messages,
     Google Home, plugins) itself: a few core tools are declared, and every other Shhh tool

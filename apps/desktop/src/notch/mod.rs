@@ -17,6 +17,7 @@
 //! message, connect an account), `@` picks who a message goes to, and sign-ins run in the
 //! island too ([`sign_in`]).
 
+mod act;
 mod at;
 mod compose;
 mod control;
@@ -24,6 +25,7 @@ mod demo;
 mod detail;
 mod feed;
 mod island;
+mod item;
 mod nav;
 mod project;
 mod sign_in;
@@ -39,8 +41,8 @@ use shhh_core::ThreadId;
 use std::time::Duration;
 
 use crate::connectors::ConnectorSpec;
-use crate::ui::icons::Brand;
 use sign_in::SignIn;
+pub use item::{Agent, AgentKind, Alert, Entry, ItemId, Project, ProjectThread, Row, Stand, ThreadState};
 pub use island::{Drawer, Effect, Event, Island, OnCall, Pointer, step};
 pub use view::view;
 
@@ -73,128 +75,11 @@ const CHAT_CAP: usize = 50;
 
 // ── Model ───────────────────────────────────────────────────────────────────────────────────
 
-/// A conversation waiting in the feed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub brand: Brand,
-    pub title: String,
-    pub body: String,
-    pub time: String,
-    /// Its last activity, in Unix seconds: where it falls in the feed.
-    pub at: u64,
-    /// The conversation a reply goes to. Sample rows have none.
-    pub thread: Option<ThreadId>,
-}
-
-/// A coding agent's session, or a Claude Project, in the feed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Agent {
-    pub brand: Brand,
-    pub name: String,
-    pub task: String,
-    pub status: String,
-    pub busy: bool,
-    /// Its last activity, in Unix seconds: where it falls in the feed.
-    pub at: u64,
-    /// The session's conversation: writing to it talks to the agent. For a Claude Project,
-    /// its conversation with the coordinator, once Claude Projects is connected. Sample agents
-    /// have none.
-    pub thread: Option<ThreadId>,
-    /// One session, or a Claude Project and its threads.
-    pub kind: AgentKind,
-}
-
-/// What an agent's row stands for.
-#[derive(Clone, Debug, PartialEq)]
-pub enum AgentKind {
-    /// One coding agent's session.
-    Session,
-    /// A Claude Project: its threads show inside it instead of as rows of their own.
-    Project(Box<Project>),
-}
-
-/// A Claude Project in the feed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Project {
-    /// The project's `chan_…` id.
-    pub key: Box<str>,
-    /// Newest first.
-    pub threads: Vec<ProjectThread>,
-}
-
-impl Project {
-    pub fn count(&self, state: ThreadState) -> usize {
-        self.threads.iter().filter(|t| t.state == state).count()
-    }
-}
-
-/// One of a project's threads.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProjectThread {
-    pub title: String,
-    pub state: ThreadState,
-    /// How long ago it last did something ("4m").
-    pub age: String,
-    pub brand: Brand,
-    pub thread: ThreadId,
-}
-
-/// The groups a project's threads show in, in this order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThreadState {
-    WaitingOnYou,
-    Working,
-    Idle,
-}
-
-impl ThreadState {
-    pub const ALL: [ThreadState; 3] = [ThreadState::WaitingOnYou, ThreadState::Working, ThreadState::Idle];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThreadState::WaitingOnYou => "Waiting on you",
-            ThreadState::Working => "Working",
-            ThreadState::Idle => "Idle",
-        }
-    }
-}
-
-impl Agent {
-    /// How many sessions it has working: one for a busy session, each working thread of a
-    /// project.
-    pub fn working(&self) -> usize {
-        match &self.kind {
-            AgentKind::Session => usize::from(self.busy),
-            AgentKind::Project(p) => p.count(ThreadState::Working),
-        }
-    }
-}
-
 /// One line in a conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Said {
     pub mine: bool,
     pub text: String,
-}
-
-/// An account that needs you to sign in again.
-#[derive(Clone, Debug)]
-pub struct Alert {
-    pub brand: Brand,
-    pub name: String,
-    pub why: String,
-    /// How to sign it in again, when Shhh knows.
-    pub spec: Option<&'static ConnectorSpec>,
-}
-
-/// One row of the feed, and what it stands for: an index into [`Notch::alerts`],
-/// [`Notch::inbox`] or [`Notch::agents`], or Shhh's own conversation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entry {
-    Alert(usize),
-    Message(usize),
-    Agent(usize),
-    Shhh,
 }
 
 /// Whether new messages drop the island down.
@@ -210,22 +95,17 @@ pub enum Hold {
 pub enum To {
     /// Shhh itself: the AI answers in Shhh's conversation.
     Shhh,
-    /// A reply to someone in the inbox.
-    Person { name: String, thread: Option<ThreadId> },
+    /// A reply in a conversation.
+    Person { name: String, thread: ThreadId },
     /// Somewhere `@` found that isn't a conversation yet: a server channel, a new email, a
     /// new AI chat, or a coding agent to give a task.
     New { name: String, go: crate::directory::Go },
 }
 
 impl To {
-    /// Whether this is a reply to `row`: the same conversation, or for sample rows (which
-    /// have none) the same name.
-    pub fn is_reply_to(&self, row: &Row) -> bool {
-        match (self, &row.thread) {
-            (To::Person { thread: Some(t), .. }, Some(r)) => t == r,
-            (To::Person { thread: None, name }, None) => *name == row.title,
-            _ => false,
-        }
+    /// Whether this writes in `thread`.
+    pub fn is_reply_in(&self, thread: &ThreadId) -> bool {
+        matches!(self, To::Person { thread: t, .. } if t == thread)
     }
 }
 
@@ -246,10 +126,16 @@ pub struct Notch {
     pub to: To,
     /// The highlighted row of the `/` or `@` list.
     pub sel: usize,
-    /// What the feed shows: its rows, or one of them opened up.
-    pub panel: detail::Panel,
-    /// The highlighted row of the feed.
-    pub row: usize,
+    /// What is open over the feed: nothing, an item, or a project and one of its threads.
+    /// Back takes the last one off.
+    pub pages: Vec<detail::Page>,
+    /// The highlighted item of the feed: the top one until the keyboard, or opening one, moves
+    /// it.
+    pub marked: Option<ItemId>,
+    /// How far down the feed was scrolled when an item was opened over it.
+    scrolled: f32,
+    /// The feed's row actions: picking a time for Later, and undo.
+    pub acting: act::Acting,
     pub hold: Hold,
     pub alerts: Vec<Alert>,
     pub inbox: Vec<Row>,
@@ -283,8 +169,10 @@ impl Notch {
             input: TextEdit::default(),
             to: To::Shhh,
             sel: 0,
-            panel: detail::Panel::List,
-            row: 0,
+            pages: Vec::new(),
+            marked: None,
+            scrolled: 0.0,
+            acting: act::Acting::Idle,
             hold: Hold::Off,
             alerts: Vec::new(),
             inbox: Vec::new(),
@@ -317,30 +205,17 @@ impl Notch {
         matches!(self.source, Source::Demo { .. }) || self.talk.can_dictate()
     }
 
-    /// The feed: one timeline of everything, newest first. Accounts that need signing in
-    /// again lead it, since they are true now; Shhh's conversation has a row once it has
-    /// anything in it.
-    pub fn timeline(&self) -> Vec<Entry> {
-        let mut dated: Vec<(u64, Entry)> = Vec::with_capacity(self.inbox.len() + self.agents.len() + 1);
-        dated.extend(self.inbox.iter().enumerate().map(|(i, r)| (r.at, Entry::Message(i))));
-        dated.extend(self.agents.iter().enumerate().map(|(i, a)| (a.at, Entry::Agent(i))));
-        if !self.chat.is_empty() || self.sign_in != SignIn::Idle {
-            dated.push((self.chat_at, Entry::Shhh));
-        }
-        // Stable, so rows with the same time keep the order their source gave them.
-        dated.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        (0..self.alerts.len()).map(Entry::Alert).chain(dated.into_iter().map(|(_, e)| e)).collect()
-    }
-
     /// Feed one event through the machine and run what it asks for.
     pub fn on(&mut self, event: Event, tx: &mut Tx) {
         if matches!(event, Event::Press) {
-            self.row = 0;
-            self.close_detail();
+            self.marked = None;
+            self.scrolled = 0.0;
+            self.close_pages();
         }
         let fx = step(&mut self.island, event);
         if !matches!(self.island, Island::Open { .. }) {
-            self.close_detail();
+            self.close_pages();
+            self.act(act::Event::Cancel, tx);
         }
         for effect in fx {
             match effect {
@@ -351,7 +226,7 @@ impl Notch {
                 Effect::CancelListen => self.cancel_listen(tx),
                 Effect::Converse => self.converse(tx),
                 Effect::Hangup => self.hangup(tx),
-                Effect::OpenNewest => self.open_detail(detail::Kind::Message, 0, tx),
+                Effect::OpenNewest => self.open_entry(Entry::Message(0), tx),
             }
         }
     }
@@ -443,6 +318,7 @@ impl Notch {
     fn submit(&mut self, tx: &mut Tx) {
         if compose::menu(&self.input.text).is_some() {
             self.pick(self.sel, tx);
+        } else if self.pick_later(tx) {
         } else if !self.nav_activate(tx) {
             self.send(tx);
         }
@@ -477,10 +353,10 @@ impl Notch {
         }
         self.input.replace_text("");
         // A reply from an open panel keeps replying there; elsewhere it's a one-off.
-        let to = if self.open_panel().is_some() { self.to.clone() } else { std::mem::replace(&mut self.to, To::Shhh) };
+        let to = if self.page().is_some() { self.to.clone() } else { std::mem::replace(&mut self.to, To::Shhh) };
         // Answered, it stays in the inbox until archived.
         if let To::Person { .. } = &to {
-            self.detail_said(&said);
+            self.page_said(&said);
         } else if let To::New { name, .. } = &to {
             self.note(true, format!("To {name}: {said}"));
         } else {
@@ -515,7 +391,10 @@ impl Notch {
             return true;
         }
         if !listing && let Some(by) = crate::ctrl_np(ev) {
-            return self.step_detail(by as isize, tx) || self.nav_move(by as isize, tx);
+            return self.step_page(by as isize, tx) || self.nav_move(by as isize, tx);
+        }
+        if !listing && self.act_key(ev, tx) {
+            return true;
         }
         match ev.key {
             Key::Down if listing => self.move_sel(1, tx),
@@ -523,13 +402,12 @@ impl Notch {
             Key::Down if self.nav_move(1, tx) => {}
             Key::Up if self.nav_move(-1, tx) => {}
             Key::Tab if listing => self.pick(self.sel, tx),
-            Key::Backspace if self.nav_archive() => {}
             // Escape backs out one step at a time: the list, the reply, a sign-in waiting
             // for text, then the island.
             Key::Escape if listing => {
                 self.close_menu();
             }
-            Key::Escape if self.open_panel().is_some() => self.back_out(tx),
+            Key::Escape if self.page().is_some() => self.back_out(tx),
             Key::Escape if self.to != To::Shhh => self.to = To::Shhh,
             Key::Escape if self.sign_in.secret_label().is_some() => self.cancel_sign_in(tx),
             Key::Escape => self.on(Event::Escape, tx),
@@ -597,12 +475,12 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
                 s.chat_at = s.chat_at.max(at);
             }
             if let Some((thread, said)) = got.followed {
-                s.detail_messages(&thread, said);
+                s.page_messages(&thread, said);
             }
             voice_auth = got.voice_auth;
             voice_tools = got.voice_tools;
             if let Some((thread, draft)) = got.draft
-                && matches!(&s.to, To::Person { thread: Some(t), .. } if *t == thread)
+                && s.to.is_reply_in(&thread)
                 && s.input.text.trim().is_empty()
             {
                 s.input.replace_text(&draft);
@@ -647,10 +525,12 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
         s.on(Event::Press, tx);
         changed = true;
     }
+    changed |= s.act(act::Event::Tick { now: clock }, tx);
     if matches!(s.island, Island::Open { pointer: Pointer::Gone { .. }, .. } | Island::Arrival { .. } | Island::Problem { .. } | Island::Peek { .. }) {
         let before = s.island;
-        // A sign-in in progress keeps the island open, like typing does.
-        let typing = s.typing() || s.sign_in != SignIn::Idle;
+        // A sign-in in progress keeps the island open, like typing does, and so does the offer to
+        // undo: with a row gone, the island can shrink away from the pointer.
+        let typing = s.typing() || s.sign_in != SignIn::Idle || matches!(s.acting, act::Acting::Done { .. });
         s.on(Event::Tick { now: clock, typing }, tx);
         changed |= s.island != before;
     }
@@ -691,6 +571,8 @@ pub fn app_spec() -> AppSpec<Notch> {
             ("at-server", |s| *s = Notch::scene("at-server")),
             ("sign-in", |s| *s = Notch::scene("sign-in")),
             ("detail", |s| *s = Notch::scene("detail")),
+            ("later", |s| *s = Notch::scene("later")),
+            ("undo", |s| *s = Notch::scene("undo")),
             ("project", |s| *s = Notch::scene("project")),
             ("project-thread", |s| *s = Notch::scene("project-thread")),
         ],

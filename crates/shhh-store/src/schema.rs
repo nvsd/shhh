@@ -162,4 +162,8 @@ CREATE TABLE places (
     r#"
 ALTER TABLE threads ADD COLUMN project TEXT;
 "#,
+    // 7: Later. When a thread put off comes back, or when it did (`Triage::Later`, `Returned`).
+    r#"
+ALTER TABLE threads ADD COLUMN later INTEGER NOT NULL DEFAULT 0;
+"#,
 ];

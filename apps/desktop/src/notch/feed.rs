@@ -8,7 +8,7 @@ use shhh_core::model::AccountState;
 use shhh_core::{AccountId, Channel, LoginStep, ThreadId};
 use shhh_store::Triage;
 
-use super::{Agent, AgentKind, Alert, CHAT_CAP, Project, ProjectThread, Row, Said, ThreadState, To};
+use super::{Agent, AgentKind, Alert, CHAT_CAP, Project, ProjectThread, Row, Said, Stand, ThreadState, To};
 use crate::directory::Go;
 use crate::live::{Bridge, Cmd, Update};
 use crate::model::{Activity, AccountView, Convo, Msg};
@@ -16,13 +16,14 @@ use crate::model::{Activity, AccountView, Convo, Msg};
 /// The most inbox rows or agent sessions kept from a snapshot.
 const KEEP: usize = 20;
 
-/// Which unread conversations the inbox has shown, so a newer message can drop the island (a
+/// Which waiting conversations the inbox has shown, so a newer message can drop the island (a
 /// conversation you just acted on is no arrival).
 enum Seen {
     /// No snapshot yet: the first one fills the inbox without any arrivals.
     Nothing,
-    /// Each unread conversation in the last snapshot, with its last activity.
-    Unread(HashMap<ThreadId, u64>),
+    /// Each conversation in the last snapshot that was unread or back from Later, with when it
+    /// got there.
+    Waiting(HashMap<ThreadId, u64>),
 }
 
 /// Your conversation with Shhh: an AI chat on the first AI account.
@@ -141,12 +142,11 @@ impl Feed {
     /// Sends `text`. Returns a line for the Shhh drawer when it couldn't go anywhere.
     pub fn send(&mut self, to: &To, text: String) -> Option<&'static str> {
         match to {
-            To::Person { thread: Some(thread), .. } => {
+            To::Person { thread, .. } => {
                 self.bridge.send(Cmd::Send(thread.clone(), text, Vec::new()));
                 self.bridge.send(Cmd::Read(thread.clone()));
                 None
             }
-            To::Person { thread: None, .. } => Some("That conversation isn't on this Mac any more."),
             To::New { go: Go::Agent(worker), .. } => {
                 self.bridge.send(Cmd::Delegate(worker, text));
                 None
@@ -288,18 +288,19 @@ impl Feed {
 }
 
 impl Feed {
-    /// Whether an unread conversation is new, or has news, since the last snapshot.
+    /// Whether a conversation came in, has news, or came back from Later since the last
+    /// snapshot.
     fn arrived(&mut self, rows: &[Row], convos: &[Convo]) -> bool {
-        let unread: HashMap<ThreadId, u64> = convos
+        let here: HashMap<ThreadId, u64> = convos
             .iter()
-            .filter(|c| waiting(c) && rows.iter().any(|r| r.thread.as_ref() == Some(&c.id)))
-            .map(|c| (c.id.clone(), c.last_activity))
+            .filter(|c| (waiting(c) || matches!(c.triage, Triage::Returned { .. })) && rows.iter().any(|r| r.thread == c.id))
+            .map(|c| (c.id.clone(), c.feed_at()))
             .collect();
         let new = match &self.seen {
             Seen::Nothing => false,
-            Seen::Unread(before) => unread.iter().any(|(id, at)| before.get(id).is_none_or(|b| at > b)),
+            Seen::Waiting(before) => here.iter().any(|(id, at)| before.get(id).is_none_or(|b| at > b)),
         };
-        self.seen = Seen::Unread(unread);
+        self.seen = Seen::Waiting(here);
         new
     }
 }
@@ -335,8 +336,8 @@ fn first_ai(accounts: &[AccountView]) -> Option<AccountId> {
 }
 
 fn newest_first(convos: &[Convo], keep: impl Fn(&Convo) -> bool) -> Vec<&Convo> {
-    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.archived() && keep(c)).collect();
-    list.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+    let mut list: Vec<&Convo> = convos.iter().filter(|c| !c.away() && keep(c)).collect();
+    list.sort_by_key(|c| std::cmp::Reverse(c.feed_at()));
     list.truncate(KEEP);
     list
 }
@@ -351,7 +352,7 @@ fn waiting(c: &Convo) -> bool {
 fn inbox(convos: &[Convo]) -> Vec<Row> {
     let now = shhh_core::now_unix();
     newest_first(convos, |c| {
-        (waiting(c) || c.triage == Triage::Kept) && !c.muted && c.channel != Channel::Ai && c.agent.is_none()
+        (waiting(c) || c.triage.stays()) && !c.muted && c.channel != Channel::Ai && c.agent.is_none()
     })
     .into_iter()
     .map(|c| {
@@ -361,12 +362,27 @@ fn inbox(convos: &[Convo]) -> Vec<Row> {
             brand: c.brand(),
             title: c.title.clone(),
             body,
-            time: crate::ui::time::age(c.last_activity, now),
-            at: c.last_activity,
-            thread: Some(c.id.clone()),
+            time: since(c, now),
+            at: c.feed_at(),
+            thread: c.id.clone(),
+            unread: c.unread > 0,
+            triage: c.triage,
         }
     })
     .collect()
+}
+
+/// How long ago it last did something, or that it came back from Later.
+fn since(c: &Convo, now: u64) -> String {
+    let age = crate::ui::time::age(c.feed_at(), now);
+    match c.triage {
+        Triage::Returned { at } if at >= c.last_activity => format!("Later · {age}"),
+        _ => age,
+    }
+}
+
+fn stand(c: &Convo) -> Stand {
+    Stand { thread: c.id.clone(), unread: c.unread > 0, triage: c.triage }
 }
 
 /// The most threads one project keeps.
@@ -380,7 +396,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
     // Each project's coordinator conversation and threads, in first-seen order.
     let mut projects: Vec<(&str, Option<&Convo>, Vec<&Convo>)> = Vec::new();
     let mut sessions: Vec<(u64, Agent)> = Vec::new();
-    for c in convos.iter().filter(|c| !c.archived()) {
+    for c in convos.iter().filter(|c| !c.away()) {
         if let Some(key) = c.claude_project.as_deref() {
             let i = match projects.iter().position(|(k, ..)| *k == key) {
                 Some(i) => i,
@@ -399,23 +415,24 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
         let Some(activity) = c.agent else { continue };
         let task = c.subtitle.strip_suffix(activity.label()).map_or(c.subtitle.as_str(), |t| t.trim_end_matches(" · "));
         sessions.push((
-            c.last_activity,
+            c.feed_at(),
             Agent {
                 brand: c.brand(),
                 name: c.title.clone(),
                 task: task.to_owned(),
                 status: status(activity).to_owned(),
                 busy: activity == Activity::Working,
-                at: c.last_activity,
-                thread: Some(c.id.clone()),
-                kind: AgentKind::Session,
+                at: c.feed_at(),
+                stands: vec![stand(c)],
+                kind: AgentKind::Session(c.id.clone()),
             },
         ));
     }
     for (key, coordinator, mut threads) in projects {
         threads.sort_by_key(|c| std::cmp::Reverse(c.last_activity));
+        let stands: Vec<Stand> = coordinator.iter().chain(threads.iter()).map(|c| stand(c)).collect();
         threads.truncate(PROJECT_THREADS);
-        let last = threads.iter().chain(coordinator.iter()).map(|c| c.last_activity).max().unwrap_or(0);
+        let last = threads.iter().chain(coordinator.iter()).map(|c| c.feed_at()).max().unwrap_or(0);
         // The coordinator's conversation names the project; a thread's subtitle starts with it.
         let name = coordinator
             .map(|c| c.title.clone())
@@ -423,6 +440,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
             .unwrap_or_else(|| "Claude project".to_owned());
         let project = Project {
             key: key.into(),
+            coordinator: coordinator.map(|c| c.id.clone()),
             threads: threads
                 .iter()
                 .map(|c| ProjectThread {
@@ -435,6 +453,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
                     age: crate::ui::time::age(c.last_activity, now),
                     brand: c.brand(),
                     thread: c.id.clone(),
+                    unread: c.unread > 0,
                 })
                 .collect(),
         };
@@ -456,7 +475,7 @@ fn agents(convos: &[Convo]) -> Vec<Agent> {
                 status: status.to_owned(),
                 busy: working > 0,
                 at: last,
-                thread: coordinator.map(|c| c.id.clone()),
+                stands,
                 kind: AgentKind::Project(Box::new(project)),
             },
         ));

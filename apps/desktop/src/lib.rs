@@ -18,6 +18,7 @@ pub mod connectors;
 pub mod directory;
 pub mod harness;
 pub mod discord_md;
+pub mod later;
 pub mod live;
 pub mod logs;
 pub mod mcp;

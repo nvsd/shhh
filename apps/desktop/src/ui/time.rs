@@ -51,6 +51,34 @@ pub fn day_label(at: u64, now: u64) -> String {
     }
 }
 
+/// A time to put something off until.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Later {
+    pub label: &'static str,
+    /// In Unix seconds.
+    pub until: u64,
+}
+
+/// The times Later offers, soonest first: in an hour, this evening while that is still ahead,
+/// tomorrow morning, and Monday morning unless that is tomorrow.
+pub fn later_choices(now: u64) -> Vec<Later> {
+    let today = local(now).date_naive();
+    let at = |days: u64, hour: u32| {
+        let day = today.checked_add_days(chrono::Days::new(days))?;
+        let when = Local.from_local_datetime(&day.and_hms_opt(hour, 0, 0)?).earliest()?;
+        Some(when.timestamp() as u64)
+    };
+    let hour = now + 3_600;
+    let to_monday = 7 - u64::from(today.weekday().num_days_from_monday());
+    let mut out = vec![Later { label: "1 hour", until: hour }];
+    out.extend(at(0, 18).filter(|t| *t > hour).map(|until| Later { label: "This evening", until }));
+    out.extend(at(1, 8).map(|until| Later { label: "Tomorrow", until }));
+    if to_monday > 1 {
+        out.extend(at(to_monday, 8).map(|until| Later { label: "Monday", until }));
+    }
+    out
+}
+
 /// "212 KB", "1.8 MB".
 pub fn size(bytes: u64) -> String {
     if bytes >= 1_000_000 {

@@ -67,7 +67,7 @@ fn sign_in_send_and_receive_through_the_bridge() {
         "the reply shows in the open conversation"
     );
 
-    b.send(Cmd::Archive(alex.clone(), true));
+    b.send(Cmd::Triage(vec![(alex.clone(), shhh_store::Triage::Archived)]));
     assert!(
         wait(&b, 10, |u| matches!(u, Update::Data { convos, .. } if convos.iter().any(|c| c.id == alex && c.archived()))),
         "archive reaches the store"

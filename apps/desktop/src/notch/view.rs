@@ -9,7 +9,7 @@ use rune::{
 
 use super::sign_in::{self, SignIn};
 use crate::ui::icons::Brand;
-use super::{detail, BAR, Drawer, Entry, Event, GAP, Island, OnCall, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
+use super::{act, detail, BAR, Drawer, Entry, Event, GAP, Island, ItemId, OnCall, LISTEN_WING, MAX_ROWS, Notch, OPEN_W, PEEK_WING, ROW, TABS, To, compose};
 
 /// A slight overshoot, like the island on iPhone: it lands, then settles.
 const GROW: Curve = Curve::tween(0.38, Easing::cubic(0.32, 1.25, 0.5, 1.0));
@@ -42,6 +42,14 @@ pub(super) fn hover() -> Color {
 pub(super) fn accent() -> Color {
     oklch(0.72, 0.17, 152.0)
 }
+/// An unread message's text, a little brighter than one already read.
+fn ink1() -> Color {
+    oklcha(1.0, 0.0, 0.0, 0.86)
+}
+/// The dot on something unread.
+fn fresh() -> Color {
+    oklch(0.7, 0.16, 250.0)
+}
 fn live() -> Color {
     oklch(0.66, 0.21, 25.0)
 }
@@ -64,7 +72,7 @@ fn island_size(s: &Notch) -> (f32, f32) {
         Island::Open { drawer, .. } => {
             let base = nh + 6.0 + BAR + GAP + TABS + 14.0;
             let listing = compose::menu(&s.input.text).is_some();
-            if !listing && s.open_panel().is_some() {
+            if !listing && s.page().is_some() {
                 return (OPEN_W, base + detail::HEAD + detail::BODY_H + 8.0);
             }
             // An empty drawer or list still shows one line saying so.
@@ -73,7 +81,8 @@ fn island_size(s: &Notch) -> (f32, f32) {
                 None => 0,
                 Some(Drawer::Feed) => s.timeline().len().clamp(1, MAX_ROWS),
                 Some(Drawer::Chat) if s.sign_in != SignIn::Idle => s.chat.len().min(UNDER_SIGN_IN),
-                Some(Drawer::Chat) => s.chat.len().clamp(1, 4),
+                // As tall as a full feed, so opening it never slips out from under the pointer.
+                Some(Drawer::Chat) => MAX_ROWS,
             };
             let card = if listing || drawer != Some(Drawer::Chat) { 0.0 } else { s.sign_in.height() + GAP };
             let drawer_h = if rows == 0 && card == 0.0 { 0.0 } else { rows as f32 * ROW + 8.0 + card };
@@ -289,7 +298,7 @@ fn body(s: &Notch) -> El {
         .child(heading(s, drawer))
         .child(match drawer {
             _ if listing => compose::list(s),
-            _ if s.open_panel().is_some() => detail::view(s),
+            _ if s.page().is_some() => detail::view(s),
             None => el().key("drawer"),
             Some(Drawer::Feed) => feed(s),
             Some(Drawer::Chat) => chat(s),
@@ -433,12 +442,13 @@ fn heading(s: &Notch, open: Option<Drawer>) -> El {
                 tx.focus("input", false);
             }))
             .child(text("Shhh").font(META).color(INK)),
+        // An item's own header has the way back.
+        _ if s.page().is_some() => row(),
         // The feed, or the bare composer with the way back to it.
         _ => {
             let n = s.timeline().len();
             let label = if n == 0 { "Feed".to_owned() } else { format!("Feed {n}") };
             row().child(chip("to-feed", label, open == Some(Drawer::Feed)).on_press(|s: &mut Notch, tx: &mut Tx| {
-                s.close_detail();
                 s.on(Event::Show(Drawer::Feed), tx);
                 tx.focus("input", false);
             }))
@@ -450,6 +460,7 @@ fn heading(s: &Notch, open: Option<Drawer>) -> El {
         .gap(4.0)
         .center_y()
         .child(left)
+        .child(act::undo(s, TABS).unwrap_or_else(el))
         .child(spacer())
         .child(model_chip("pick-voice", "/voice", s.voice_chip()))
         .child(model_chip("pick-ask", "/ask", s.ask_chip()))
@@ -538,22 +549,22 @@ fn empty(list: El, says: &str) -> El {
 /// The feed: every row in one timeline, newest first. Clicking a row opens it.
 fn feed(s: &Notch) -> El {
     let entries = s.timeline();
-    let n = entries.len();
-    let list = scrolling_list("feed", n);
-    if n == 0 {
+    let list = scrolling_list("feed", entries.len());
+    if entries.is_empty() {
         return empty(list, "Nothing yet. Messages, agents and Shhh's answers show up here.");
     }
+    let marked = s.on_feed().then(|| s.marked_at(&entries));
     entries.into_iter().enumerate().fold(list, |list, (i, entry)| {
-        let Some((item, on)) = feed_row(s, i, entry) else { return list };
-        let on = on || s.highlighted(i, n);
-        let item = item.cursor(Cursor::Pointer).on_press(move |s: &mut Notch, tx: &mut Tx| s.open_entry(entry, tx));
-        list.child(if on { item.fill(well()) } else { item })
+        let Some(id) = s.id_of(entry) else { return list };
+        let Some((item, on)) = feed_row(s, &id, entry) else { return list };
+        let item = if on || marked == Some(i) || s.picking(&id) { item.fill(well()) } else { item };
+        list.child(item.cursor(Cursor::Pointer).hover_fill(well()).on_press(move |s: &mut Notch, tx: &mut Tx| s.open_item_by(&id, tx)))
     })
 }
 
 /// One row of the feed, and whether the composer is writing to it.
-fn feed_row(s: &Notch, i: usize, entry: Entry) -> Option<(El, bool)> {
-    let key = super::nav::row_key(i);
+fn feed_row(s: &Notch, id: &ItemId, entry: Entry) -> Option<(El, bool)> {
+    let key = id.row_key();
     Some(match entry {
         Entry::Alert(j) => {
             let a = s.alerts.get(j)?;
@@ -562,16 +573,16 @@ fn feed_row(s: &Notch, i: usize, entry: Entry) -> Option<(El, bool)> {
         }
         Entry::Message(j) => {
             let r = s.inbox.get(j)?;
-            let item = line(key, Some(r.brand), &r.title, &r.body, text(r.time.clone()).font(META).color(ink3()));
-            (item.role("button").label(format!("Open {}", r.title)), s.to.is_reply_to(r))
+            let item = item_line(s, id, r.brand, &r.title, &r.body, r.unread, text(r.time.clone()).font(META).color(ink3()));
+            (item.label(format!("Open {}", r.title)), s.to.is_reply_in(&r.thread))
         }
         Entry::Agent(j) => {
             let a = s.agents.get(j)?;
             let dot = el().size(8.0, 8.0).radius(4.0).fill(if a.busy { accent() } else { oklch(0.8, 0.15, 85.0) });
             let dot = if a.busy { dot.looping(LoopSpec::opacity(1.6, 0.0, 0.4, 1.0)) } else { dot };
             let status = row().gap(6.0).center_y().child(dot).child(text(a.status.clone()).font(META).color(ink2()));
-            let writing = a.thread.is_some() && matches!(&s.to, To::Person { thread, .. } if *thread == a.thread);
-            (line(key, Some(a.brand), &a.name, &a.task, status).role("button").label(format!("Open {}", a.name)), writing)
+            let item = item_line(s, id, a.brand, &a.name, &a.task, a.unread(), status);
+            (item.label(format!("Open {}", a.name)), a.thread().is_some_and(|t| s.to.is_reply_in(t)))
         }
         Entry::Shhh => {
             let last = s.chat.last().map_or_else(String::new, |said| if said.mine { format!("You: {}", said.text) } else { said.text.clone() });
@@ -583,10 +594,30 @@ fn feed_row(s: &Notch, i: usize, entry: Entry) -> Option<(El, bool)> {
     })
 }
 
+/// A row with actions: a dot by its title while it is unread, and under the pointer (or while it
+/// asks how long to put it off) what can be done to it, in place of `meta`.
+fn item_line(s: &Notch, id: &ItemId, brand: Brand, title: &str, body: &str, unread: bool, meta: El) -> El {
+    let picking = s.picking(id);
+    let dot = if unread { el().key("unread").role("img").label("Unread").size(7.0, 7.0).radius(3.5).fill(fresh()) } else { el() };
+    let words = col()
+        .grow(1.0)
+        .shrink()
+        .child(row().w_full().gap(6.0).center_y().child(text(title.to_owned()).font(TITLE).color(INK).truncate().shrink()).child(dot))
+        .child(text(body.to_owned()).font(BODY).color(if unread { ink1() } else { ink2() }).truncate());
+    let actions = row().key("over").pin(None, Some(0.0), Some(0.0), None).h(ROW).pl(12.0).pr(8.0).center_y().radius(14.0).fill(well()).child(act::strip(s, id));
+    let mut item = row().key(id.row_key()).role("button").w_full().h(ROW).px(8.0).gap(12.0).center_y().radius(14.0).hover_group_pointer();
+    if let Some(l) = logo(brand) {
+        item = item.child(l);
+    }
+    item.child(words)
+        .child(meta.group_opacity(if picking { 0.0 } else { 1.0 }, 0.0))
+        .child(actions.group_opacity(if picking { 1.0 } else { 0.0 }, 1.0))
+}
+
 fn chat(s: &Notch) -> El {
     let mut list = drawer_list("chat");
     let shown = if s.sign_in == SignIn::Idle {
-        4
+        MAX_ROWS
     } else {
         list = list.child(sign_in::card(s, INK, ink2(), well())).child(el().h(GAP));
         UNDER_SIGN_IN
@@ -613,7 +644,7 @@ fn chat(s: &Notch) -> El {
 
 macro_rules! stroke_icon {
     ($name:ident, $id:literal, $d:literal) => {
-        static $name: rune::Icon = rune::Icon {
+        pub(super) static $name: rune::Icon = rune::Icon {
             name: $id,
             view: 24.0,
             body: concat!(
@@ -632,4 +663,10 @@ stroke_icon!(
     "notch-mic",
     "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1 -6 0v-6a3 3 0 0 1 3 -3zM5 11a7 7 0 0 0 14 0M12 18v3"
 );
-
+stroke_icon!(I_ARCHIVE, "notch-archive", "M4 5h16v4H4zM6 9v10h12V9M10 13h4");
+stroke_icon!(I_CLOCK, "notch-clock", "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0 -16zM12 8v4l3 2");
+stroke_icon!(I_READ, "notch-read", "M5 12.5l4.5 4.5L19 7.5");
+stroke_icon!(I_UNREAD, "notch-unread", "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0 -8z");
+stroke_icon!(I_CLOSE, "notch-close", "M7 7l10 10M17 7L7 17");
+stroke_icon!(I_UP, "notch-up", "M6 15l6-6 6 6");
+stroke_icon!(I_DOWN, "notch-down", "M6 9l6 6 6-6");

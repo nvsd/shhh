@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rune::Waker;
 use shhh_core::{AccountId, Channel, LoginInput, LoginStep, ThreadId, ThreadKind};
-use shhh_store::InboxQuery;
+use shhh_store::{InboxQuery, Triage};
 use shhh_sync::{EngineHandle, LoginFlow};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -31,7 +31,8 @@ pub enum Cmd {
     Unread(ThreadId),
     Pin(ThreadId, bool),
     Mute(ThreadId, bool),
-    Archive(ThreadId, bool),
+    /// Archive conversations, put them off until later, or put them back as undo does.
+    Triage(Vec<(ThreadId, Triage)>),
     /// The composer's text, kept with its conversation (`true`: AI wrote it).
     Draft(ThreadId, String, bool),
     /// A new conversation with these addresses or numbers on this account.
@@ -281,6 +282,7 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     // A second launch knocks here instead of running its own engine.
     let knock = Out { tx: out.tx.clone(), waker: out.waker.clone() };
     crate::single::listen(&crate::backend::data_dir(), move || knock.send(Update::Show));
+    tokio::spawn(crate::later::run(engine.clone()));
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;
@@ -375,7 +377,13 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     Cmd::Unread(t) => e.mark_unread(&t).await.map_err(err),
                     Cmd::Pin(t, v) => e.set_pinned(&t, v).await.map_err(err),
                     Cmd::Mute(t, v) => e.set_muted(&t, v).await.map_err(err),
-                    Cmd::Archive(t, v) => e.set_archived(&t, v).await.map_err(err),
+                    Cmd::Triage(threads) => {
+                        let mut done = Ok(());
+                        for (t, triage) in threads {
+                            done = done.and(e.set_triage(&t, triage).await.map_err(err));
+                        }
+                        done
+                    }
                     Cmd::Draft(t, body, ai) => e.set_draft(&t, &body, ai).await.map_err(err),
                     Cmd::Compose(account, to) => match e.start_conversation(&account, &to).await {
                         Ok(t) => {

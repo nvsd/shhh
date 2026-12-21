@@ -546,7 +546,7 @@ impl Store {
                     t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                     t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
                     EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project, t.later
              FROM threads t WHERE 1 = 1",
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -554,7 +554,7 @@ impl Store {
             sql.push_str(" AND t.unread > 0");
         }
         if let Some(a) = q.archived {
-            sql.push_str(if a { " AND t.archived = 1" } else { " AND t.archived != 1" });
+            sql.push_str(if a { " AND t.archived = 1" } else { " AND t.archived NOT IN (1, 3)" });
         }
         if let Some(c) = q.channel {
             sql.push_str(" AND t.channel = ?");
@@ -601,7 +601,7 @@ impl Store {
                         t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
                         t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
                         EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project
+                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project, t.later
                  FROM threads t WHERE t.id = ?1",
                 params![id.0],
                 summary_from_row,
@@ -1071,7 +1071,7 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         last_activity: r.get::<_, i64>(10)? as u64,
         preview: r.get(11)?,
         preview_from_me: r.get(12)?,
-        triage: Triage::from_column(r.get(13)?),
+        triage: Triage::from_columns(r.get(13)?, r.get(18)?),
         draft: r.get(14)?,
         failed: r.get(15)?,
         sender: r.get(16)?,
@@ -1467,7 +1467,7 @@ fn upsert_message(
         )?;
         if n > 0 {
             tx.execute(
-                "UPDATE threads SET archived = 0 WHERE id = ?1 AND archived = 1 AND muted = 0",
+                "UPDATE threads SET archived = 0 WHERE id = ?1 AND archived IN (1, 3) AND muted = 0",
                 params![thread.0],
             )?;
             return Ok(Some(id));

@@ -86,7 +86,7 @@ impl Notch {
             Go::Thread(thread) => {
                 self.at = Scope::Everything;
                 self.input.replace_text(&kept);
-                self.to = To::Person { name: entry.name.into(), thread: Some(thread) };
+                self.to = To::Person { name: entry.name.into(), thread };
             }
             go => {
                 self.at = Scope::Everything;

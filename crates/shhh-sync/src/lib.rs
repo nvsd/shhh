@@ -851,6 +851,30 @@ impl EngineHandle {
         self.thread_write(thread, move |s, t| s.set_archived(t, archived)).await
     }
 
+    /// Puts a thread where `triage` says: off until later, or back where undo found it.
+    pub async fn set_triage(&self, thread: &ThreadId, triage: shhh_store::Triage) -> Result<()> {
+        self.thread_write(thread, move |s, t| s.set_triage(t, triage)).await
+    }
+
+    /// Brings back the threads put off until `now` or earlier, and says when the next is due.
+    pub async fn return_due(&self, now: u64) -> Result<Option<u64>> {
+        let next = self.query(|s| s.next_due()).await?;
+        if next.is_none_or(|at| at > now) {
+            return Ok(next);
+        }
+        let next = self
+            .write(move |s| {
+                let mut ch = Changes::default();
+                let r = s.return_due(now).and_then(|back| {
+                    ch.threads.extend(back);
+                    s.next_due()
+                });
+                (r, ch)
+            })
+            .await??;
+        Ok(next)
+    }
+
     pub async fn mark_unread(&self, thread: &ThreadId) -> Result<()> {
         self.thread_write(thread, |s, t| s.mark_unread(t)).await
     }

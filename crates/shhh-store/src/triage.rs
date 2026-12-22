@@ -1,5 +1,5 @@
-//! Where a thread stands with the person: pinned, muted, read, archived or kept in the Inbox
-//! ([`Triage`]).
+//! Where a thread stands with the person: pinned, muted, read, archived, put off or kept in
+//! the Inbox ([`Triage`]).
 
 use rusqlite::params;
 use shhh_core::ThreadId;
@@ -25,12 +25,33 @@ impl Store {
 
     /// Archiving takes a thread out of the Inbox; bringing it back keeps it there.
     pub fn set_archived(&self, thread: &ThreadId, archived: bool) -> Result<()> {
-        let triage = if archived { Triage::Archived } else { Triage::Kept };
+        self.set_triage(thread, if archived { Triage::Archived } else { Triage::Kept })
+    }
+
+    /// Puts a thread exactly where `triage` says, as undo does.
+    pub fn set_triage(&self, thread: &ThreadId, triage: Triage) -> Result<()> {
+        let (state, later) = triage.columns();
         self.conn.execute(
-            "UPDATE threads SET archived = ?2 WHERE id = ?1",
-            params![thread.0, triage.column()],
+            "UPDATE threads SET archived = ?2, later = ?3 WHERE id = ?1",
+            params![thread.0, state, later],
         )?;
         Ok(())
+    }
+
+    /// Brings back every thread put off until `now` or earlier, each at its own time.
+    pub fn return_due(&self, now: u64) -> Result<Vec<ThreadId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE threads SET archived = 4 WHERE archived = 3 AND later <= ?1 RETURNING id",
+        )?;
+        let ids = stmt.query_map(params![now as i64], |r| r.get(0).map(ThreadId))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When the next thread put off comes back, if any is.
+    pub fn next_due(&self) -> Result<Option<u64>> {
+        let at: Option<i64> =
+            self.conn.query_row("SELECT min(later) FROM threads WHERE archived = 3", [], |r| r.get(0))?;
+        Ok(at.map(|v| v as u64))
     }
 
     /// The person acted on this thread here: it stays in the Inbox until they archive it.
@@ -48,8 +69,13 @@ impl Store {
     }
 }
 
-/// Keeps a thread in the Inbox ([`Triage::Kept`]) until it is archived.
+/// Keeps a thread in the Inbox ([`Triage::Kept`]) until it is archived. One that came back from
+/// Later already stays, at the time it came back.
 pub(crate) fn keep(conn: &rusqlite::Connection, thread: &str) -> Result<()> {
-    conn.execute("UPDATE threads SET archived = ?2 WHERE id = ?1", params![thread, Triage::Kept.column()])?;
+    let (kept, _) = Triage::Kept.columns();
+    conn.execute(
+        "UPDATE threads SET archived = ?2, later = 0 WHERE id = ?1 AND archived != 4",
+        params![thread, kept],
+    )?;
     Ok(())
 }

@@ -198,8 +198,7 @@ impl Notch {
                 To::Person { thread, .. } => {
                     match (&mut self.source, thread) {
                         (Source::Demo { .. }, _) => self.input.replace_text(super::demo::DEMO_DRAFT),
-                        (Source::Live(feed), Some(thread)) => feed.cmd(crate::live::Cmd::AiDraft(thread.clone())),
-                        (Source::Live(_), None) => {}
+                        (Source::Live(feed), thread) => feed.cmd(crate::live::Cmd::AiDraft(thread.clone())),
                     }
                     tx.focus("input", false);
                 }

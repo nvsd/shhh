@@ -1,8 +1,9 @@
 //! Shhh on sample data (`--demo`), and the scenes headless renders draw.
 
 use shhh_core::Channel;
+use shhh_store::Triage;
 
-use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, To, detail::Kind, sign_in};
+use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, Stand, To, act, detail::Page, sign_in};
 use crate::ui::icons::Brand;
 use sign_in::SignIn;
 
@@ -18,13 +19,16 @@ fn ago(minutes: u64) -> u64 {
 
 /// A sample conversation whose last word came `minutes` ago.
 pub fn sample_row(channel: Channel, title: &str, body: &str, minutes: u64) -> Row {
+    let thread = shhh_core::ThreadId(format!("{}:sample/{title}", channel.key()));
     let at = ago(minutes);
     let time = crate::ui::time::age(at, shhh_core::now_unix());
-    Row { brand: Brand::of(channel, ""), title: title.into(), body: body.into(), time, at, thread: None }
+    Row { brand: Brand::of(channel, ""), title: title.into(), body: body.into(), time, at, thread, unread: minutes < 30, triage: Triage::Untouched }
 }
 
 fn sample_agent(name: &str, task: &str, status: &str, busy: bool, minutes: u64) -> Agent {
-    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, at: ago(minutes), thread: None, kind: super::AgentKind::Session }
+    let thread = shhh_core::ThreadId(format!("ai:sample/{name}"));
+    let stands = vec![Stand { thread: thread.clone(), unread: !busy, triage: Triage::Untouched }];
+    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, at: ago(minutes), stands, kind: super::AgentKind::Session(thread) }
 }
 
 /// A sample Claude Project with a few threads, as its panel groups them.
@@ -37,9 +41,11 @@ fn sample_project() -> Agent {
         age: age.into(),
         brand,
         thread: shhh_core::ThreadId(format!("ai:claude-code/sample-{n}")),
+        unread: state == ThreadState::WaitingOnYou,
     };
     let project = Project {
         key: "chan_sample".into(),
+        coordinator: Some(shhh_core::ThreadId("ai:claude-projects/chan_sample".into())),
         threads: vec![
             thread("Fix Safari export button", ThreadState::WaitingOnYou, "2m", 1),
             thread("Control Google Home", ThreadState::WaitingOnYou, "9m", 2),
@@ -55,8 +61,22 @@ fn sample_project() -> Agent {
         status: "Working".into(),
         busy: true,
         at: ago(0),
-        thread: None,
+        stands: project.threads.iter().map(|t| Stand { thread: t.thread.clone(), unread: t.unread, triage: Triage::Untouched }).collect(),
         kind: AgentKind::Project(Box::new(project)),
+    }
+}
+
+/// [`sample_project`] opened up.
+fn sample_project_page() -> Page {
+    Page::Project {
+        key: "chan_sample".into(),
+        title: "Shhh".into(),
+        coordinator: Some(shhh_core::ThreadId("ai:claude-projects/chan_sample".into())),
+        lines: vec![
+            Said { mine: true, text: "Group the Claude project threads in Shhh.".into() },
+            Said { mine: false, text: "On it. I started a thread for it.".into() },
+            Said { mine: false, text: "Two threads need you: the Safari fix wants approval to push.".into() },
+        ],
     }
 }
 
@@ -110,60 +130,60 @@ impl Notch {
                 Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "reply" => {
-                s.to = To::Person { name: "Priya".into(), thread: None };
+                s.to = To::Person { name: "Priya".into(), thread: s.inbox[0].thread.clone() };
                 Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             // The voice model opened the inbox mid-conversation.
             "on-call" => Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::Yes },
             "detail" => {
-                s.to = To::Person { name: "Priya".into(), thread: None };
-                s.panel = super::detail::Panel::Detail {
-                    kind: Kind::Message,
-                    index: 0,
+                let thread = s.inbox[0].thread.clone();
+                s.to = To::Person { name: "Priya".into(), thread: thread.clone() };
+                s.pages = vec![Page::Thread {
                     title: "Priya".into(),
                     brand: s.inbox[0].brand,
-                    thread: None,
+                    thread,
                     lines: vec![
                         Said { mine: false, text: "Are you coming to the cabin?".into() },
                         Said { mine: true, text: "Probably! Which weekend?".into() },
                         Said { mine: false, text: s.inbox[0].body.clone() },
                     ],
-                    back: super::detail::Back::List,
-                };
+                }];
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            }
+            // Later was pressed on Priya's row: how long?
+            "later" => {
+                let item = super::ItemId::Thread(s.inbox[0].thread.clone());
+                s.acting = act::Acting::Picking { item, times: crate::ui::time::later_choices(shhh_core::now_unix()), at: 0 };
+                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            }
+            // Priya's row was just archived.
+            "undo" => {
+                let row = s.inbox.remove(0);
+                s.acting = act::Acting::Done { said: "Archived".into(), gone: Box::new(act::Gone::Message { at: 0, row }), until: f64::MAX };
                 Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             // A Claude Project opened: its coordinator and its threads.
             "project" => {
-                let coordinator = shhh_core::ThreadId("ai:claude-projects/chan_sample".into());
-                s.to = To::Person { name: "the coordinator".into(), thread: Some(coordinator.clone()) };
-                s.panel = super::detail::Panel::Project {
-                    index: 0,
-                    key: "chan_sample".into(),
-                    title: s.agents[0].name.clone(),
-                    coordinator: Some(coordinator),
-                    lines: vec![
-                        Said { mine: true, text: "Group the Claude project threads in Shhh.".into() },
-                        Said { mine: false, text: "On it. I started a thread for it.".into() },
-                        Said { mine: false, text: "Two threads need you: the Safari fix wants approval to push.".into() },
-                    ],
-                };
+                s.pages = vec![sample_project_page()];
+                s.to = To::Person { name: "the coordinator".into(), thread: shhh_core::ThreadId("ai:claude-projects/chan_sample".into()) };
                 Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             // One of the project's threads opened from it.
             "project-thread" => {
-                s.to = To::Person { name: "Fix Safari export button".into(), thread: None };
-                s.panel = super::detail::Panel::Detail {
-                    kind: Kind::Agent,
-                    index: 0,
-                    title: "Fix Safari export button".into(),
-                    brand: s.agents[0].brand,
-                    thread: None,
-                    lines: vec![
-                        Said { mine: false, text: "The fix works in Safari and Chrome. Can I push it to main?".into() },
-                        Said { mine: true, text: "Yes, push it.".into() },
-                    ],
-                    back: super::detail::Back::Project { index: 0 },
-                };
+                let thread = shhh_core::ThreadId("ai:claude-code/sample-1".into());
+                s.to = To::Person { name: "Fix Safari export button".into(), thread: thread.clone() };
+                s.pages = vec![
+                    sample_project_page(),
+                    Page::Thread {
+                        title: "Fix Safari export button".into(),
+                        brand: s.agents[0].brand,
+                        thread,
+                        lines: vec![
+                            Said { mine: false, text: "The fix works in Safari and Chrome. Can I push it to main?".into() },
+                            Said { mine: true, text: "Yes, push it.".into() },
+                        ],
+                    },
+                ];
                 Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
             }
             "chat" => {

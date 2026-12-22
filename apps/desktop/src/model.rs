@@ -20,7 +20,7 @@ pub struct Convo {
     pub unread: u32,
     pub pinned: bool,
     pub muted: bool,
-    /// Untouched, kept in the Inbox after the person acted on it, or archived.
+    /// Untouched, kept in the Inbox after the person acted on it, put off, or archived.
     pub triage: Triage,
     pub last_activity: u64,
     pub preview: String,
@@ -45,6 +45,20 @@ impl Convo {
         self.triage.archived()
     }
 
+    /// Archived, or put off until later.
+    pub fn away(&self) -> bool {
+        self.triage.away()
+    }
+
+    /// Where it falls in the feed (Unix seconds): its last activity, or when it came back from
+    /// Later if nothing happened since.
+    pub fn feed_at(&self) -> u64 {
+        match self.triage {
+            Triage::Returned { at } => at.max(self.last_activity),
+            _ => self.last_activity,
+        }
+    }
+
     /// The logo this conversation shows: its channel, or for AI threads the provider.
     pub fn brand(&self) -> crate::ui::icons::Brand {
         crate::ui::icons::Brand::of(self.channel, self.account.as_str())
@@ -63,7 +77,7 @@ impl Convo {
     /// Whether the Inbox (and Unread) show it. Coding sessions live under AI and come to the
     /// Inbox only while they wait on you, so a busy day of agents doesn't bury people.
     pub fn in_inbox(&self) -> bool {
-        !self.archived() && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
+        !self.away() && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
     }
 
     /// Unread and not muted: what the list marks in signal colour.

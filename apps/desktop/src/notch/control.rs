@@ -91,11 +91,11 @@ impl Notch {
                     }
                     Entry::Message(j) => {
                         let r = self.inbox.get(j)?;
-                        json!({ "number": number, "kind": "conversation", "from": r.title, "says": r.body, "when": r.time })
+                        json!({ "number": number, "kind": "conversation", "from": r.title, "says": r.body, "when": r.time, "unread": r.unread })
                     }
                     Entry::Agent(j) => {
                         let a = self.agents.get(j)?;
-                        json!({ "number": number, "kind": "agent", "agent": a.name, "task": a.task, "status": a.status, "working": a.busy })
+                        json!({ "number": number, "kind": "agent", "agent": a.name, "task": a.task, "status": a.status, "working": a.busy, "unread": a.unread() })
                     }
                     Entry::Shhh => {
                         let last = self.chat.last().map(|s| s.text.as_str());

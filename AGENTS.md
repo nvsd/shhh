@@ -16,6 +16,9 @@ for the crates. All commands run from the repository root.
   - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
     open_item, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
     the island and answered at once. `notch/island.rs` is the island's state machine.
+  - `notch/item.rs`: what the feed holds, named by `ItemId`. `notch/act.rs`: Archive, Mark read and
+    Later on an item, with undo. `notch/detail.rs`: the pages opened over the feed, and back.
+    Later is `shhh_store::Triage::Later`; `src/later.rs` brings items back when they're due.
   - `src/harness`: the harness behind voice. The live model does quick work (messages,
     Google Home, plugins) itself: a few core tools are declared, and every other Shhh tool
     is reached by category through `find_tools` / `use_tool` (`harness/toolbox.rs`); sends

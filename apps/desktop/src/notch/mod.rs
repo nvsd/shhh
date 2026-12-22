@@ -1,5 +1,5 @@
-//! The composer: Shhh grows out of the MacBook's camera notch, the way "Dynamic Island for
-//! Mac" apps do, with its drawers under it.
+//! The open app: Shhh grows out of the MacBook's camera notch, the way "Dynamic Island for Mac"
+//! apps do.
 //!
 //! `cargo run -p shhh-app` opens it on your real accounts (the backend in `live`, fed through
 //! [`feed`]). `cargo run -p shhh-app -- --demo` opens it on sample data instead.
@@ -7,113 +7,101 @@
 //! `--list-scenes` names them.
 //!
 //! The island is one black shape that always touches the top edge of the screen. At rest it is
-//! exactly the notch, so it can't be seen. Hovering widens it into two wings beside the camera,
-//! a new message drops it down to show who wrote, clicking opens the composer under the camera
-//! with the feed below it, and the mic shrinks it back to a listening pill (dictation
-//! through Hex) and `/talk` to a talking one (a conversation through Gemini Live; [`voice`]). Every change of
-//! shape is one transition of [`Island`].
+//! exactly the notch, so it can't be seen. Hovering widens it into two wings beside the camera
+//! (what needs you, what's working), a new message drops it down to show who wrote, and clicking
+//! it or ⌥Space opens it: the feed on the left ([`list`]), the selected item on the right
+//! ([`pane`]), and one bar under it whose button says what Enter does ([`bar`], [`enter`]).
+//! Every change of shape is one transition of [`Island`].
 //!
-//! The composer does everything: `/` lists commands (hold, catch up, draft a reply, new
-//! message, connect an account), `@` picks who a message goes to, and sign-ins run in the
-//! island too ([`sign_in`]).
+//! It opens with letters as commands, the way vim does ([`mode`]): `j` and `k` move, `i`
+//! replies, `/` asks Shhh, and while writing, `/` lists commands and `@` picks who a message goes
+//! to. Sign-ins run in the island too ([`sign_in`]), and so does talking ([`voice`]).
 
 mod act;
 mod at;
+mod bar;
 mod compose;
 mod control;
 mod demo;
-mod detail;
+mod enter;
 mod feed;
+mod gather;
 mod island;
 mod item;
+mod list;
+mod look;
+mod mode;
 mod nav;
-mod project;
+mod page;
+mod pane;
+mod said;
 mod sign_in;
+mod steps;
 mod view;
 mod voice;
 mod web;
+mod window;
 
-use rune::{
-    Align, App, AppSpec, DisplayTarget, Key, KeyEvent, KeyPolicy, OverlayInput, OverlayLevel,
-    OverlayOptions, OverlayPlacement, OverlaySpec, RunOptions, ScreenEdge, TextEdit, Tx, WindowSpec, el,
-};
-use shhh_core::ThreadId;
+use std::collections::HashMap;
 use std::time::Duration;
 
+use rune::{TextEdit, Tx};
+use shhh_core::ThreadId;
+
 use crate::connectors::ConnectorSpec;
+use item::{Item, Kind};
+use mode::Mode;
+use nav::Width;
+use page::Page;
+use said::{Body, Said};
 use sign_in::SignIn;
-pub use item::{Agent, AgentKind, Alert, Entry, ItemId, Project, ProjectThread, Row, Stand, ThreadState};
-pub use island::{Drawer, Effect, Event, Island, OnCall, Pointer, step};
+pub use island::{Effect, Event, Held, Island, OnCall, step};
 pub use view::view;
+pub use window::{HEADLESS, app_spec, run, run_live};
 
 // ── Geometry ────────────────────────────────────────────────────────────────────────────────
 
 /// The notch on a 14" and 16" MacBook Pro, used when the screen has none (an external display,
 /// a headless render) so the island still has something to grow out of.
 const FALLBACK_NOTCH: (f32, f32) = (185.0, 32.0);
-/// How far each wing reaches past the camera when you hover.
-const PEEK_WING: f32 = 52.0;
-/// How far each wing reaches past the camera while listening.
-const LISTEN_WING: f32 = 72.0;
-/// The open island's width.
-const OPEN_W: f32 = 560.0;
-/// The composer row under the camera.
-const BAR: f32 = 44.0;
-/// One row in a drawer.
-const ROW: f32 = 56.0;
-/// The most rows a drawer shows, so the island always fits its canvas.
-const MAX_ROWS: usize = 5;
-/// The line between the composer and the feed: where you are, and the model pickers.
-const TABS: f32 = 28.0;
-const GAP: f32 = 10.0;
+/// The open island, on a screen with room for it.
+const OPEN: (f32, f32) = (1040.0, 624.0);
 /// The transparent canvas the island draws in. Only the island takes clicks.
-pub const SIZE: (f32, f32) = (OPEN_W + 80.0, 480.0);
+const SIZE: (f32, f32) = (OPEN.0 + 80.0, OPEN.1 + 56.0);
 /// The fake screen headless renders draw on: wide enough for a menu bar either side.
-const STAGE: (f32, f32) = (1000.0, 480.0);
+const STAGE: (f32, f32) = (1280.0, 760.0);
 /// The most lines a conversation keeps.
-const CHAT_CAP: usize = 50;
+const CHAT_CAP: usize = 120;
 
 // ── Model ───────────────────────────────────────────────────────────────────────────────────
-
-/// One line in a conversation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Said {
-    pub mine: bool,
-    pub text: String,
-}
 
 /// Whether new messages drop the island down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
     Off,
-    /// They wait in the inbox, quietly.
+    /// They wait in the feed, quietly.
     Holding,
 }
 
-/// Who the composer sends to.
+/// Who the bar writes to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
     /// Shhh itself: the AI answers in Shhh's conversation.
     Shhh,
     /// A reply in a conversation.
     Person { name: String, thread: ThreadId },
+    /// One of Shhh's own jobs, that asked something.
+    Job { id: u64 },
     /// Somewhere `@` found that isn't a conversation yet: a server channel, a new email, a
     /// new AI chat, or a coding agent to give a task.
     New { name: String, go: crate::directory::Go },
-}
-
-impl To {
-    /// Whether this writes in `thread`.
-    pub fn is_reply_in(&self, thread: &ThreadId) -> bool {
-        matches!(self, To::Person { thread: t, .. } if t == thread)
-    }
 }
 
 /// Where the island's data comes from.
 pub enum Source {
     /// Sample data, with canned answers due at a time on the app clock and one message that
     /// arrives a moment after launch.
-    Demo { answers: Vec<(f64, String)>, arrival: Option<(f64, Row)> },
+    Demo { answers: Vec<(f64, String)>, arrival: Option<(f64, Box<Item>)> },
     /// Your accounts, through the backend.
     Live(Box<feed::Feed>),
 }
@@ -121,42 +109,53 @@ pub enum Source {
 pub struct Notch {
     pub island: Island,
     /// The camera housing, in points: width and height.
-    pub notch: (f32, f32),
-    pub input: TextEdit,
-    pub to: To,
+    notch: (f32, f32),
+    /// The open island's size on this screen.
+    open: (f32, f32),
+    /// What the keyboard is for.
+    mode: Mode,
+    /// Whose the keyboard is: this app's, or the one the person was in.
+    keys: window::Keys,
+    /// What's being written.
+    input: TextEdit,
     /// The highlighted row of the `/` or `@` list.
-    pub sel: usize,
-    /// What is open over the feed: nothing, an item, or a project and one of its threads.
-    /// Back takes the last one off.
-    pub pages: Vec<detail::Page>,
-    /// The highlighted item of the feed: the top one until the keyboard, or opening one, moves
-    /// it.
-    pub marked: Option<ItemId>,
-    /// How far down the feed was scrolled when an item was opened over it.
-    scrolled: f32,
-    /// The feed's row actions: picking a time for Later, and undo.
-    pub acting: act::Acting,
-    pub hold: Hold,
-    pub alerts: Vec<Alert>,
-    pub inbox: Vec<Row>,
+    sel: usize,
+    /// Everything the feed holds but Shhh's own conversation, in no order ([`Notch::timeline`]).
+    items: Vec<Item>,
+    /// The selected item. `None`: nothing needs the person.
+    marked: Option<item::ItemId>,
+    /// The selected item's page, and over it one of a project's threads.
+    pages: Vec<Page>,
+    width: Width,
+    /// The answer picked, of the ones the selected item offers.
+    choice: usize,
+    /// What was written and not sent, by conversation.
+    drafts: HashMap<ThreadId, String>,
+    acting: act::Acting,
+    /// What can be undone, oldest first.
+    undos: Vec<act::Undo>,
+    hold: Hold,
+    /// Which change of [`crate::harness::asks`] the feed shows.
+    asked: u64,
     /// What `@` searches.
-    pub directory: std::sync::Arc<crate::directory::Directory>,
+    directory: std::sync::Arc<crate::directory::Directory>,
     /// How deep the `@` list is.
     at: at::Scope,
-    pub sign_in: SignIn,
-    pub agents: Vec<Agent>,
-    pub chat: Vec<Said>,
+    sign_in: SignIn,
+    chat: Vec<Said>,
     /// When Shhh's conversation last moved, in Unix seconds: where its row falls in the feed.
-    pub chat_at: u64,
-    pub source: Source,
+    chat_at: u64,
+    source: Source,
     /// The latest thing that stopped working, shown while the island is [`Island::Problem`].
-    pub problem: Box<str>,
+    problem: Box<str>,
     /// Dictation and conversation.
     talk: voice::Talk,
+    /// What the voice model last read back, waiting for the person's yes.
+    offered: Option<control::Offer>,
     /// The browser that drops from the notch.
     web: web::Web,
     /// Paint a menu bar and wallpaper behind the island, for headless renders.
-    pub stage: bool,
+    stage: bool,
     /// The width of the canvas the island is centred in.
     canvas_w: f32,
 }
@@ -166,25 +165,30 @@ impl Notch {
         Notch {
             island: Island::Rest,
             notch,
+            open: OPEN,
+            mode: Mode::Keys,
+            keys: window::Keys::Elsewhere,
             input: TextEdit::default(),
-            to: To::Shhh,
             sel: 0,
-            pages: Vec::new(),
+            items: Vec::new(),
             marked: None,
-            scrolled: 0.0,
+            pages: Vec::new(),
+            width: Width::Split,
+            choice: 0,
+            drafts: HashMap::new(),
             acting: act::Acting::Idle,
+            undos: Vec::new(),
             hold: Hold::Off,
-            alerts: Vec::new(),
-            inbox: Vec::new(),
+            asked: 0,
             directory: Default::default(),
             at: at::Scope::Everything,
             sign_in: SignIn::Idle,
-            agents: Vec::new(),
             chat: Vec::new(),
             chat_at: 0,
             source,
             problem: "".into(),
             talk: voice::Talk::new(),
+            offered: None,
             web: web::Web::new(),
             stage: false,
             canvas_w: SIZE.0,
@@ -207,38 +211,40 @@ impl Notch {
 
     /// Feed one event through the machine and run what it asks for.
     pub fn on(&mut self, event: Event, tx: &mut Tx) {
-        if matches!(event, Event::Press) {
-            self.marked = None;
-            self.scrolled = 0.0;
-            self.close_pages();
-        }
         let fx = step(&mut self.island, event);
-        if !matches!(self.island, Island::Open { .. }) {
-            self.close_pages();
-            self.act(act::Event::Cancel, tx);
+        // Dictating goes on with what was being written.
+        if !matches!(self.island, Island::Open { .. } | Island::Listening) {
+            self.put_down(tx);
         }
         for effect in fx {
             match effect {
-                Effect::FocusInput => tx.focus("input", false),
+                Effect::Select(land) => self.land(land, tx),
+                Effect::TakeKeys => {
+                    self.take_keys();
+                    self.focus(tx);
+                }
+                Effect::GiveKeysBack => self.give_keys_back(tx),
                 Effect::WakeAfter(seconds) => tx.wake_after(Duration::from_secs_f64(seconds)),
                 Effect::Listen => self.listen(tx),
                 Effect::Transcribe => self.transcribe(tx),
                 Effect::CancelListen => self.cancel_listen(tx),
                 Effect::Converse => self.converse(tx),
                 Effect::Hangup => self.hangup(tx),
-                Effect::OpenNewest => self.open_entry(Entry::Message(0), tx),
             }
         }
     }
 
+    /// Whether folding now would lose the person's place.
+    fn busy(&self) -> bool {
+        self.typing() || self.sign_in != SignIn::Idle || self.acting != act::Acting::Idle
+    }
+
     /// A line in Shhh's conversation, keeping only the newest [`CHAT_CAP`].
     fn note(&mut self, mine: bool, text: String) {
-        self.chat.push(Said { mine, text });
         self.chat_at = shhh_core::now_unix();
-        if self.chat.len() > CHAT_CAP {
-            let extra = self.chat.len() - CHAT_CAP;
-            self.chat.drain(..extra);
-        }
+        self.chat.push(Said { at: self.chat_at, ..Said::new(mine, text) });
+        let extra = self.chat.len().saturating_sub(CHAT_CAP);
+        self.chat.drain(..extra);
     }
 
     /// Connect an account, or sign one in again.
@@ -251,17 +257,7 @@ impl Notch {
                 self.sign_in_effects(fx);
             }
         }
-        self.show(Drawer::Chat, tx);
-    }
-
-    /// Open the island on `drawer`, whatever it shows now.
-    fn show(&mut self, drawer: Drawer, tx: &mut Tx) {
-        if !matches!(self.island, Island::Open { .. }) {
-            self.on(Event::Press, tx);
-        }
-        if !matches!(self.island, Island::Open { drawer: Some(d), .. } if d == drawer) {
-            self.on(Event::Show(drawer), tx);
-        }
+        self.show_shhh(tx);
     }
 
     fn cancel_sign_in(&mut self, tx: &mut Tx) {
@@ -270,8 +266,7 @@ impl Notch {
         }
         let fx = sign_in::advance(&mut self.sign_in, sign_in::Event::Cancel);
         self.sign_in_effects(fx);
-        self.input.replace_text("");
-        tx.focus("input", false);
+        self.stop_writing(tx);
     }
 
     fn sign_in_effects(&mut self, fx: Vec<sign_in::Effect>) {
@@ -287,133 +282,25 @@ impl Notch {
         }
     }
 
-    /// Sign an account in again from its alert.
-    fn fix_alert(&mut self, index: usize, tx: &mut Tx) {
-        let Some(alert) = self.alerts.get(index) else { return };
-        match alert.spec {
-            Some(spec) => self.start_sign_in(spec, tx),
-            None => {
-                let name = alert.name.clone();
-                self.note(false, format!("Signing {name} in again needs your real accounts: run without --demo."));
-                self.show(Drawer::Chat, tx);
-            }
-        }
+    /// The feed's items, fresh from a snapshot, with the questions Shhh's own jobs have open.
+    fn set_items(&mut self, items: Vec<Item>) {
+        let asks = std::mem::take(&mut self.items).into_iter().filter(|it| matches!(it.kind, Kind::Ask(_)));
+        self.items = asks.chain(items).collect();
     }
 
-    /// Keep an API key pasted into the composer: it's checked with the provider and saved to
-    /// the keychain as that provider's AI account. It never shows in the chat.
-    fn save_key(&mut self, provider: &'static str, name: &'static str, key: String, tx: &mut Tx) {
-        match &self.source {
-            Source::Demo { .. } => self.note(false, format!("Saving a {name} key needs your real accounts: run without --demo.")),
-            Source::Live(feed) => {
-                feed.cmd(crate::live::Cmd::LoginKey(provider, key));
-                let fx = sign_in::advance(&mut self.sign_in, sign_in::Event::Start { who: name });
-                self.sign_in_effects(fx);
-            }
+    /// Reads the questions Shhh's own jobs have open, when they changed. Returns whether there's
+    /// a new one, or `None` when nothing changed.
+    fn read_asks(&mut self) -> Option<bool> {
+        let turn = crate::harness::asks::turn();
+        if turn == self.asked {
+            return None;
         }
-        self.show(Drawer::Chat, tx);
-    }
-
-    /// Return in the composer: pick from an open list, or send.
-    fn submit(&mut self, tx: &mut Tx) {
-        if compose::menu(&self.input.text).is_some() {
-            self.pick(self.sel, tx);
-        } else if self.pick_later(tx) {
-        } else if !self.nav_activate(tx) {
-            self.send(tx);
-        }
-    }
-
-    fn send(&mut self, tx: &mut Tx) {
-        if self.sign_in.secret_label().is_some() {
-            let secret = std::mem::take(&mut self.input.text);
-            self.input.replace_text("");
-            if let Source::Live(feed) = &self.source {
-                feed.cmd(crate::live::Cmd::LoginSecret(secret));
-            }
-            return;
-        }
-        match compose::pasted_key(&self.input.text) {
-            Some(compose::Pasted::Key { provider, name, key }) => {
-                self.input.replace_text("");
-                self.save_key(provider, name, key, tx);
-                return;
-            }
-            Some(compose::Pasted::Unknown) => {
-                // Left in the composer, unsent: the person adds whose it is in front.
-                self.note(false, "That looks like an API key, but I can't tell whose. Put claude, openai or gemini in front of it and press Return.".into());
-                self.show(Drawer::Chat, tx);
-                return;
-            }
-            None => {}
-        }
-        let said = self.input.text.trim().to_owned();
-        if said.is_empty() {
-            return;
-        }
-        self.input.replace_text("");
-        // A reply from an open panel keeps replying there; elsewhere it's a one-off.
-        let to = if self.page().is_some() { self.to.clone() } else { std::mem::replace(&mut self.to, To::Shhh) };
-        // Answered, it stays in the inbox until archived.
-        if let To::Person { .. } = &to {
-            self.page_said(&said);
-        } else if let To::New { name, .. } = &to {
-            self.note(true, format!("To {name}: {said}"));
-        } else {
-            self.note(true, said.clone());
-        }
-        let note = match &mut self.source {
-            Source::Demo { answers, .. } => {
-                if to == To::Shhh {
-                    answers.push((tx.clock() + 0.9, demo::answer(&said)));
-                    tx.wake_after(Duration::from_millis(900));
-                }
-                None
-            }
-            Source::Live(feed) => feed.send(&to, said),
-        };
-        if let Some(note) = note {
-            self.note(false, note.into());
-        }
-        match to {
-            To::Shhh | To::New { .. } => self.on(Event::Sent, tx),
-            To::Person { .. } => tx.focus("input", false),
-        }
-    }
-
-    fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.at_key(ev) {
-            return true;
-        }
-        let listing = compose::menu(&self.input.text).is_some();
-        if listing && let Some(by) = crate::ctrl_np(ev) {
-            self.move_sel(by as isize, tx);
-            return true;
-        }
-        if !listing && let Some(by) = crate::ctrl_np(ev) {
-            return self.step_page(by as isize, tx) || self.nav_move(by as isize, tx);
-        }
-        if !listing && self.act_key(ev, tx) {
-            return true;
-        }
-        match ev.key {
-            Key::Down if listing => self.move_sel(1, tx),
-            Key::Up if listing => self.move_sel(-1, tx),
-            Key::Down if self.nav_move(1, tx) => {}
-            Key::Up if self.nav_move(-1, tx) => {}
-            Key::Tab if listing => self.pick(self.sel, tx),
-            // Escape backs out one step at a time: the list, the reply, a sign-in waiting
-            // for text, then the island.
-            Key::Escape if listing => {
-                self.close_menu();
-            }
-            Key::Escape if self.page().is_some() => self.back_out(tx),
-            Key::Escape if self.to != To::Shhh => self.to = To::Shhh,
-            Key::Escape if self.sign_in.secret_label().is_some() => self.cancel_sign_in(tx),
-            Key::Escape => self.on(Event::Escape, tx),
-            _ => return false,
-        }
-        true
+        self.asked = turn;
+        let asks: Vec<Item> = crate::harness::asks::waiting().into_iter().map(gather::ask).collect();
+        let new = asks.iter().any(|a| self.items.iter().all(|it| it.id != a.id));
+        self.items.retain(|it| !matches!(it.kind, Kind::Ask(_)));
+        self.items.extend(asks);
+        Some(new)
     }
 }
 
@@ -438,13 +325,13 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             match arrival.take() {
-                Some((at, row)) if at <= clock => {
-                    s.inbox.insert(0, row);
+                Some((at, item)) if at <= clock => {
+                    s.items.insert(0, *item);
                     arrived = true;
                 }
-                Some((at, row)) => {
+                Some((at, item)) => {
                     tx.wake_after(Duration::from_secs_f64(at - clock));
-                    *arrival = Some((at, row));
+                    *arrival = Some((at, item));
                 }
                 None => {}
             }
@@ -456,17 +343,14 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
             arrived = got.arrived;
             notes = got.notes;
             login = got.login;
-            if let Some(inbox) = got.inbox {
-                s.inbox = inbox;
+            if let Some(items) = got.items {
+                s.set_items(items);
             }
-            if let Some(agents) = got.agents {
-                s.agents = agents;
+            if let Some(drafts) = got.drafts {
+                s.drafts = drafts;
             }
             if let Some(directory) = got.directory {
                 s.directory = directory;
-            }
-            if let Some(alerts) = got.alerts {
-                s.alerts = alerts;
             }
             if let Some(chat) = got.chat {
                 s.chat = chat;
@@ -474,16 +358,24 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
             if let Some(at) = got.chat_at {
                 s.chat_at = s.chat_at.max(at);
             }
-            if let Some((thread, said)) = got.followed {
-                s.page_messages(&thread, said);
+            if let Some((thread, msgs)) = got.followed {
+                s.page_messages(&thread, &msgs);
+            }
+            if let Some((thread, related)) = got.related {
+                s.page_related(&thread, related);
+            }
+            if got.recalled == Some(false) {
+                s.warn("Too late, it was already sent", tx);
             }
             voice_auth = got.voice_auth;
             voice_tools = got.voice_tools;
-            if let Some((thread, draft)) = got.draft
-                && s.to.is_reply_in(&thread)
-                && s.input.text.trim().is_empty()
-            {
-                s.input.replace_text(&draft);
+            if let Some((thread, draft)) = got.draft {
+                match s.writing_to() {
+                    Some(To::Person { thread: t, .. }) if *t == thread && !s.typing() => {
+                        s.input.replace_text(&draft);
+                    }
+                    _ => s.keep_draft(&thread, draft),
+                }
             }
         }
     }
@@ -499,6 +391,15 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
     for step in login {
         let fx = sign_in::advance(&mut s.sign_in, sign_in::Event::Step(step));
         s.sign_in_effects(fx);
+        // It wants something typed: the bar takes it.
+        if s.sign_in.secret_label().is_some() {
+            s.show_shhh(tx);
+            s.write_to(To::Shhh, "", tx);
+        }
+        changed = true;
+    }
+    if let Some(new) = s.read_asks() {
+        arrived |= new;
         changed = true;
     }
     for text in notes {
@@ -522,122 +423,23 @@ pub fn poll(s: &mut Notch, clock: f64, tx: &mut Tx) -> bool {
     }
     changed |= arrived;
     if show && !matches!(s.island, Island::Open { .. }) {
-        s.on(Event::Press, tx);
+        s.on(Event::Show, tx);
         changed = true;
     }
     changed |= s.act(act::Event::Tick { now: clock }, tx);
-    if matches!(s.island, Island::Open { pointer: Pointer::Gone { .. }, .. } | Island::Arrival { .. } | Island::Problem { .. } | Island::Peek { .. }) {
+    if matches!(
+        s.island,
+        Island::Open { held: Held::Leaving { .. }, .. } | Island::Arrival { .. } | Island::Problem { .. } | Island::Peek { .. }
+    ) {
         let before = s.island;
-        // A sign-in in progress keeps the island open, like typing does, and so does the offer to
-        // undo: with a row gone, the island can shrink away from the pointer.
-        let typing = s.typing() || s.sign_in != SignIn::Idle || matches!(s.acting, act::Acting::Done { .. });
-        s.on(Event::Tick { now: clock, typing }, tx);
+        let busy = s.busy();
+        s.on(Event::Tick { now: clock, busy }, tx);
         changed |= s.island != before;
     }
+    s.poll_keys(clock);
     if changed {
         // Nothing the person did caused this change, and it should still animate.
         tx.animated();
     }
     changed
-}
-
-// ── Running it ──────────────────────────────────────────────────────────────────────────────
-
-/// Rune's own headless flags: with one of these, Shhh renders instead of opening.
-pub const HEADLESS: [&str; 12] = [
-    "--snap", "--tree", "--trace", "--script", "--frames", "--strip", "--video", "--duration",
-    "--until-idle", "--first-pixels", "--list-scenes", "--list-windows",
-];
-
-/// The island as an ordinary window on a fake Mac screen: what headless renders use.
-pub fn app_spec() -> AppSpec<Notch> {
-    AppSpec {
-        poll: Some(poll),
-        scenes: &[
-            ("rest", |s| *s = Notch::scene("rest")),
-            ("peek", |s| *s = Notch::scene("peek")),
-            ("open", |s| *s = Notch::scene("open")),
-            ("feed", |s| *s = Notch::scene("feed")),
-            ("reply", |s| *s = Notch::scene("reply")),
-            ("chat", |s| *s = Notch::scene("chat")),
-            ("listening", |s| *s = Notch::scene("listening")),
-            ("talking", |s| *s = Notch::scene("talking")),
-            ("on-call", |s| *s = Notch::scene("on-call")),
-            ("arrival", |s| *s = Notch::scene("arrival")),
-            ("problem", |s| *s = Notch::scene("problem")),
-            ("slash", |s| *s = Notch::scene("slash")),
-            ("at", |s| *s = Notch::scene("at")),
-            ("at-search", |s| *s = Notch::scene("at-search")),
-            ("at-server", |s| *s = Notch::scene("at-server")),
-            ("sign-in", |s| *s = Notch::scene("sign-in")),
-            ("detail", |s| *s = Notch::scene("detail")),
-            ("later", |s| *s = Notch::scene("later")),
-            ("undo", |s| *s = Notch::scene("undo")),
-            ("project", |s| *s = Notch::scene("project")),
-            ("project-thread", |s| *s = Notch::scene("project-thread")),
-        ],
-        ..AppSpec::new("Shhh", STAGE, Notch::staged, view)
-    }
-}
-
-/// The notched display and the size of its camera housing, if there is one.
-fn find_notch(displays: &[rune::Display]) -> Option<(DisplayTarget, (f32, f32))> {
-    displays.iter().find_map(|d| {
-        let top = d.safe_area()[0];
-        let left = d.auxiliary_top_left_area()?;
-        let right = d.auxiliary_top_right_area()?;
-        let width = right[0] - (left[0] + left[2]);
-        (top > 0.0 && width > 0.0).then(|| {
-            let target = d.id.clone().map_or(DisplayTarget::Primary, DisplayTarget::Id);
-            (target, (width as f32, top))
-        })
-    })
-}
-
-/// Grow Shhh out of the notch on your accounts.
-pub fn run_live() {
-    open(Notch::live);
-}
-
-/// Grow Shhh out of the notch on sample data. Headless flags render the fake screen instead.
-pub fn run() {
-    if std::env::args().any(|arg| HEADLESS.contains(&arg.as_str())) {
-        rune::run(app_spec());
-        return;
-    }
-    open(Notch::demo);
-}
-
-fn open(make: fn((f32, f32)) -> Notch) {
-    rune::run_windows_with(RunOptions { accessory: true }, move |displays| {
-        let (display, notch) = find_notch(displays).unwrap_or((DisplayTarget::Primary, FALLBACK_NOTCH));
-        let mut app = App::new(AppSpec::new("Shhh", (1.0, 1.0), || (), |_, _| el())).windowless();
-        let spec = OverlaySpec::new("Shhh", SIZE, view)
-            .options(OverlayOptions {
-                placement: Some(OverlayPlacement::Edge {
-                    edge: ScreenEdge::Top,
-                    margin: 0.0,
-                    align: Align::Center,
-                    inset: 0.0,
-                }),
-                display,
-                // Above the menu bar, which sits at the main-menu level just under Status.
-                level: OverlayLevel::AboveStatus,
-                keys: KeyPolicy::OnDemand,
-                input: OverlayInput::Regions,
-                ..OverlayOptions::default()
-            })
-            .setup(|s: &mut Notch, waker| {
-                s.talk.set_waker(waker.clone());
-                s.web.set_waker(waker.clone());
-                crate::problems::set_waker(waker.clone());
-                if let Source::Live(feed) = &s.source {
-                    feed.set_waker(waker);
-                }
-            })
-            .poll(poll);
-        let handle = app.overlay(spec, make(notch));
-        handle.show();
-        vec![WindowSpec::from_app("shhh", app)]
-    });
 }

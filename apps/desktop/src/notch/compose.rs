@@ -1,10 +1,11 @@
-//! What the composer can do besides send: `/` commands and `@` people, listed under it while
-//! you type, and the commands themselves.
+//! What the bar can do besides send: `/` commands and `@` people, listed over it while you type,
+//! and the commands themselves.
 
-use rune::{Cursor, El, Tx, col, row, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, row, spacer, text};
 
-use super::view::{BODY, INK, META, TITLE, hover, ink2, ink3, scrolling_list, well};
-use super::{Event, Notch, ROW, Source, To};
+use super::item::ItemId;
+use super::look::{BODY, INK, LABEL, hover, key_cap, mark, muted, raised};
+use super::{Event, Notch, Source, To};
 use crate::directory::Entry;
 use crate::connectors::{self, ConnectorSpec};
 use crate::ui::icons::Brand;
@@ -15,6 +16,8 @@ pub enum Command {
     Hold,
     CatchUp,
     Draft,
+    /// Keep the conversation on screen away from every AI, or let it back.
+    Private(bool),
     New,
     Connect(&'static ConnectorSpec),
     /// Talk with this one of [`crate::choices::VOICE_MODELS`].
@@ -38,7 +41,7 @@ pub enum Pick {
     Back,
 }
 
-/// A row in the list under the composer.
+/// A row in the list over the bar.
 pub struct Opt {
     pub label: String,
     pub sub: String,
@@ -83,7 +86,7 @@ impl Notch {
             }
             Menu::Slash(q) => {
                 let q = q.to_lowercase();
-                let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the inbox, quietly") };
+                let hold = if self.hold == super::Hold::Holding { ("Resume", "Let new messages drop down again") } else { ("Hold", "New messages wait in the feed, quietly") };
                 let talk = if self.talk.talking() { ("Hang up", "End the conversation") } else { ("Talk", "Talk out loud with Shhh") };
                 let mut all = vec![
                     (talk.0.to_owned(), talk.1.to_owned(), None, Command::Talk),
@@ -92,6 +95,7 @@ impl Notch {
                     ("Draft a reply".into(), "AI writes it, you send it".into(), None, Command::Draft),
                     ("New message".into(), "Pick who it goes to".into(), None, Command::New),
                 ];
+                all.extend(self.private_option());
                 all.extend(self.web_options().into_iter().map(|(label, sub, cmd)| (label, sub, None, cmd)));
                 all.extend(self.model_options());
                 for spec in connectors::prompt_specs() {
@@ -172,16 +176,18 @@ impl Notch {
     pub(super) fn run(&mut self, cmd: Command, tx: &mut Tx) {
         match cmd {
             // Hanging up goes through the island like the mic does.
-            Command::Talk if self.talk.talking() => self.on(Event::Hangup, tx),
-            Command::Talk => self.on(Event::Talk, tx),
+            Command::Talk => {
+                self.stop_writing(tx);
+                self.on(if self.talk.talking() { Event::Hangup } else { Event::Talk }, tx);
+            }
             Command::Hold => {
                 self.hold = match self.hold {
                     super::Hold::Off => super::Hold::Holding,
                     super::Hold::Holding => super::Hold::Off,
                 };
-                let says = if self.hold == super::Hold::Holding { "Holding. New messages wait in the inbox until you resume." } else { "Hold is off." };
-                self.note(false, says.into());
-                self.show(super::Drawer::Chat, tx);
+                let says = if self.hold == super::Hold::Holding { "Holding new messages" } else { "Hold is off" };
+                self.stop_writing(tx);
+                self.say(says, tx);
             }
             Command::CatchUp => {
                 self.note(true, "Catch up".into());
@@ -192,21 +198,30 @@ impl Notch {
                     }
                     Source::Live(feed) => feed.cmd(crate::live::Cmd::CatchUp),
                 }
-                self.on(Event::Sent, tx);
+                self.show_shhh(tx);
             }
-            Command::Draft => match &self.to {
-                To::Person { thread, .. } => {
-                    match (&mut self.source, thread) {
-                        (Source::Demo { .. }, _) => self.input.replace_text(super::demo::DEMO_DRAFT),
-                        (Source::Live(feed), thread) => feed.cmd(crate::live::Cmd::AiDraft(thread.clone())),
-                    }
-                    tx.focus("input", false);
+            Command::Draft => match self.page().and_then(|p| Some((p.who.clone(), p.thread.clone()?))) {
+                Some((name, thread)) => {
+                    let text = match &self.source {
+                        Source::Demo { .. } => super::demo::DEMO_DRAFT,
+                        Source::Live(feed) => {
+                            feed.cmd(crate::live::Cmd::AiDraft(thread.clone()));
+                            ""
+                        }
+                    };
+                    self.write_to(To::Person { name, thread }, text, tx);
                 }
-                To::Shhh | To::New { .. } => {
-                    self.note(false, "Pick who to reply to first: click a message in the inbox, or type @.".into());
-                    self.show(super::Drawer::Chat, tx);
+                None => {
+                    self.stop_writing(tx);
+                    self.warn("Select a conversation to draft a reply to first", tx);
                 }
             },
+            Command::Private(on) => {
+                let Some(thread) = self.page().and_then(|p| p.thread.clone()) else { return };
+                self.stop_writing(tx);
+                self.set_private(&thread, on);
+                self.say(if on { "Private: no AI reads this one" } else { "Not private anymore" }, tx);
+            }
             Command::New => {
                 self.input.replace_text("@");
                 tx.focus("input", false);
@@ -219,6 +234,42 @@ impl Notch {
             Command::BrowserSize(size) => self.browser_size(size, tx),
             Command::CloseBrowser => self.close_browser(tx),
         }
+    }
+
+    /// Making the conversation on screen private, or not.
+    fn private_option(&self) -> Option<(String, String, Option<Brand>, Command)> {
+        let page = self.page()?;
+        let it = self.item(&page.id)?;
+        if !matches!(it.id, ItemId::Thread(_)) {
+            return None;
+        }
+        Some(if it.private() {
+            (format!("Make {} not private", page.who), "Shhh can read it and get replies ready again".into(), None, Command::Private(false))
+        } else {
+            (format!("Make {} private", page.who), "No AI reads it, and nothing is got ready for it".into(), None, Command::Private(true))
+        })
+    }
+
+    fn set_private(&mut self, thread: &shhh_core::ThreadId, on: bool) {
+        use super::item::Kind;
+        if let Source::Live(feed) = &self.source {
+            feed.cmd(crate::live::Cmd::Private(thread.clone(), on));
+        }
+        for it in self.items.iter_mut().filter(|it| it.thread.as_ref() == Some(thread)) {
+            if let Kind::Conversation { private, .. } | Kind::Session { private, .. } = &mut it.kind {
+                *private = on;
+            }
+            if on {
+                it.prepared = None;
+            }
+        }
+    }
+
+    /// Open the `/` list on one of its commands.
+    pub(super) fn open_menu(&mut self, command: &str, tx: &mut Tx) {
+        self.input.replace_text(command);
+        self.sel = 0;
+        self.focus(tx);
     }
 
     /// The model pickers' rows: `/voice` lists voice models, `/ask` the AI accounts.
@@ -269,7 +320,7 @@ impl Notch {
             },
         };
         self.note(false, note);
-        self.show(super::Drawer::Chat, tx);
+        self.show_shhh(tx);
     }
 
     fn pick_voice(&mut self, i: usize, tx: &mut Tx) {
@@ -279,7 +330,7 @@ impl Notch {
         crate::choices::save(&choices);
         let when = if self.talk.talking() { "from your next conversation" } else { "when you talk" };
         self.note(false, format!("Shhh uses {name} {when}."));
-        self.show(super::Drawer::Chat, tx);
+        self.show_shhh(tx);
     }
 
     fn pick_ask(&mut self, i: usize, tx: &mut Tx) {
@@ -287,50 +338,40 @@ impl Notch {
         let Some((id, name, _)) = feed.answerers().0.get(i).cloned() else { return };
         feed.ask_with(id);
         self.note(false, format!("{name} answers what you type to Shhh now, in a new chat."));
-        self.show(super::Drawer::Chat, tx);
+        self.show_shhh(tx);
     }
 }
 
-/// The open list, in place of the drawer.
+/// The open list, in place of the item.
 pub fn list(s: &Notch) -> El {
     let opts = s.options();
-    let mut list = scrolling_list("menu", opts.len());
+    let list = col().key("menu").role("listbox").label("Choose").w_full().grow(1.0).shrink().px(10.0).py(10.0).gap(2.0).scroll(ScrollSpec::default());
     if opts.is_empty() {
-        return list.child(row().h(ROW - 6.0).px(8.0).center_y().child(text("Nothing matches.").font(BODY).color(ink3())));
+        return list.child(row().px(12.0).py(8.0).child(text("Nothing matches.").font(BODY).color(muted())));
     }
     let sel = s.sel % opts.len();
-    for (i, opt) in opts.iter().enumerate() {
-        let mut item = row()
+    opts.iter().enumerate().fold(list, |list, (i, opt)| {
+        let item = row()
             .key(format!("opt-{i}"))
             .role("option")
             .label(opt.label.clone())
             .w_full()
-            .h(ROW)
-            .px(8.0)
-            .gap(12.0)
+            .h(38.0)
+            .px(12.0)
+            .gap(10.0)
             .center_y()
-            .radius(14.0)
-            .hover_fill(hover())
-            .cursor(Cursor::Pointer);
-        if let Some(logo) = opt.brand.and_then(super::view::logo) {
-            item = item.child(logo);
-        }
-        let item = item
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .child(text(opt.label.clone()).font(TITLE).color(INK).truncate())
-                    .child(text(opt.sub.clone()).font(BODY).color(ink2()).truncate()),
-            )
-            .child(text(if i == sel { "return" } else { "" }).font(META).color(ink3()))
+            .radius(10.0)
+            .cursor(Cursor::Pointer)
+            .child(mark(opt.brand.unwrap_or(Brand::Other), false))
+            .child(text(opt.label.clone()).font(LABEL).color(INK).max_w(260.0).truncate())
+            .child(text(opt.sub.clone()).font(BODY).color(muted()).shrink().truncate())
+            .child(spacer())
             .on_press(move |s: &mut Notch, tx: &mut Tx| s.pick(i, tx));
-        list = list.child(if i == sel { item.fill(well()) } else { item });
-    }
-    list
+        list.child(if i == sel { item.fill(raised()).child(key_cap("↵")) } else { item.hover_fill(hover()) })
+    })
 }
 
-/// What an API key pasted on its own into the composer is for. A pasted key is saved, never
+/// What an API key pasted on its own into the bar is for. A pasted key is saved, never
 /// sent anywhere as a message.
 pub enum Pasted {
     /// A key for this provider (`claude`, `openai`, `gemini`), named for people.
@@ -341,7 +382,7 @@ pub enum Pasted {
 
 const PROVIDERS: [(&str, &str); 3] = [("claude", "Claude"), ("openai", "OpenAI"), ("gemini", "Gemini")];
 
-/// Reads the composer as a pasted key: the key alone, told apart by its shape, or a service
+/// Reads the bar as a pasted key: the key alone, told apart by its shape, or a service
 /// name and the key (`gemini AQ.…`) when the shape doesn't say.
 pub fn pasted_key(text: &str) -> Option<Pasted> {
     let mut words = text.split_whitespace();

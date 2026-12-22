@@ -95,6 +95,7 @@ impl C<'_> {
             draft: self.draft.map(str::to_owned),
             failed: false,
             private: false,
+            prepared: None,
             agent: self.agent,
             claude_project: None,
         }

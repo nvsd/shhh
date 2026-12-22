@@ -479,6 +479,13 @@ impl Ops {
         shhh_ai::client_for(&self.engine, provider).await.map_err(err)
     }
 
+    /// The AI account picked to answer in the notch, else the first one added.
+    pub async fn picked(&self) -> Result<shhh_ai::Client, String> {
+        let picked = crate::choices::load().ask;
+        let who = picked.as_deref().and_then(|id| id.split_once(':')).map(|(_, who)| who);
+        self.model(who.filter(|w| Provider::from_key(w).is_some())).await
+    }
+
     pub async fn ask(&self, question: &str, provider: Option<&str>) -> OpResult {
         let model = self.model(provider).await?;
         let r = shhh_ai::layer::ask_inbox(&model, &self.engine, question).await.map_err(err)?;

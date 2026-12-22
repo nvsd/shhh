@@ -2,7 +2,7 @@
 
 A voice-first personal assistant for your Mac. It runs on your laptop, can see everything on
 it, and does things for you through plugins. You mostly talk to it; when you need a screen, the
-whole interface is one composer with drawers.
+whole interface is one feed in the notch, driven from the keyboard.
 
 Built in Rust on [Rune](https://github.com/anomalyco/rune). macOS first.
 
@@ -10,7 +10,7 @@ See [docs/vision.md](docs/vision.md) for what we're building and the decisions s
 
 ## Shape
 
-- **Nucleus:** the composer with drawers, transcription, conversational voice, and the harness
+- **Nucleus:** the feed, transcription, conversational voice, and the harness
   that runs plugins.
 - **Plugins:** everything else. Each has a category (Coding, Communications, Control,
   Productivity, Shopping) and runs built in, as a coding agent over the
@@ -31,7 +31,7 @@ cargo run -p shhh-app --bin shhh
 
 | Path | What it holds |
 | --- | --- |
-| `apps/desktop` | The app (`shhh-app`): the window, the composer, and `shhh-cli`. |
+| `apps/desktop` | The app (`shhh-app`): the feed in the notch, and `shhh-cli`. |
 | `crates/shhh-plugin` | The plugin system: manifest, contract version, contributions, registry, official catalog, lifecycle. |
 | `crates/shhh-voice`, `crates/hex-client` | Voice: dictation through Hex and conversation through Gemini Live, behind swappable engine traits. |
 | `crates/shhh-plugin-script` | Runs `script` plugins (JavaScript in Rune's Psychoscript VM) and a sample plugin. |

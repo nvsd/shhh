@@ -4,7 +4,7 @@
 
 use rune::{Key, KeyEvent, Tx};
 
-use super::{Drawer, Notch, Source, To, compose};
+use super::{Notch, Source, To, compose, mode};
 use crate::directory::{Entry, Go};
 
 /// How deep the `@` list is.
@@ -18,7 +18,7 @@ pub enum Scope {
 }
 
 impl Notch {
-    /// Sees each key before the composer does. Asks for a fresh directory while `@` is being
+    /// Sees each key before the bar does. Asks for a fresh directory while `@` is being
     /// typed, forgets a server once `@` is gone, and lets Backspace on an empty search leave
     /// the server. Returns whether it used the key.
     pub(super) fn at_key(&mut self, ev: &KeyEvent) -> bool {
@@ -81,17 +81,18 @@ impl Notch {
                     crate::directory::join_voice(&server, &id);
                 }
                 self.note(false, format!("Opening {} in Discord. Press Join Voice there to talk.", entry.name));
-                self.show(Drawer::Chat, tx);
+                self.show_shhh(tx);
+                return;
             }
             Go::Thread(thread) => {
                 self.at = Scope::Everything;
                 self.input.replace_text(&kept);
-                self.to = To::Person { name: entry.name.into(), thread };
+                return self.set_mode(mode::Event::Write(To::Person { name: entry.name.into(), thread }), tx);
             }
             go => {
                 self.at = Scope::Everything;
                 self.input.replace_text(&kept);
-                self.to = To::New { name: entry.name.into(), go };
+                return self.set_mode(mode::Event::Write(To::New { name: entry.name.into(), go }), tx);
             }
         }
         tx.focus("input", false);

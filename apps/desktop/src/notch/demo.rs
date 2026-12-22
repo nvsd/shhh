@@ -1,11 +1,19 @@
 //! Shhh on sample data (`--demo`), and the scenes headless renders draw.
 
-use shhh_core::Channel;
+use shhh_core::{Choice, Prepared, ThreadId};
 use shhh_store::Triage;
 
-use super::{Agent, Alert, Drawer, FALLBACK_NOTCH, Island, Notch, OnCall, Pointer, Row, STAGE, Said, Source, Stand, To, act, detail::Page, sign_in};
+use super::island::Held;
+use super::item::{Item, ItemId, Kind, Project, ProjectThread, Stand, ThreadState};
+use super::mode::Mode;
+use super::nav::Width;
+use super::page::Related;
+use super::said::{Body, Change, Said, Step};
+use super::sign_in::{self, SignIn};
+use super::{FALLBACK_NOTCH, Island, Notch, OnCall, STAGE, Source, To, act, gather};
+use crate::harness::asks::Ask;
+use crate::live::Reads;
 use crate::ui::icons::Brand;
-use sign_in::SignIn;
 
 /// What the demo pretends it heard while listening.
 pub const HEARD: &str = "Tell Priya I'm in for the cabin, and ask Claude Code how the tests are going";
@@ -17,100 +25,199 @@ fn ago(minutes: u64) -> u64 {
     shhh_core::now_unix().saturating_sub(minutes * 60)
 }
 
-/// A sample conversation whose last word came `minutes` ago.
-pub fn sample_row(channel: Channel, title: &str, body: &str, minutes: u64) -> Row {
-    let thread = shhh_core::ThreadId(format!("{}:sample/{title}", channel.key()));
+fn id(name: &str) -> ThreadId {
+    ThreadId(format!("ai:sample/{name}"))
+}
+
+fn ready(ask: &str, verb: &str, reply: &str) -> Prepared {
+    Prepared { needs: true, ask: ask.into(), verb: verb.into(), reply: reply.into(), options: Vec::new() }
+}
+
+/// A sample item whose last word came `minutes` ago.
+fn sample(name: &str, brand: Brand, who: &str, source: &str, line: &str, minutes: u64) -> Item {
     let at = ago(minutes);
-    let time = crate::ui::time::age(at, shhh_core::now_unix());
-    Row { brand: Brand::of(channel, ""), title: title.into(), body: body.into(), time, at, thread, unread: minutes < 30, triage: Triage::Untouched }
-}
-
-fn sample_agent(name: &str, task: &str, status: &str, busy: bool, minutes: u64) -> Agent {
-    let thread = shhh_core::ThreadId(format!("ai:sample/{name}"));
-    let stands = vec![Stand { thread: thread.clone(), unread: !busy, triage: Triage::Untouched }];
-    Agent { brand: Brand::of(Channel::Ai, name), name: name.into(), task: task.into(), status: status.into(), busy, at: ago(minutes), stands, kind: super::AgentKind::Session(thread) }
-}
-
-/// A sample Claude Project with a few threads, as its panel groups them.
-fn sample_project() -> Agent {
-    use super::{AgentKind, Project, ProjectThread, ThreadState};
-    let brand = Brand::of(Channel::Ai, "ai:claude-projects");
-    let thread = |title: &str, state, age: &str, n: u32| ProjectThread {
-        title: title.into(),
-        state,
-        age: age.into(),
+    Item {
+        id: ItemId::Thread(id(name)),
         brand,
-        thread: shhh_core::ThreadId(format!("ai:claude-code/sample-{n}")),
-        unread: state == ThreadState::WaitingOnYou,
-    };
-    let project = Project {
-        key: "chan_sample".into(),
-        coordinator: Some(shhh_core::ThreadId("ai:claude-projects/chan_sample".into())),
-        threads: vec![
-            thread("Fix Safari export button", ThreadState::WaitingOnYou, "2m", 1),
-            thread("Control Google Home", ThreadState::WaitingOnYou, "9m", 2),
-            thread("Group Claude project threads", ThreadState::Working, "now", 3),
-            thread("Browser from the notch", ThreadState::Working, "1m", 4),
-            thread("Voice model quick tools", ThreadState::Idle, "1h", 5),
-        ],
-    };
-    Agent {
-        brand,
-        name: "Shhh".into(),
-        task: super::feed::project_summary(&project),
-        status: "Working".into(),
-        busy: true,
-        at: ago(0),
-        stands: project.threads.iter().map(|t| Stand { thread: t.thread.clone(), unread: t.unread, triage: Triage::Untouched }).collect(),
-        kind: AgentKind::Project(Box::new(project)),
+        who: who.into(),
+        source: source.into(),
+        line: line.into(),
+        time: crate::ui::time::age(at, shhh_core::now_unix()),
+        at,
+        needs: false,
+        busy: false,
+        prepared: None,
+        stands: vec![Stand { thread: id(name), triage: Triage::Untouched }],
+        thread: Some(id(name)),
+        kind: Kind::Conversation { mail: brand == Brand::Gmail, failed: false, private: false },
     }
 }
 
-/// [`sample_project`] opened up.
-fn sample_project_page() -> Page {
-    Page::Project {
-        key: "chan_sample".into(),
-        title: "Shhh".into(),
-        coordinator: Some(shhh_core::ThreadId("ai:claude-projects/chan_sample".into())),
-        lines: vec![
-            Said { mine: true, text: "Group the Claude project threads in Shhh.".into() },
-            Said { mine: false, text: "On it. I started a thread for it.".into() },
-            Said { mine: false, text: "Two threads need you: the Safari fix wants approval to push.".into() },
+fn agent(name: &str, brand: Brand, who: &str, source: &str, line: &str, minutes: u64) -> Item {
+    let project = source.ends_with("project").then(|| "chan_sample".into());
+    Item { kind: Kind::Session { failed: false, private: false, project }, ..sample(name, brand, who, source, line, minutes) }
+}
+
+fn asking(item: Item, prepared: Prepared) -> Item {
+    Item { needs: true, line: prepared.ask.to_string(), prepared: Some(prepared), ..item }
+}
+
+fn project() -> Item {
+    let thread = |name: &str, title: &str, state, age: &str, line: &str| ProjectThread {
+        title: title.into(),
+        state,
+        age: age.into(),
+        brand: Brand::Claude,
+        thread: id(name),
+        line: line.into(),
+    };
+    let project = Project {
+        threads: vec![
+            thread("safari", "Fix Safari export button", ThreadState::WaitingOnYou, "3m", "The fix works. Can I push it?"),
+            thread("home", "Control Google Home", ThreadState::WaitingOnYou, "9m", "Which speaker should answer by default?"),
+            thread("group", "Group project threads", ThreadState::Working, "now", "Building the grouped rows"),
+            thread("tools", "Voice model quick tools", ThreadState::Idle, "3h", "Merged, and nothing left over."),
         ],
+    };
+    Item {
+        id: ItemId::Project("chan_sample".into()),
+        line: gather::summary(&project),
+        busy: true,
+        kind: Kind::Project(Box::new(project)),
+        ..sample("coordinator", Brand::Claude, "Shhh", "Claude project", "", 1)
+    }
+}
+
+fn items() -> Vec<Item> {
+    let speakers = Prepared {
+        options: vec![
+            Choice { title: "Kitchen".into(), detail: "You used it 9 of the last 10 times".into(), reply: "Use the kitchen speaker.".into() },
+            Choice { title: "Whichever is nearest".into(), detail: "Needs one more day of work".into(), reply: "Whichever is nearest.".into() },
+        ],
+        ..ready("Which speaker should Shhh talk through when you don't name one?", "Answer", "")
+    };
+    vec![
+        asking(sample("priya", Brand::Messages, "Priya", "Google Messages", "", 2), ready("Can you confirm the cabin by tonight?", "Send", DEMO_DRAFT)),
+        project(),
+        asking(
+            agent("safari", Brand::Claude, "Fix Safari export button", "Shhh project", "", 3),
+            ready("The export button works in Safari again. Can I push it to main?", "Approve push", "Yes, push it to main."),
+        ),
+        Item { busy: true, ..agent("cc", Brand::Claude, "Claude Code", "shhh · main", "Checking that plugins load", 5) },
+        asking(agent("home", Brand::Claude, "Control Google Home", "Shhh project", "", 9), speakers),
+        sample("jordan", Brand::Discord, "Jordan", "Discord · #dinner", "Thursday at 7 works, booking now", 14),
+        sample("sam", Brand::Gmail, "Sam", "Cabin options", "Found one: Fern Hollow, $480 for both nights", 22),
+        asking(agent("codex", Brand::OpenAi, "Codex", "shhh-voice · main", "", 30), ready("Can I add cpal, so the microphone works?", "Allow", "Yes, add cpal.")),
+        sample("mika", Brand::Discord, "Mika", "Discord", "I can drive Friday, three seats", 63),
+        sample("github", Brand::Gmail, "GitHub", "Review requested", "Review requested on nvsd/shhh#5", 66),
+        sample("coffee", Brand::Gmail, "Figure Coffee", "Your order", "Your beans have shipped", 240),
+        gather::ask(Ask {
+            id: 1,
+            question: "Fern Hollow is free that weekend. Reserve it for $480?".into(),
+            detail: "Two bedrooms, sleeps four, dogs welcome. October 9 to 11, four guests, free to cancel until the 2nd.".into(),
+            verb: "Reserve for $480".into(),
+            options: Vec::new(),
+            spends: true,
+            page: None,
+            at: ago(34),
+        }),
+    ]
+}
+
+/// A sample conversation's messages, and what's related to it.
+pub fn page(thread: &ThreadId) -> (Vec<Said>, Vec<Related>) {
+    let say = |mine: bool, minutes: u64, text: &str| Said { at: ago(minutes), ..Said::new(mine, text) };
+    let did = |minutes: u64, verb: &str, detail: &str, diff: Vec<Change>| Said {
+        at: ago(minutes),
+        body: Body::Step(Step { verb: verb.into(), detail: detail.into(), failed: false, diff }),
+        ..Said::new(false, "")
+    };
+    let see = |name: &str, who: &str, line: &str| Related { id: ItemId::Thread(id(name)), who: who.into(), line: line.into() };
+    match thread.0.trim_start_matches("ai:sample/") {
+        "priya" => (
+            vec![
+                say(false, 3000, "Sam found a cabin with a wood stove. I'm a little in love with it."),
+                say(false, 8, "Are you coming?"),
+                say(true, 5, "Probably! Which weekend?"),
+                say(false, 2, "Cabin is the 9th to 11th. Can you confirm by tonight?"),
+            ],
+            vec![see("sam", "Sam", "Fern Hollow, $480 for both nights"), see("mika", "Mika", "I can drive Friday, three seats")],
+        ),
+        "safari" => (
+            vec![
+                say(true, 40, "The export button does nothing in Safari. Can you look?"),
+                did(24, "Read", "src/export.ts", Vec::new()),
+                did(
+                    12,
+                    "Edited",
+                    "src/export.ts",
+                    vec![
+                        Change::Kept("const button = find('export');".into()),
+                        Change::Removed("button.onclick = async () => save(await build(rows));".into()),
+                        Change::Added("const file = build(rows);".into()),
+                        Change::Added("button.onclick = () => save(file);".into()),
+                    ],
+                ),
+                did(4, "Ran", "npm test -- export", Vec::new()),
+                say(false, 3, "Safari blocked the download because it started after a wait. The file is ready before you click now, and exporting works in Safari, Chrome and Firefox. Can I push it to main?"),
+            ],
+            Vec::new(),
+        ),
+        "home" => (vec![say(false, 9, "Every speaker answers now. Which one should Shhh use when you don't name one?")], Vec::new()),
+        "cc" => (
+            vec![
+                say(true, 20, "Wire the plugins into the app."),
+                did(12, "Edited", "src/plugins/mod.rs", Vec::new()),
+                did(7, "Ran", "cargo build", Vec::new()),
+                did(0, "Ran", "shhh-cli plugins", Vec::new()),
+                say(false, 0, "Checking that plugins load through the app."),
+            ],
+            Vec::new(),
+        ),
+        "codex" => (
+            vec![
+                say(true, 50, "Make voice hear me."),
+                did(
+                    31,
+                    "Edited",
+                    "crates/shhh-voice/Cargo.toml",
+                    vec![Change::Kept("tokio = { workspace = true }".into()), Change::Added("cpal = \"0.16\"".into())],
+                ),
+                say(false, 30, "Voice connects today, but it can't hear you. It takes one new dependency, cpal, and nothing else changes. OK to add it?"),
+            ],
+            vec![see("cc", "Claude Code", "Checking that plugins load")],
+        ),
+        "jordan" => (
+            vec![say(false, 26, "Dinner this week?"), say(true, 20, "Thursday? Anywhere with noodles."), say(false, 14, "Thursday at 7 works, booking now")],
+            Vec::new(),
+        ),
+        "sam" => (
+            vec![Said { who: "Sam".into(), ..say(false, 22, "Found one: Fern Hollow, $480 for both nights.\n\nTwo bedrooms and a dock. Someone just needs to book it before it goes.") }],
+            vec![see("priya", "Priya", "Cabin is the 9th to 11th")],
+        ),
+        "coordinator" => (
+            vec![
+                say(true, 60, "Group the Claude project threads in Shhh."),
+                say(false, 58, "On it. I started a thread for it."),
+                say(false, 1, "Two threads need you: the Safari fix wants approval to push, and Google Home needs a speaker."),
+            ],
+            Vec::new(),
+        ),
+        _ => (Vec::new(), Vec::new()),
     }
 }
 
 impl Notch {
     /// Shhh on sample data.
     pub fn demo(notch: (f32, f32)) -> Notch {
+        let arrival = asking(
+            sample("jordan-ellis", Brand::Messages, "Jordan Ellis", "Google Messages", "", 0),
+            ready("Are we still doing dinner Thursday?", "Send", "Yes! 7 works for me."),
+        );
         Notch {
-            inbox: vec![
-                sample_row(Channel::GoogleMessages, "Priya", "Cabin weekend is the 9th–11th. Can you confirm by tonight?", 2),
-                sample_row(Channel::Discord, "Jordan · #dinner", "Thursday at 7 works, booking now", 14),
-                sample_row(Channel::Email, "GitHub", "Review requested on nvsd/shhh#5", 60),
-            ],
-            agents: vec![
-                sample_project(),
-                sample_agent("Claude Code", "shhh: wire plugins into the app", "Running tests", true, 5),
-                sample_agent("Codex", "shhh-voice: Gemini Live session", "Waiting for you", false, 30),
-            ],
-            alerts: vec![Alert {
-                brand: Brand::of(Channel::Email, ""),
-                name: "Work mail".into(),
-                why: "Signed out. Sign in again to keep it syncing.".into(),
-                spec: None,
-            }],
+            items: items(),
             directory: std::sync::Arc::new(crate::directory::Directory::sample()),
-            ..Notch::new(
-                notch,
-                Source::Demo {
-                    answers: Vec::new(),
-                    arrival: Some((
-                        2.0,
-                        sample_row(Channel::GoogleMessages, "Jordan Ellis", "are we still doing dinner thursday?", 0),
-                    )),
-                },
-            )
+            ..Notch::new(notch, Source::Demo { answers: Vec::new(), arrival: Some((2.0, Box::new(arrival))) })
         }
     }
 
@@ -118,119 +225,117 @@ impl Notch {
         Notch { stage: true, canvas_w: STAGE.0, ..Notch::demo(FALLBACK_NOTCH) }
     }
 
+    /// Select a sample item, as opening it does.
+    fn on_item(&mut self, id: ItemId) {
+        let item = self.item(&id).map(|it| it.into_owned());
+        self.marked = Some(id);
+        self.open_page(item.as_ref(), Reads::Now);
+    }
+
+    fn write_scene(&mut self, to: To, text: &str) {
+        self.mode = Mode::Writing(to);
+        self.input.replace_text(text);
+        self.input.focused = true;
+    }
+
+    fn chat_scene(&mut self) {
+        self.chat.push(Said { at: ago(20), ..Said::new(true, "What's left before the demo?") });
+        self.chat.push(Said { at: ago(20), ..Said::new(false, answer("What's left before the demo?")) });
+        self.chat_at = ago(20);
+    }
+
     pub(super) fn scene(name: &str) -> Notch {
         let mut s = Notch::staged();
-        s.island = match name {
-            "peek" => Island::Peek { at: 0.0 },
-            "open" => Island::Open { drawer: None, pointer: Pointer::Inside, call: OnCall::No },
-            "feed" => {
-                s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
-                s.chat.push(Said { mine: false, text: answer("What's left before the demo?") });
-                s.chat_at = ago(20);
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            "reply" => {
-                s.to = To::Person { name: "Priya".into(), thread: s.inbox[0].thread.clone() };
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            // The voice model opened the inbox mid-conversation.
-            "on-call" => Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::Yes },
-            "detail" => {
-                let thread = s.inbox[0].thread.clone();
-                s.to = To::Person { name: "Priya".into(), thread: thread.clone() };
-                s.pages = vec![Page::Thread {
-                    title: "Priya".into(),
-                    brand: s.inbox[0].brand,
-                    thread,
-                    lines: vec![
-                        Said { mine: false, text: "Are you coming to the cabin?".into() },
-                        Said { mine: true, text: "Probably! Which weekend?".into() },
-                        Said { mine: false, text: s.inbox[0].body.clone() },
-                    ],
-                }];
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            // Later was pressed on Priya's row: how long?
-            "later" => {
-                let item = super::ItemId::Thread(s.inbox[0].thread.clone());
-                s.acting = act::Acting::Picking { item, times: crate::ui::time::later_choices(shhh_core::now_unix()), at: 0 };
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            // Priya's row was just archived.
-            "undo" => {
-                let row = s.inbox.remove(0);
-                s.acting = act::Acting::Done { said: "Archived".into(), gone: Box::new(act::Gone::Message { at: 0, row }), until: f64::MAX };
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            // A Claude Project opened: its coordinator and its threads.
-            "project" => {
-                s.pages = vec![sample_project_page()];
-                s.to = To::Person { name: "the coordinator".into(), thread: shhh_core::ThreadId("ai:claude-projects/chan_sample".into()) };
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            // One of the project's threads opened from it.
-            "project-thread" => {
-                let thread = shhh_core::ThreadId("ai:claude-code/sample-1".into());
-                s.to = To::Person { name: "Fix Safari export button".into(), thread: thread.clone() };
-                s.pages = vec![
-                    sample_project_page(),
-                    Page::Thread {
-                        title: "Fix Safari export button".into(),
-                        brand: s.agents[0].brand,
-                        thread,
-                        lines: vec![
-                            Said { mine: false, text: "The fix works in Safari and Chrome. Can I push it to main?".into() },
-                            Said { mine: true, text: "Yes, push it.".into() },
-                        ],
-                    },
-                ];
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            "chat" => {
-                s.chat.push(Said { mine: true, text: "What's left before the demo?".into() });
-                s.chat.push(Said { mine: false, text: answer("What's left before the demo?") });
-                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::No }
-            }
-            "listening" => Island::Listening,
-            "talking" => Island::Talking,
-            "arrival" => Island::Arrival { at: 0.0 },
+        if let Source::Demo { arrival, .. } = &mut s.source {
+            *arrival = None;
+        }
+        let open = Island::Open { held: Held::Keyboard, call: OnCall::No };
+        s.island = open;
+        let thread = |name: &str| ItemId::Thread(id(name));
+        match name {
+            "peek" => s.island = Island::Peek { at: 0.0 },
+            "arrival" => s.island = Island::Arrival { at: 0.0 },
+            "listening" => s.island = Island::Listening,
+            "talking" => s.island = Island::Talking,
             "problem" => {
                 s.problem = "Couldn't reach Discord: the connection timed out".into();
-                Island::Problem { at: 0.0 }
+                s.island = Island::Problem { at: 0.0 };
             }
-            "slash" => {
-                s.input.replace_text("/");
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            "open" => s.on_item(thread("priya")),
+            "reply" => {
+                s.on_item(thread("priya"));
+                s.write_scene(To::Person { name: "Priya".into(), thread: id("priya") }, "Yes, I'm in for the 9th to 11th! Mika can drive.");
             }
-            "at" => {
-                s.input.replace_text("@");
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            "thread" => s.on_item(thread("sam")),
+            "agent" => s.on_item(thread("safari")),
+            "agent-full" => {
+                s.on_item(thread("safari"));
+                s.width = Width::Full;
             }
-            "at-search" => {
-                s.input.replace_text("@cl");
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            "choice" => s.on_item(thread("home")),
+            "project" => s.on_item(ItemId::Project("chan_sample".into())),
+            "project-thread" => {
+                s.on_item(ItemId::Project("chan_sample".into()));
+                s.open_project_thread(&id("group"));
+                s.width = Width::Full;
             }
-            "at-server" => {
-                s.input.replace_text("@");
-                s.at = super::at::Scope::Server { id: "rune".into(), name: "Rune".into() };
-                Island::Open { drawer: Some(Drawer::Feed), pointer: Pointer::Inside, call: OnCall::No }
+            "ask" => s.on_item(ItemId::Ask(1)),
+            "alert" => {
+                s.items.push(gather::alert(Brand::Gmail, "Work mail".into(), "Signed out. Sign in again to keep it syncing.".into(), None));
+                s.on_item(ItemId::Alert("Work mail".into()));
+            }
+            "shhh" => {
+                s.chat_scene();
+                s.on_item(ItemId::Shhh);
+            }
+            "clear" => s.items.retain(|it| !it.needs),
+            "keys" => {
+                s.on_item(thread("priya"));
+                s.mode = Mode::Sheet;
+            }
+            "later" => {
+                s.on_item(thread("priya"));
+                s.acting = act::Acting::Picking { item: thread("priya"), times: crate::ui::time::later_choices(shhh_core::now_unix()) };
+            }
+            // Priya was just answered, and the next one took its place.
+            "sent" => {
+                let item = s.items[0].clone();
+                s.items[0].needs = false;
+                s.items[0].line = format!("You: {DEMO_DRAFT}");
+                s.undos.push(act::Undo { item, how: act::How::Away });
+                s.acting = act::Acting::Said { what: "Sent to Priya".into(), tone: act::Tone::Done, until: f64::MAX };
+                s.on_item(thread("safari"));
+            }
+            "slash" | "at" | "at-search" | "at-server" => {
+                s.on_item(thread("priya"));
+                s.write_scene(To::Shhh, if name == "slash" { "/" } else if name == "at-search" { "@cl" } else { "@" });
+                if name == "at-server" {
+                    s.at = super::at::Scope::Server { id: "rune".into(), name: "Rune".into() };
+                }
             }
             "sign-in" => {
                 s.sign_in = SignIn::Active {
                     who: "Discord",
                     step: sign_in::Step::Qr { data: "https://discord.com/ra/sample".into(), hint: "Scan with the Discord app on your phone.".into() },
                 };
-                Island::Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::No }
+                s.on_item(ItemId::Shhh);
             }
-            _ => Island::Rest,
-        };
-        if let Source::Demo { arrival, .. } = &mut s.source {
-            *arrival = None;
+            "secret" => {
+                s.sign_in = SignIn::Active {
+                    who: "OpenAI",
+                    step: sign_in::Step::Secret { label: "OpenAI API key".into(), hint: "Make one in the page that opened.".into() },
+                };
+                s.on_item(ItemId::Shhh);
+                s.write_scene(To::Shhh, "");
+            }
+            "on-call" => {
+                s.on_item(thread("safari"));
+                s.island = Island::Open { held: Held::Keyboard, call: OnCall::Yes };
+            }
+            _ => s.island = Island::Rest,
         }
-        s.input.focused = matches!(s.island, Island::Open { .. });
         s
     }
-
 }
 
 /// A canned reply: the demo has no model behind it.
@@ -244,4 +349,3 @@ pub fn answer(said: &str) -> String {
         format!("On it. (Demo: no model is connected, so this is a canned answer to \"{said}\".)")
     }
 }
-

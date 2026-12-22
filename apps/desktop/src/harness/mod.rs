@@ -11,13 +11,14 @@
 //!   with Shhh's tools as rig tools and rig's agent runtime doing the tool loop. Fastest for
 //!   quick inbox questions.
 //!
-//! `SHHH_VOICE_WORKER` sets the default. Each tool a worker starts is reported for the Shhh
-//! drawer. A run's sends are held unless the voice model said the user confirmed the recipient
+//! `SHHH_VOICE_WORKER` sets the default. Each tool a worker starts is reported in Shhh's
+//! own item. A run's sends are held unless the voice model said the user confirmed the recipient
 //! and the exact words: rig tools check it directly, and an agent's tools come through Shhh's
 //! MCP server, which checks [`held`] for that run alone. A run has no time limit and outlives
 //! a hang-up; the voice model's stop_work stops it, killing an agent's process.
 
 pub mod acp;
+pub mod asks;
 pub mod models;
 pub mod toolbox;
 
@@ -34,7 +35,7 @@ pub const DELEGATE: &str = "delegate";
 /// Sets the default worker, by its [`Choice::key`].
 const WORKER_ENV: &str = "SHHH_VOICE_WORKER";
 
-/// Hears what a worker is doing, a line at a time, for the Shhh drawer.
+/// Hears what a worker is doing, a line at a time, for Shhh's own item.
 pub type Progress = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Who does a delegated task.
@@ -179,8 +180,10 @@ to know about it). Sending a message, reacting, editing or deleting one only wor
 confirmed it; otherwise save the message as a draft in its conversation and answer with who it \
 would go to, what it says and the conversation id, so the voice model can read it back and send \
 it itself when the user says yes. When the task says the user confirmed, do it straight away \
-without checking again, and answer as soon as it's done. Likewise ask before you \
-post, buy or submit anything on a website for the user. Finish with a short answer meant to be \
+without checking again, and answer as soon as it's done. When you can't go on without the user \
+(which of these, may I post, buy or submit this on a website), ask with ask_user: it shows on \
+their screen, they answer there, and you carry on. Anything that spends money must be asked \
+that way, with spends true, even when the task said to buy it. Finish with a short answer meant to be \
 spoken (no lists, no markdown), and add any thread ids, links or file paths the voice model \
 may need to open what you found.";
 
@@ -259,11 +262,12 @@ async fn api_key(engine: &EngineHandle, provider: Provider) -> Option<String> {
     None
 }
 
-/// A line for the Shhh drawer saying what a tool is doing.
+/// A line for Shhh's own item saying what a tool is doing.
 fn describe(tool: &str) -> String {
     // A built-in plugin's tool reads like the app's own (`gmail__reply` is replying).
     let tool = tool.rsplit_once("__").map_or(tool, |(_, t)| t);
     let what = match tool {
+        asks::TOOL => "Asking you",
         "status" => "Checking your accounts",
         "inbox" | "salient" => "Looking through your inbox",
         "read_thread" => "Reading a conversation",

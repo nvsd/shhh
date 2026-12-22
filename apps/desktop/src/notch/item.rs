@@ -1,12 +1,16 @@
-//! What the feed holds: conversations, coding agents and Claude Projects, sign-in alerts, and
-//! Shhh's own conversation. [`ItemId`] names one for as long as it exists, wherever new arrivals
-//! move it in the list; [`Entry`] says where it is now.
+//! What the feed holds: conversations, coding agents and Claude Projects, questions from
+//! Shhh's own jobs, sign-in alerts, and Shhh's conversation. Every one is an [`Item`], so the
+//! list, the pane, the button and undo treat them alike. [`ItemId`] names one for as long as it
+//! exists, wherever new arrivals move it.
 
-use shhh_core::ThreadId;
+use std::borrow::Cow;
+
+use shhh_core::{Prepared, ThreadId};
 use shhh_store::Triage;
 
 use super::{Notch, SignIn};
 use crate::connectors::ConnectorSpec;
+use crate::harness::asks::Ask;
 use crate::ui::icons::Brand;
 
 /// Which item: the same one after the feed changes around it.
@@ -18,6 +22,8 @@ pub enum ItemId {
     Thread(ThreadId),
     /// A Claude Project, by its `chan_…` id.
     Project(Box<str>),
+    /// A question from one of Shhh's own jobs.
+    Ask(u64),
     /// Shhh's own conversation.
     Shhh,
 }
@@ -29,67 +35,100 @@ impl ItemId {
             ItemId::Alert(name) => format!("feed-alert-{}", name.replace('/', "|")),
             ItemId::Thread(t) => format!("feed-{}", t.0.replace('/', "|")),
             ItemId::Project(key) => format!("feed-project-{key}"),
+            ItemId::Ask(id) => format!("feed-ask-{id}"),
             ItemId::Shhh => "feed-shhh".into(),
         }
     }
-}
-
-/// A conversation waiting in the feed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Row {
-    pub brand: Brand,
-    pub title: String,
-    pub body: String,
-    pub time: String,
-    /// Its last activity, in Unix seconds: where it falls in the feed.
-    pub at: u64,
-    /// The conversation a reply goes to.
-    pub thread: ThreadId,
-    pub unread: bool,
-    pub triage: Triage,
 }
 
 /// One conversation an item stands for, and how it was in the last snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stand {
     pub thread: ThreadId,
-    pub unread: bool,
     pub triage: Triage,
 }
 
-/// A coding agent's session, or a Claude Project, in the feed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Agent {
+/// One row of the feed, and what its page needs before the messages load.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: ItemId,
     pub brand: Brand,
-    pub name: String,
-    pub task: String,
-    pub status: String,
-    pub busy: bool,
+    pub who: String,
+    /// Where it's from: "Discord", "shhh · main", "Shhh project".
+    pub source: String,
+    /// What it says, in a line.
+    pub line: String,
+    pub time: String,
     /// Its last activity, in Unix seconds: where it falls in the feed.
     pub at: u64,
-    /// The conversations it stands for: a session's one; a project's coordinator, once Claude
-    /// Projects is connected, then every thread, newest first.
+    /// Whether it's waiting on the person.
+    pub needs: bool,
+    /// Whether an agent is working in it.
+    pub busy: bool,
+    pub prepared: Option<Prepared>,
+    /// The conversations it stands for: its own; or a project's coordinator, then its threads.
     pub stands: Vec<Stand>,
-    /// One session, or a Claude Project and its threads.
-    pub kind: AgentKind,
+    /// The conversation writing to it goes to.
+    pub thread: Option<ThreadId>,
+    pub kind: Kind,
 }
 
-/// What an agent's row stands for.
-#[derive(Clone, Debug, PartialEq)]
-pub enum AgentKind {
-    /// One coding agent's session, by its conversation: writing to it talks to the agent.
-    Session(ThreadId),
-    /// A Claude Project: its threads show inside it instead of as rows of their own.
+/// What an item is.
+#[derive(Clone, Debug)]
+pub enum Kind {
+    /// People.
+    Conversation { mail: bool, failed: bool, private: bool },
+    /// One coding agent's session, and the Claude Project it runs for, by its key.
+    Session { failed: bool, private: bool, project: Option<Box<str>> },
+    /// A Claude Project. Threads that need the person have rows of their own.
     Project(Box<Project>),
+    /// An account to sign in to again, when Shhh knows how.
+    Alert { why: String, spec: Option<&'static ConnectorSpec> },
+    Ask(Box<Ask>),
+    Shhh,
+}
+
+impl Item {
+    /// Whether it can be archived or put off.
+    pub fn leaves(&self) -> bool {
+        !self.stands.is_empty()
+    }
+
+    /// Its last message couldn't be sent.
+    pub fn failed(&self) -> bool {
+        matches!(self.kind, Kind::Conversation { failed: true, .. } | Kind::Session { failed: true, .. })
+    }
+
+    pub fn private(&self) -> bool {
+        matches!(self.kind, Kind::Conversation { private: true, .. } | Kind::Session { private: true, .. })
+    }
+
+    /// The reply that's ready to send as it is.
+    pub fn ready(&self) -> Option<&str> {
+        let p = self.prepared.as_ref().filter(|p| p.needs)?;
+        (!p.reply.trim().is_empty()).then_some(&*p.reply)
+    }
+
+    /// The answers it offers, to pick one.
+    pub fn options(&self) -> &[shhh_core::Choice] {
+        match &self.kind {
+            Kind::Ask(ask) => &ask.options,
+            _ => self.prepared.as_ref().filter(|p| p.needs).map_or(&[], |p| &p.options),
+        }
+    }
+
+    /// How many sessions it has working.
+    pub fn working(&self) -> usize {
+        match &self.kind {
+            Kind::Project(p) => p.count(ThreadState::Working),
+            _ => usize::from(self.busy),
+        }
+    }
 }
 
 /// A Claude Project in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
-    /// The project's `chan_…` id.
-    pub key: Box<str>,
-    /// The conversation with its coordinator, once Claude Projects is connected.
-    pub coordinator: Option<ThreadId>,
     /// Newest first.
     pub threads: Vec<ProjectThread>,
 }
@@ -114,7 +153,8 @@ pub struct ProjectThread {
     pub age: String,
     pub brand: Brand,
     pub thread: ThreadId,
-    pub unread: bool,
+    /// What it last said.
+    pub line: String,
 }
 
 /// The groups a project's threads show in, in this order.
@@ -137,108 +177,86 @@ impl ThreadState {
     }
 }
 
-impl Agent {
-    pub fn id(&self) -> ItemId {
-        match &self.kind {
-            AgentKind::Session(thread) => ItemId::Thread(thread.clone()),
-            AgentKind::Project(p) => ItemId::Project(p.key.clone()),
-        }
-    }
-
-    /// The conversation writing to it goes to, if there is one.
-    pub fn thread(&self) -> Option<&ThreadId> {
-        match &self.kind {
-            AgentKind::Session(thread) => Some(thread),
-            AgentKind::Project(p) => p.coordinator.as_ref(),
-        }
-    }
-
-    pub fn unread(&self) -> bool {
-        self.stands.iter().any(|s| s.unread)
-    }
-
-    /// How many sessions it has working: one for a busy session, each working thread of a
-    /// project.
-    pub fn working(&self) -> usize {
-        match &self.kind {
-            AgentKind::Session(_) => usize::from(self.busy),
-            AgentKind::Project(p) => p.count(ThreadState::Working),
-        }
-    }
-}
-
-/// An account that needs you to sign in again.
-#[derive(Clone, Debug)]
-pub struct Alert {
-    pub brand: Brand,
-    pub name: String,
-    pub why: String,
-    /// How to sign it in again, when Shhh knows.
-    pub spec: Option<&'static ConnectorSpec>,
-}
-
-/// One row of the feed, and what it stands for: an index into [`Notch::alerts`],
-/// [`Notch::inbox`] or [`Notch::agents`], or Shhh's own conversation.
+/// One row of the feed: an index into [`Notch::items`], or Shhh's own conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    Alert(usize),
-    Message(usize),
-    Agent(usize),
+    Item(usize),
     Shhh,
 }
 
 impl Notch {
-    /// The feed: one timeline of everything, newest first. Accounts that need signing in
-    /// again lead it, since they are true now; Shhh's conversation has a row once it has
-    /// anything in it.
+    /// The feed: one timeline of everything, newest first. What Shhh itself needs (accounts to
+    /// sign in to, its jobs' questions) leads it, since it's true now; Shhh's conversation has
+    /// a row once it has anything in it.
     pub fn timeline(&self) -> Vec<Entry> {
-        let mut dated: Vec<(u64, Entry)> = Vec::with_capacity(self.inbox.len() + self.agents.len() + 1);
-        dated.extend(self.inbox.iter().enumerate().map(|(i, r)| (r.at, Entry::Message(i))));
-        dated.extend(self.agents.iter().enumerate().map(|(i, a)| (a.at, Entry::Agent(i))));
+        let mut dated: Vec<(bool, u64, Entry)> = Vec::with_capacity(self.items.len() + 1);
+        dated.extend(self.items.iter().enumerate().map(|(i, it)| {
+            let first = matches!(it.kind, Kind::Alert { .. } | Kind::Ask(_));
+            (first, it.at, Entry::Item(i))
+        }));
         if !self.chat.is_empty() || self.sign_in != SignIn::Idle {
-            dated.push((self.chat_at, Entry::Shhh));
+            dated.push((self.sign_in != SignIn::Idle, self.chat_at, Entry::Shhh));
         }
         // Stable, so rows with the same time keep the order their source gave them.
-        dated.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        (0..self.alerts.len()).map(Entry::Alert).chain(dated.into_iter().map(|(_, e)| e)).collect()
+        dated.sort_by_key(|(first, at, _)| std::cmp::Reverse((*first, *at)));
+        dated.into_iter().map(|(_, _, e)| e).collect()
     }
 
-    /// Which item `entry` is.
-    pub(super) fn id_of(&self, entry: Entry) -> Option<ItemId> {
-        Some(match entry {
-            Entry::Alert(i) => ItemId::Alert(self.alerts.get(i)?.name.as_str().into()),
-            Entry::Message(i) => ItemId::Thread(self.inbox.get(i)?.thread.clone()),
-            Entry::Agent(i) => self.agents.get(i)?.id(),
-            Entry::Shhh => ItemId::Shhh,
-        })
-    }
-
-    /// Where `id` is now, if the feed still holds it.
-    pub(super) fn entry_of(&self, id: &ItemId) -> Option<Entry> {
-        match id {
-            ItemId::Alert(name) => self.alerts.iter().position(|a| *a.name == **name).map(Entry::Alert),
-            ItemId::Thread(t) => {
-                let message = self.inbox.iter().position(|r| r.thread == *t).map(Entry::Message);
-                message.or_else(|| self.agent_of(id).map(Entry::Agent))
-            }
-            ItemId::Project(_) => self.agent_of(id).map(Entry::Agent),
-            ItemId::Shhh => Some(Entry::Shhh),
+    /// The item at `entry`. Shhh's own is put together from its conversation.
+    pub(super) fn item_at(&self, entry: Entry) -> Option<Cow<'_, Item>> {
+        match entry {
+            Entry::Item(i) => self.items.get(i).map(Cow::Borrowed),
+            Entry::Shhh => Some(Cow::Owned(self.shhh_item())),
         }
     }
 
-    fn agent_of(&self, id: &ItemId) -> Option<usize> {
-        self.agents.iter().position(|a| match (&a.kind, id) {
-            (AgentKind::Session(thread), ItemId::Thread(t)) => thread == t,
-            (AgentKind::Project(p), ItemId::Project(key)) => p.key == *key,
-            _ => false,
-        })
+    pub(super) fn item(&self, id: &ItemId) -> Option<Cow<'_, Item>> {
+        self.entry_of(id).and_then(|e| self.item_at(e))
+    }
+
+    fn shhh_item(&self) -> Item {
+        let line = match (&self.sign_in, self.chat.last()) {
+            (SignIn::Active { who, .. }, _) => format!("Connecting {who}"),
+            (SignIn::Idle, Some(said)) if said.mine => format!("You: {}", said.words()),
+            (SignIn::Idle, said) => said.map_or_else(String::new, |s| s.words().into_owned()),
+        };
+        let time = if self.chat_at == 0 { String::new() } else { crate::ui::time::age(self.chat_at, shhh_core::now_unix()) };
+        Item {
+            id: ItemId::Shhh,
+            brand: Brand::Other,
+            who: "Shhh".into(),
+            source: String::new(),
+            line,
+            time,
+            at: self.chat_at,
+            needs: self.sign_in != SignIn::Idle,
+            busy: false,
+            prepared: None,
+            stands: Vec::new(),
+            thread: None,
+            kind: Kind::Shhh,
+        }
+    }
+
+    /// Where `id` is now, if the feed still holds it. A project's thread without a row of its
+    /// own is where its project is.
+    pub(super) fn entry_of(&self, id: &ItemId) -> Option<Entry> {
+        if *id == ItemId::Shhh {
+            return Some(Entry::Shhh);
+        }
+        self.items.iter().position(|it| it.id == *id).map(Entry::Item)
     }
 
     /// The Claude Project `key`, while the feed holds it.
     pub(super) fn project(&self, key: &str) -> Option<&Project> {
-        self.agents.iter().find_map(|a| match &a.kind {
-            AgentKind::Project(p) if *p.key == *key => Some(p.as_ref()),
+        self.items.iter().find_map(|it| match (&it.id, &it.kind) {
+            (ItemId::Project(k), Kind::Project(p)) if **k == *key => Some(p.as_ref()),
             _ => None,
         })
+    }
+
+    /// How many items need the person.
+    pub fn needing(&self) -> usize {
+        self.items.iter().filter(|it| it.needs).count() + usize::from(self.sign_in != SignIn::Idle)
     }
 }

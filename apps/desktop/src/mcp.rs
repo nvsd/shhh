@@ -23,6 +23,9 @@ use crate::ops::{self, OpResult, Ops};
 
 const PROTOCOL: &str = "2025-06-18";
 
+/// The question tool, by its name in [`crate::harness::asks`].
+const ASK_USER: &str = crate::harness::asks::TOOL;
+
 struct Server {
     ops: Ops,
     /// Who's serving: "app" (inside the running window) or "cli" (shhh-cli's own engine).
@@ -30,6 +33,10 @@ struct Server {
     flows: Mutex<HashMap<String, LoginFlow>>,
     /// The delegated run this connection serves, if any ([`RUN_NOTE`]): its sends may be held.
     run: std::sync::OnceLock<Box<str>>,
+    /// Who's asking, when it asks the person something ([`crate::harness::asks`]).
+    worker: u64,
+    /// Turns true when whoever is on the other end leaves: nobody is waiting for answers now.
+    left: tokio::sync::watch::Sender<bool>,
 }
 
 /// The note `shhh-cli mcp` sends first when it serves a delegated run
@@ -49,10 +56,11 @@ fn tools() -> Vec<Value> {
     let limit = json!({"type": "integer", "minimum": 1});
     let provider = json!({"type": "string", "enum": ["claude", "openai", "gemini"], "description": "Defaults to the first AI added"});
     vec![
+        tool(ASK_USER, crate::harness::asks::DESCRIPTION, crate::harness::asks::parameters(), &["question"]),
         tool("browser_open", "Shows Shhh Browser (the browser that drops from the notch), goes to `url` when given (an address or words to search) and answers with the page's address and title once it has loaded. Only while the Shhh app runs.", json!({
             "url": {"type": "string"}, "size": {"type": "string", "enum": ["half", "most", "full"], "description": "Half, 80% or all of the screen; as it was when left out"},
         }), &[]),
-        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot (returned as an image) and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: ask before posting, buying or submitting anything for them.", json!({
+        tool("browser_cdp", "Sends one Chrome DevTools Protocol command to the page in Shhh Browser and returns its result: Page.navigate, Runtime.evaluate (returnByValue), DOM.*, Input.dispatchMouseEvent / dispatchKeyEvent, Page.captureScreenshot (returned as an image) and so on. Waits for the browser's page to exist; open it with browser_open first. The page is the person's own, signed in: ask with ask_user before posting, buying or submitting anything for them.", json!({
             "method": {"type": "string"}, "params": {"type": "object"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
         }), &["method"]),
         tool("browser_events", "The page's DevTools events since the last call (oldest first, at most 500 kept): turn a domain on first with browser_cdp (Runtime.enable for console, Network.enable, Log.enable).", json!({
@@ -158,7 +166,7 @@ pub fn voice_tools() -> impl Iterator<Item = (String, String, Value)> {
 
 /// Runs one of [`voice_tools`] on the app's own engine.
 pub async fn call_tool(ops: Ops, name: &str, args: &Value) -> OpResult {
-    Server { ops, host: "app", flows: Mutex::default(), run: std::sync::OnceLock::new() }.call(name, args).await
+    Server::new(ops, "app").call(name, args).await
 }
 
 fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -174,7 +182,27 @@ fn need<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
 }
 
 impl Server {
+    fn new(ops: Ops, host: &'static str) -> Server {
+        Server {
+            ops,
+            host,
+            flows: Mutex::default(),
+            run: std::sync::OnceLock::new(),
+            worker: crate::harness::asks::worker(),
+            left: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    /// Runs a tool, keeping private conversations out of what it's asked and what it answers.
     async fn call(&self, name: &str, a: &Value) -> OpResult {
+        let private = crate::privacy::Private::load(&self.ops.engine).await?;
+        private.refuse(a)?;
+        let mut answer = self.run_tool(name, a).await?;
+        private.strip(&mut answer);
+        Ok(answer)
+    }
+
+    async fn run_tool(&self, name: &str, a: &Value) -> OpResult {
         let o = &self.ops;
         let wait = Duration::from_secs(n(a, "wait_seconds", 30).min(300));
         match name {
@@ -212,6 +240,14 @@ impl Server {
             n if n.starts_with("home_") => shhh_google_home::plugin::call(&o.engine, n, a).await,
             "browser_open" | "browser_cdp" | "browser_events" | "browser_close" if self.host != "app" => {
                 Err("Shhh Browser runs inside the Shhh app: start Shhh, then try again.".into())
+            }
+            ASK_USER if self.host != "app" => Err("Questions show inside the Shhh app: start Shhh, then try again.".into()),
+            ASK_USER => {
+                let mut left = self.left.subscribe();
+                tokio::select! {
+                    answer = crate::harness::asks::call(a, self.worker) => answer,
+                    _ = left.wait_for(|left| *left) => Err("nobody is waiting for the answer".into()),
+                }
             }
             "browser_open" => crate::browser_agent::open(s(a, "url").filter(|u| !u.is_empty()), s(a, "size")).await,
             "browser_cdp" => {
@@ -329,7 +365,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let server = std::sync::Arc::new(Server { ops, host, flows: Mutex::default(), run: std::sync::OnceLock::new() });
+    let server = std::sync::Arc::new(Server::new(ops, host));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {
         let mut out = writer;
@@ -368,6 +404,7 @@ where
             }
         });
     }
+    server.left.send_replace(true);
     drop(tx);
     let _ = writer.await;
     Ok(())

@@ -1,8 +1,8 @@
 # Shhh: what we're building
 
 Shhh is a personal assistant that lives on your laptop and can see everything on it. You mostly
-talk to it. When you need a screen, the whole interface is one **composer with drawers**, and
-nothing else.
+talk to it. When you need a screen, the whole interface is **one feed in the notch**, driven from
+the keyboard, and nothing else.
 
 ## Decisions
 
@@ -19,20 +19,21 @@ nothing else.
 
 The nucleus is the part every install has. It holds:
 
-- **The composer with drawers.** One input. Drawers slide out from it for whatever a plugin
-  needs to show: a thread, a diff, a page, a list.
-- **Transcription.** Push to talk or always listening, turned into text in the composer.
+- **The feed.** Everything that came in, from people, agents and Shhh's own jobs, in one list, with
+  the selected item beside it and one bar under it. Shhh gets the answer ready, the bar's button
+  says what Return does, and Return moves on to the next item that needs you. Money takes ⌘Return.
+- **Transcription.** Push to talk or always listening, turned into text in the bar.
 - **Conversational voice.** Two-way speech: you talk, it answers out loud, you interrupt.
-- **The harness.** Finds plugins, starts and restarts them, adds what they contribute to the
-  composer, and routes what you say to the right one.
+- **The harness.** Finds plugins, starts and restarts them, adds what they contribute to
+  the feed and `/`, and routes what you say to the right one.
 
 ## Plugins
 
 Everything else is a plugin, and every plugin, official or community, ships the same
 `plugin.json` manifest (`crates/shhh-plugin`):
 
-- **Category:** Coding, Communications, Control, Home, Productivity, Shopping, or Other. The composer
-  groups drawers by category and voice routing narrows by it first.
+- **Category:** Coding, Communications, Control, Home, Productivity, Shopping, or Other. Voice
+  routing narrows by it first.
 - **Publisher:** official or community.
 - **Contract:** the plugin contract version it was written against (`"1.0"`). Minor versions
   only add, so a plugin for 1.0 runs on every 1.x Shhh, and fields Shhh doesn't know yet are
@@ -82,7 +83,7 @@ replaces it with a setting:
 
 | Kind | Trait | First engine |
 | --- | --- | --- |
-| Dictation: press, talk, words land in the composer | `Transcriber` | **Hex**, on-device, through its local API (`crates/hex-client`, from OpenCode Desktop) |
+| Dictation: press, talk, words land in the bar | `Transcriber` | **Hex**, on-device, through its local API (`crates/hex-client`, from OpenCode Desktop) |
 | Conversation: talk back and forth, interrupt, let it act | `LiveEngine` | **Gemini Live**, over its WebSocket API |
 
 In a conversation, every tool, command and coding agent that turned-on plugins contribute is a

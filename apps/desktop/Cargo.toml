@@ -46,6 +46,9 @@ rune-psychoscript = { workspace = true, features = ["serde"] }
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rig-agent = { version = "0.47.2", default-features = false }
 tokio.workspace = true
+# Pictures of web pages, for the questions jobs ask about them.
+base64.workspace = true
+rune-jpeg = { workspace = true, features = ["std"] }
 qrcode = { version = "0.14", default-features = false }
 async-trait.workspace = true
 reqwest.workspace = true

@@ -1,4 +1,4 @@
-//! Shhh: a composer and drawers that grow out of the MacBook notch (`notch`), over every way
+//! Shhh: one feed that grows out of the MacBook notch (`notch`), over every way
 //! you communicate, backed by the local sync engine.
 //!
 //! `cargo run -p shhh-app` opens Shhh on your real accounts (the backend in `live`).
@@ -27,9 +27,12 @@ pub mod notch;
 pub mod ops;
 pub mod plain;
 pub mod plugins;
+pub mod prepare;
 pub mod presence;
+pub mod privacy;
 pub mod problems;
 pub mod rank;
+pub mod related;
 pub mod sample;
 pub mod sandbox;
 pub mod single;

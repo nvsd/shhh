@@ -10,6 +10,9 @@
 #![forbid(unsafe_code)]
 
 pub mod directory;
+mod drafts;
+mod held;
+mod prepared;
 mod rows;
 mod schema;
 mod triage;
@@ -345,9 +348,9 @@ impl Store {
                 "SELECT o.local_id, o.account_id, o.thread_id, t.remote_id, o.body, o.reply_to,
                         o.attempts, o.attachments
                  FROM outbox o JOIN threads t ON t.id = o.thread_id
-                 WHERE o.state = 'queued' ORDER BY o.created_at, o.local_id LIMIT ?1",
+                 WHERE o.state = 'queued' AND o.hold_until <= ?2 ORDER BY o.created_at, o.local_id LIMIT ?1",
             )?;
-            stmt.query_map(params![limit], |r| {
+            stmt.query_map(params![limit, held::now_ms()], |r| {
                 let att: String = r.get(7)?;
                 Ok(OutboxItem {
                     local_id: r.get(0)?,
@@ -541,14 +544,7 @@ impl Store {
     // ---- reading -------------------------------------------------------------------------
 
     pub fn inbox(&self, q: &InboxQuery) -> Result<Vec<ThreadSummary>> {
-        let mut sql = String::from(
-            "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
-                    t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
-                    t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
-                    EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project, t.later
-             FROM threads t WHERE 1 = 1",
-        );
+        let mut sql = format!("SELECT {SUMMARY} FROM threads t WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if q.unread_only {
             sql.push_str(" AND t.unread > 0");
@@ -597,12 +593,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
-                        t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
-                        t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
-                        EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
-                    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''), t.project, t.later
-                 FROM threads t WHERE t.id = ?1",
+                &format!("SELECT {SUMMARY} FROM threads t WHERE t.id = ?1"),
                 params![id.0],
                 summary_from_row,
             )
@@ -796,56 +787,6 @@ impl Store {
         Ok(thread.map(ThreadId))
     }
 
-    pub fn set_draft(&self, thread: &ThreadId, body: &str, ai: bool) -> Result<()> {
-        if body.is_empty() {
-            self.conn
-                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO drafts (thread_id, body, ai) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3",
-                params![thread.0, body, ai],
-            )?;
-            keep(&self.conn, &thread.0)?;
-        }
-        Ok(())
-    }
-
-    /// Saves a draft along with its serialized span-level amber provenance JSON.
-    pub fn set_draft_spans(
-        &self,
-        thread: &ThreadId,
-        body: &str,
-        ai: bool,
-        spans_json: Option<&str>,
-    ) -> Result<()> {
-        if body.is_empty() {
-            self.conn
-                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread.0])?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO drafts (thread_id, body, ai, spans) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (thread_id) DO UPDATE SET body = ?2, ai = ?3, spans = ?4",
-                params![thread.0, body, ai, spans_json],
-            )?;
-            keep(&self.conn, &thread.0)?;
-        }
-        Ok(())
-    }
-
-    /// Returns `(body, ai, spans_json)` for a thread's saved draft.
-    pub fn draft_spans(&self, thread: &ThreadId) -> Result<Option<(String, bool, Option<String>)>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT body, ai, spans FROM drafts WHERE thread_id = ?1",
-                params![thread.0],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        Ok(row)
-    }
-
     /// Stitches participants across Gmail, Discord, Google Messages, and Fi into unified `people`
     /// rows using normalized email / E.164 phone / handle matching, recording reversible entries
     /// in `person_merges`. Returns the number of newly linked participant rows.
@@ -965,18 +906,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The saved draft and whether an AI wrote it.
-    pub fn draft(&self, thread: &ThreadId) -> Result<Option<(String, bool)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT body, ai FROM drafts WHERE thread_id = ?1",
-                params![thread.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    }
-
     /// The store in the shape today's UI renders: threads with their latest messages.
     pub fn core_threads(&self, limit: u32, messages_per_thread: u32) -> Result<Vec<shhh_core::Thread>> {
         let summaries = self.inbox(&InboxQuery {
@@ -1056,6 +985,16 @@ fn remote_blob_name(remote: &str) -> String {
     format!("r-{h}")
 }
 
+/// The columns of a [`ThreadSummary`], from `threads t`.
+const SUMMARY: &str = "t.id, t.account_id, t.remote_id, t.channel, t.kind, t.title, t.subtitle,
+    t.unread, t.pinned, t.muted, t.last_activity, t.preview, t.preview_from_me,
+    t.archived, (SELECT d.body FROM drafts d WHERE d.thread_id = t.id),
+    EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.status = 'failed'),
+    COALESCE((SELECT m.sender_name FROM messages m WHERE m.thread_id = t.id AND m.from_me = 0 ORDER BY m.sent_at DESC LIMIT 1), ''),
+    t.project, t.later, t.private,
+    (SELECT p.body FROM prepared p WHERE p.thread_id = t.id AND p.message_id =
+        (SELECT m.id FROM messages m WHERE m.thread_id = t.id ORDER BY m.sent_at DESC, m.seq DESC LIMIT 1))";
+
 fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     Ok(ThreadSummary {
         id: ThreadId(r.get(0)?),
@@ -1076,6 +1015,8 @@ fn summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         failed: r.get(15)?,
         sender: r.get(16)?,
         project: r.get(17)?,
+        private: r.get(19)?,
+        prepared: r.get::<_, Option<String>>(20)?.and_then(|raw| serde_json::from_str(&raw).ok()),
     })
 }
 

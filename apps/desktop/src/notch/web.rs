@@ -1,4 +1,4 @@
-//! The browser from the notch, as the composer drives it: `/browse <address or search>` drops
+//! The browser from the notch, as the bar drives it: `/browse <address or search>` drops
 //! it out of the notch, and `/` lists its sizes (half, 80%, full screen) and closing it while
 //! it's out. ⌘L in the browser comes back here to type where to go next.
 
@@ -25,7 +25,7 @@ impl Web {
     }
 }
 
-/// What follows `/browse ` in the composer, if anything does.
+/// What follows `/browse ` in the bar, if anything does.
 pub fn typed(text: &str) -> Option<&str> {
     let rest = text.strip_prefix('/')?;
     let (word, arg) = rest.split_once(char::is_whitespace)?;
@@ -82,10 +82,9 @@ impl Notch {
                 Effect::Say(line) => self.web.state.say(&line),
                 Effect::AskAddress => {
                     if !matches!(self.island, Island::Open { .. }) {
-                        self.on(Event::Press, tx);
+                        self.on(Event::Show, tx);
                     }
-                    self.input.replace_text("/browse ");
-                    tx.focus("input", false);
+                    self.write_to(super::To::Shhh, "/browse ", tx);
                 }
             }
         }

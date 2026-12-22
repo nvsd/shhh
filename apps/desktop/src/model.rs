@@ -33,6 +33,8 @@ pub struct Convo {
     pub failed: bool,
     /// Never sent to AI.
     pub private: bool,
+    /// What an AI got ready for its newest message.
+    pub prepared: Option<shhh_core::Prepared>,
     /// A coding agent's session (Claude Code, Codex): what it is doing now.
     pub agent: Option<Activity>,
     /// The Claude Project it belongs to (`chan_…`): a thread of it, or the project's own
@@ -127,7 +129,8 @@ impl From<ThreadSummary> for Convo {
             subject,
             draft: s.draft.filter(|d| !d.trim().is_empty()),
             failed: s.failed,
-            private: false,
+            private: s.private,
+            prepared: s.prepared,
             agent,
             claude_project,
         }
@@ -822,6 +825,7 @@ impl Convo {
             draft: None,
             failed: false,
             private: false,
+            prepared: None,
             agent: None,
             claude_project: None,
         }

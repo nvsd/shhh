@@ -1,87 +1,88 @@
-//! What can be done to an item without opening it: Archive, Mark read (or unread) and Later.
-//! They show when the pointer is on its row, and in the header of its page.
-//!
-//! From the keyboard, on an empty composer: Backspace archives the highlighted item (⌘⌫ the open
-//! one), ⌘U marks it read or unread, ⌘L puts it off, and ⌘Z undoes the last one. Later asks for
-//! how long in place. Archive and Later take the item out of the feed at once, and for a few
-//! seconds the line under the composer offers to undo it.
+//! What can be done to an item besides answering it: Archive (`d`) and Later (`s`). Both take it
+//! out of the feed at once, and `u` brings it back: undo goes as far as [`UNDO_CAP`] things back.
+//! A reply just sent can be undone too, while it waits to go out ([`crate::live::HOLD`]).
 
-use rune::{Cursor, El, Icon, Key, KeyEvent, Tx, icon, oklch, row, text};
+use rune::Tx;
 use shhh_core::ThreadId;
 use shhh_store::Triage;
 
-use super::view::{I_ARCHIVE, I_CLOCK, I_CLOSE, I_READ, I_UNREAD, INK, META, hover, ink2, well};
-use super::{Agent, Entry, ItemId, Notch, Row, Source};
-use crate::live::Cmd;
+use super::item::{Item, ItemId, Kind};
+use super::{Notch, Source};
+use crate::live::{Cmd, HOLD, Reads};
 use crate::ui::time::{Later, later_choices};
 
-/// How long undo is offered, in seconds.
-const UNDO_FOR: f64 = 6.0;
+/// How long what was just done shows, in seconds.
+const SAID_FOR: f64 = 5.0;
+/// How many things can be undone.
+const UNDO_CAP: usize = 20;
 
-/// Where the feed's row actions are.
+/// What the line under the bar is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Acting {
     Idle,
-    /// Choosing how long to put `item` off; the keyboard is on the `at`th time.
-    Picking { item: ItemId, times: Vec<Later>, at: usize },
-    /// `gone` just left the feed, and undo is offered until `until` (seconds on the app clock).
-    Done { said: String, gone: Box<Gone>, until: f64 },
+    /// Choosing how long to put `item` off.
+    Picking { item: ItemId, times: Vec<Later> },
+    /// Saying what was just done, until `until` (seconds on the app clock).
+    Said { what: Box<str>, tone: Tone, until: f64 },
 }
 
-/// An item taken out of the feed, and where it was.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Gone {
-    Message { at: usize, row: Row },
-    Agent { at: usize, agent: Agent },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Done,
+    /// It couldn't be done, or takes something else.
+    Warning,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Later was pressed on an item: offer these times.
+    /// Offer these times to put `item` off; asked twice, never mind.
     Pick { item: ItemId, times: Vec<Later> },
-    /// The keyboard moved along the times.
-    Move(isize),
     /// Never mind the times.
     Cancel,
-    /// An item left the feed.
-    Left { said: String, gone: Box<Gone>, now: f64 },
-    Undo,
+    Say { what: Box<str>, tone: Tone, now: f64 },
     Tick { now: f64 },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
     WakeAfter(f64),
-    /// Put it back in the feed, as it was.
-    Restore(Box<Gone>),
 }
 
 /// The one transition function. Effects are returned for the caller to run.
 pub fn step(acting: &mut Acting, event: Event) -> Option<Effect> {
     match (std::mem::replace(acting, Acting::Idle), event) {
-        // Pressing Later again closes the times.
         (Acting::Picking { item: open, .. }, Event::Pick { item, .. }) if open == item => None,
         (_, Event::Pick { item, times }) => {
-            *acting = Acting::Picking { item, times, at: 0 };
-            None
-        }
-        (Acting::Picking { item, times, at }, Event::Move(by)) => {
-            let at = (at as isize + by).rem_euclid(times.len().max(1) as isize) as usize;
-            *acting = Acting::Picking { item, times, at };
+            *acting = Acting::Picking { item, times };
             None
         }
         (Acting::Picking { .. }, Event::Cancel) => None,
-        (_, Event::Left { said, gone, now }) => {
-            *acting = Acting::Done { said, gone, until: now + UNDO_FOR };
-            Some(Effect::WakeAfter(UNDO_FOR))
+        (_, Event::Say { what, tone, now }) => {
+            *acting = Acting::Said { what, tone, until: now + SAID_FOR };
+            Some(Effect::WakeAfter(SAID_FOR))
         }
-        (Acting::Done { gone, .. }, Event::Undo) => Some(Effect::Restore(gone)),
-        (Acting::Done { until, .. }, Event::Tick { now }) if now >= until => None,
+        (Acting::Said { until, .. }, Event::Tick { now }) if now >= until => None,
         (same, _) => {
             *acting = same;
             None
         }
     }
+}
+
+/// Something that can be undone: the item as it was, and what happened to it.
+#[derive(Clone, Debug)]
+pub struct Undo {
+    pub item: Item,
+    pub how: How,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum How {
+    /// Archived, or put off.
+    Away,
+    /// `text` was sent to `thread`; it can be taken back until `until` (seconds on the app
+    /// clock). `typed`: the person wrote it, so it comes back as a draft.
+    Sent { thread: ThreadId, text: Box<str>, typed: bool, until: f64 },
 }
 
 impl Notch {
@@ -93,44 +94,49 @@ impl Notch {
             return false;
         }
         let before = std::mem::discriminant(&self.acting);
-        match step(&mut self.acting, event) {
-            Some(Effect::WakeAfter(seconds)) => tx.wake_after(std::time::Duration::from_secs_f64(seconds)),
-            Some(Effect::Restore(gone)) => self.restore(*gone),
-            None => {}
+        if let Some(Effect::WakeAfter(seconds)) = step(&mut self.acting, event) {
+            tx.wake_after(std::time::Duration::from_secs_f64(seconds));
         }
         std::mem::discriminant(&self.acting) != before
     }
 
-    /// Take `id` out of the feed: archived, or put off until later. Its page closes with it, and
-    /// the highlight goes to the item after it. Sign-in alerts and Shhh's own conversation stay.
-    fn put_away(&mut self, id: &ItemId, to: Triage, said: String, tx: &mut Tx) {
-        let feed = self.timeline();
-        let Some(entry) = self.entry_of(id) else { return };
-        let (gone, threads) = match entry {
-            Entry::Message(at) => {
-                let row = self.inbox.remove(at);
-                let threads = vec![row.thread.clone()];
-                (Gone::Message { at, row }, threads)
-            }
-            Entry::Agent(at) => {
-                let agent = self.agents.remove(at);
-                let threads = agent.stands.iter().map(|s| s.thread.clone()).collect();
-                (Gone::Agent { at, agent }, threads)
-            }
-            Entry::Alert(_) | Entry::Shhh => return,
-        };
-        self.triage(threads.into_iter().map(|t| (t, to)).collect());
-        if self.marked.as_ref() == Some(id) {
-            let at = feed.iter().position(|e| *e == entry).unwrap_or(0);
-            let left = self.timeline();
-            self.marked = left.get(at).or(left.last()).and_then(|e| self.id_of(*e));
-        }
-        if self.pages.first().is_some_and(|p| p.id() == *id) {
-            self.pages.truncate(1);
-            self.back_out(tx);
-        }
+    pub(super) fn say(&mut self, what: impl Into<Box<str>>, tx: &mut Tx) {
         let now = tx.clock();
-        self.act(Event::Left { said, gone: Box::new(gone), now }, tx);
+        self.act(Event::Say { what: what.into(), tone: Tone::Done, now }, tx);
+    }
+
+    pub(super) fn warn(&mut self, what: &str, tx: &mut Tx) {
+        let now = tx.clock();
+        self.act(Event::Say { what: what.into(), tone: Tone::Warning, now }, tx);
+    }
+
+    fn remember(&mut self, undo: Undo) {
+        if self.undos.len() == UNDO_CAP {
+            self.undos.remove(0);
+        }
+        self.undos.push(undo);
+    }
+
+    /// Take `id` out of the feed: archived, or put off until later. Alerts, questions and Shhh's
+    /// own conversation stay.
+    fn put_away(&mut self, id: &ItemId, to: Triage, said: String, tx: &mut Tx) {
+        let Some(at) = self.items.iter().position(|it| it.id == *id && it.leaves()) else { return };
+        let row = self.marked_at(&self.timeline());
+        let selected = self.marked.as_ref() == Some(id);
+        let item = self.items.remove(at);
+        self.triage(item.stands.iter().map(|s| (s.thread.clone(), to)).collect());
+        if selected {
+            // What needs the person comes one after another; anything else goes row by row.
+            let feed = self.timeline();
+            let next = if item.needs {
+                self.next_needing(row.map(|r| r.wrapping_sub(1)).filter(|r| *r < feed.len()))
+            } else {
+                row.and_then(|r| feed.get(r).or(feed.last())).and_then(|e| self.item_at(*e)).map(|it| it.id.clone())
+            };
+            self.select(next, Reads::Dwelling, tx);
+        }
+        self.remember(Undo { item, how: How::Away });
+        self.say(said, tx);
     }
 
     fn triage(&self, threads: Vec<(ThreadId, Triage)>) {
@@ -139,253 +145,106 @@ impl Notch {
         }
     }
 
-    /// Undo: the item is back in its place, and every conversation it stands for is exactly as
-    /// it was.
-    fn restore(&mut self, gone: Gone) {
-        let id = match gone {
-            Gone::Message { at, row } => {
-                self.triage(vec![(row.thread.clone(), row.triage)]);
-                let id = ItemId::Thread(row.thread.clone());
-                // A snapshot, or a new message, may have brought it back already.
-                if self.entry_of(&id).is_none() {
-                    self.inbox.insert(at.min(self.inbox.len()), row);
-                }
-                id
-            }
-            Gone::Agent { at, agent } => {
-                self.triage(agent.stands.iter().map(|s| (s.thread.clone(), s.triage)).collect());
-                let id = agent.id();
-                if self.entry_of(&id).is_none() {
-                    self.agents.insert(at.min(self.agents.len()), agent);
-                }
-                id
-            }
+    pub(super) fn archive(&mut self, tx: &mut Tx) {
+        let Some(id) = self.leaving() else { return };
+        self.put_away(&id, Triage::Archived, "Archived".into(), tx);
+    }
+
+    /// The item on screen, when it can leave the feed. A project's thread leaves with its project.
+    pub(super) fn leaving(&self) -> Option<ItemId> {
+        let [page] = self.pages.as_slice() else { return None };
+        self.item(&page.id).filter(|it| it.leaves()).map(|it| it.id.clone())
+    }
+
+    /// Put the item on screen off until this evening, or until tomorrow once that has come.
+    pub(super) fn later(&mut self, tx: &mut Tx) {
+        let Some(id) = self.leaving() else { return };
+        let times = later_choices(shhh_core::now_unix());
+        // An hour is always first; the next one is the usual answer.
+        if let Some(&time) = times.get(1).or(times.first()) {
+            self.put_off(&id, time, tx);
+        }
+    }
+
+    pub(super) fn put_off(&mut self, id: &ItemId, time: Later, tx: &mut Tx) {
+        self.act(Event::Cancel, tx);
+        self.put_away(id, Triage::Later { until: time.until }, format!("Later: {}", time.label.to_lowercase()), tx);
+    }
+
+    /// Offer every time to put the item on screen off until.
+    pub(super) fn ask_later(&mut self, tx: &mut Tx) {
+        if let Some(item) = self.leaving() {
+            self.act(Event::Pick { item, times: later_choices(shhh_core::now_unix()) }, tx);
+        }
+    }
+
+    /// Send `text` to a conversation. It waits a few seconds first, so undo can take it back.
+    pub(super) fn reply(&mut self, thread: ThreadId, text: String, typed: bool, tx: &mut Tx) {
+        let until = tx.clock() + HOLD.as_secs_f64();
+        if let Some(item) = self.sent(&thread, &text, tx) {
+            self.remember(Undo { item, how: How::Sent { thread: thread.clone(), text: text.as_str().into(), typed, until } });
+        }
+        if let Source::Live(feed) = &mut self.source {
+            feed.send(&super::To::Person { name: String::new(), thread }, text);
+        }
+    }
+
+    /// Show `text` as sent. What needed the person no longer does, and the next thing that does
+    /// takes its place. Returns the item as it was.
+    pub(super) fn sent(&mut self, thread: &ThreadId, text: &str, tx: &mut Tx) -> Option<Item> {
+        self.keep_draft(thread, String::new());
+        self.page_said(thread, text);
+        let who = self.pages.iter().find(|p| p.thread.as_ref() == Some(thread)).map(|p| p.who.clone());
+        let Some(it) = self.items.iter_mut().find(|it| it.thread.as_ref() == Some(thread)) else {
+            self.say(who.map_or_else(|| "Sent".into(), |who| format!("Sent to {who}")), tx);
+            return None;
         };
-        self.marked = Some(id);
-    }
-
-    pub(super) fn archive(&mut self, id: &ItemId, tx: &mut Tx) {
-        self.put_away(id, Triage::Archived, "Archived".into(), tx);
-    }
-
-    fn put_off(&mut self, id: &ItemId, time: Later, tx: &mut Tx) {
-        self.put_away(id, Triage::Later { until: time.until }, format!("Later: {}", time.label), tx);
-    }
-
-    /// Offer the times to put `id` off until, in place of its actions.
-    fn ask_later(&mut self, id: &ItemId, tx: &mut Tx) {
-        if matches!(self.entry_of(id), Some(Entry::Message(_) | Entry::Agent(_))) {
-            self.act(Event::Pick { item: id.clone(), times: later_choices(shhh_core::now_unix()) }, tx);
+        let was = it.clone();
+        it.needs = false;
+        it.prepared = None;
+        it.line = format!("You: {text}");
+        if was.needs && self.marked.as_ref() == Some(&was.id) {
+            self.go_next(tx);
         }
+        let verb = if matches!(was.kind, Kind::Session { .. }) { "Answered" } else { "Sent to" };
+        self.say(format!("{verb} {}", was.who), tx);
+        Some(was)
     }
 
-    /// Return with the times showing and nothing typed: put it off until the one the keyboard is
-    /// on. Returns whether it did.
-    pub(super) fn pick_later(&mut self, tx: &mut Tx) -> bool {
-        if self.typing() {
-            return false;
-        }
-        let Acting::Picking { item, times, at } = &self.acting else { return false };
-        let Some(&time) = times.get(*at) else { return false };
-        let item = item.clone();
-        self.put_off(&item, time, tx);
-        true
-    }
-
-    /// Mark `id` read, or unread again if it was read. It stays in the feed either way.
-    fn toggle_read(&mut self, id: &ItemId) {
-        let (read, threads) = match self.entry_of(id) {
-            Some(Entry::Message(i)) => {
-                let r = &mut self.inbox[i];
-                r.unread = !r.unread;
-                (!r.unread, vec![r.thread.clone()])
+    /// Undo the last thing done: the item is back as it was, and selected.
+    pub(super) fn undo(&mut self, tx: &mut Tx) {
+        let Some(Undo { item, how }) = self.undos.pop() else { return };
+        let id = item.id.clone();
+        match how {
+            How::Away => self.triage(item.stands.iter().map(|s| (s.thread.clone(), s.triage)).collect()),
+            How::Sent { until, .. } if tx.clock() >= until => {
+                let who = item.who;
+                return self.warn(&format!("Already sent to {who}"), tx);
             }
-            Some(Entry::Agent(i)) => {
-                let a = &mut self.agents[i];
-                let read = a.unread();
-                // Unread again: the conversation it opens on, or its newest thread.
-                let threads = if read { a.stands.iter_mut().filter(|s| s.unread).collect() } else { a.stands.iter_mut().take(1).collect::<Vec<_>>() };
-                let changed = threads
-                    .into_iter()
-                    .map(|s| {
-                        s.unread = !read;
-                        s.thread.clone()
-                    })
-                    .collect();
-                (read, changed)
-            }
-            _ => return,
-        };
-        if let Source::Live(feed) = &self.source {
-            for t in threads {
-                feed.cmd(if read { Cmd::Read(t) } else { Cmd::Unread(t) });
-            }
-        }
-    }
-
-    /// The keys that act on an item. Returns whether it took this one.
-    pub(super) fn act_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !self.input.text.is_empty() {
-            return false;
-        }
-        if matches!(self.acting, Acting::Picking { .. }) {
-            let event = match ev.key {
-                Key::Right | Key::Tab => Event::Move(1),
-                Key::Left => Event::Move(-1),
-                Key::Escape => Event::Cancel,
-                // Typing goes to the composer, and the times get out of its way.
-                Key::Text(_) => {
-                    self.act(Event::Cancel, tx);
-                    return false;
+            How::Sent { thread, text, typed, .. } => {
+                if typed {
+                    self.keep_draft(&thread, text.into());
                 }
-                _ => return false,
-            };
-            self.act(event, tx);
-            return true;
-        }
-        let Some(id) = self.current() else { return self.undo_key(ev, tx) };
-        match &ev.key {
-            Key::Backspace if self.on_feed() || (self.pages.len() == 1 && ev.mods.cmd) => {
-                // Holding it to clear the composer must not run on into the feed.
-                if !tx.key_repeat() {
-                    self.archive(&id, tx);
+                if let Source::Live(feed) = &self.source {
+                    feed.cmd(Cmd::Recall(thread.clone()));
+                    // Answering marked it read, and being unread is why it needed the person.
+                    if item.needs && item.prepared.is_none() {
+                        feed.cmd(Cmd::Unread(thread));
+                    }
                 }
-                true
             }
-            Key::Command('[') if !self.pages.is_empty() => {
-                self.back_out(tx);
-                true
-            }
-            Key::Command('l') => {
-                self.ask_later(&id, tx);
-                true
-            }
-            Key::Command('u') => {
-                self.toggle_read(&id);
-                true
-            }
-            _ => self.undo_key(ev, tx),
         }
-    }
-
-    fn undo_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let undo = ev.key == Key::Command('z') && !ev.mods.shift && matches!(self.acting, Acting::Done { .. });
-        if undo {
-            self.act(Event::Undo, tx);
+        // A snapshot, or a new message, may have brought it back already.
+        match self.items.iter_mut().find(|it| it.id == id) {
+            Some(it) => *it = item,
+            None => self.items.push(item),
         }
-        undo
+        self.select(Some(id), Reads::Now, tx);
+        self.say("Undone", tx);
     }
 
-    /// Whether `id`'s row or page shows the times for Later.
-    pub(super) fn picking(&self, id: &ItemId) -> bool {
-        matches!(&self.acting, Acting::Picking { item, .. } if item == id)
+    /// Whether `u` would do anything.
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undos.is_empty()
     }
-}
-
-// ── View ────────────────────────────────────────────────────────────────────────────────────
-
-/// A round button with an icon, named by its tooltip.
-pub(super) fn button(key: String, label: &'static str, mark: &'static Icon, on: bool) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .help(label)
-        .size(28.0, 28.0)
-        .radius(14.0)
-        .center()
-        .cursor(Cursor::Pointer)
-        .fill(if on { over() } else { rune::Color::TRANSPARENT })
-        .hover_fill(over())
-        .child(icon(mark, 16.0).color(ink2()))
-}
-
-/// A button's fill on a row that is lit itself.
-fn over() -> rune::Color {
-    oklch(0.36, 0.0, 0.0)
-}
-
-/// The actions for `id`, or the times to put it off until while they are asked for.
-pub(super) fn strip(s: &Notch, id: &ItemId) -> El {
-    let strip = row().key("actions").gap(2.0).center_y();
-    if let Acting::Picking { item, times, at } = &s.acting
-        && item == id
-    {
-        let strip = times.iter().enumerate().fold(strip, |strip, (i, time)| {
-            let (id, time) = (id.clone(), *time);
-            strip.child(
-                row()
-                    .key(format!("later-{i}"))
-                    .role("button")
-                    .label(format!("Put off: {}", time.label))
-                    .h(28.0)
-                    .px(10.0)
-                    .radius(14.0)
-                    .center()
-                    .cursor(Cursor::Pointer)
-                    .fill(if i == *at { over() } else { rune::Color::TRANSPARENT })
-                    .hover_fill(over())
-                    .child(text(time.label).font(META).color(INK))
-                    .on_press(move |s: &mut Notch, tx: &mut Tx| {
-                        s.put_off(&id, time, tx);
-                        tx.focus("input", false);
-                    }),
-            )
-        });
-        return strip.child(button("later-cancel".into(), "Cancel", &I_CLOSE, false).on_press(|s: &mut Notch, tx: &mut Tx| {
-            s.act(Event::Cancel, tx);
-            tx.focus("input", false);
-        }));
-    }
-    let unread = match s.entry_of(id) {
-        Some(Entry::Message(i)) => s.inbox[i].unread,
-        Some(Entry::Agent(i)) => s.agents[i].unread(),
-        _ => return strip,
-    };
-    let (read, mark) = if unread { ("Mark read", &I_READ) } else { ("Mark unread", &I_UNREAD) };
-    let (a, b, c) = (id.clone(), id.clone(), id.clone());
-    strip
-        .child(button("act-read".into(), read, mark, false).on_press(move |s: &mut Notch, tx: &mut Tx| {
-            s.toggle_read(&a);
-            tx.focus("input", false);
-        }))
-        .child(button("act-later".into(), "Later", &I_CLOCK, false).on_press(move |s: &mut Notch, tx: &mut Tx| {
-            s.ask_later(&b, tx);
-            tx.focus("input", false);
-        }))
-        .child(button("act-archive".into(), "Archive", &I_ARCHIVE, false).on_press(move |s: &mut Notch, tx: &mut Tx| {
-            s.archive(&c, tx);
-            tx.focus("input", false);
-        }))
-}
-
-/// "Archived · Undo", while undo is offered.
-pub(super) fn undo(s: &Notch, height: f32) -> Option<El> {
-    let Acting::Done { said, .. } = &s.acting else { return None };
-    Some(
-        row()
-            .key("undo")
-            .pl(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(text(said.clone()).font(META).color(ink2()))
-            .child(
-                row()
-                    .key("undo-button")
-                    .role("button")
-                    .label("Undo")
-                    .h(height)
-                    .px(10.0)
-                    .radius(height / 2.0)
-                    .center()
-                    .cursor(Cursor::Pointer)
-                    .fill(well())
-                    .hover_fill(hover())
-                    .child(text("Undo").font(META).color(INK))
-                    .on_press(|s: &mut Notch, tx: &mut Tx| {
-                        s.act(Event::Undo, tx);
-                        tx.focus("input", false);
-                    }),
-            ),
-    )
 }

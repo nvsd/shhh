@@ -1,12 +1,12 @@
 //! Voice in the island. The mic dictates through [Hex](https://github.com/anomalyco/hex): press
-//! it, talk, press again, and the words land in the composer. `/talk` holds a conversation
-//! through Gemini Live Duplex 1 (or Gemini 4 Live; [`crate::talk`]), also started by the round
-//! button when nothing is typed: Shhh answers out loud and both sides are written into the Shhh drawer.
+//! it, talk, press again, and the words land in the bar. `v` (or `/talk`) holds a conversation
+//! through Gemini Live Duplex 1 (or Gemini 4 Live; [`crate::talk`]), and
+//! Shhh answers out loud. The bar shows what's being said, and both sides stay in Shhh's own item.
 //! The live model only coordinates: its one tool hands work to Claude ([`crate::harness`]),
 //! which uses the app's own tools (inbox, read, search, send) and reports back.
 //!
 //! [`shhh_voice::Voice`] runs both. This file turns the island's effects into its calls, and
-//! what it reports into the composer, the drawer and tool runs.
+//! what it reports into the bar, Shhh's conversation and tool runs.
 
 use std::sync::{Arc, Mutex};
 
@@ -25,9 +25,9 @@ use crate::talk::VoiceAuth;
 /// ([`crate::harness`]).
 const PERSONA: &str = "You are Shhh, a voice assistant living in the notch of the user's Mac. \
 You do quick tasks yourself, at once, with Shhh's tools. For the app itself: look (what's on \
-screen and waiting), show and hide (the panel: its feed of everything that came in, or the chat), \
-open_item, set_voice_model, set_answerer, set_folder (where coding agents work), hold, write \
-(into the composer), stop_work and hang_up. For the user's messages on every account: people, \
+screen, what needs the user and what is ready to send for it), show and hide (the panel), \
+open_item, answer_item (send what's ready for an item, or the user's own words), set_voice_model, set_answerer, set_folder (where coding agents work), hold, write \
+(into the bar), stop_work and hang_up. For the user's messages on every account: people, \
 search, inbox, read_thread, send_message and status. Everything else Shhh has (each network's \
 own message tools such as reactions, drafts, archive and new conversations, Google Home, Shhh \
 Browser, AI chats and the user's plugins) is in find_tools by category; run one with use_tool. \
@@ -38,7 +38,7 @@ that take many steps, such as research or working through a website at length; s
 that you're on it, then tell the user what it found. Workers have every tool Shhh has and \
 coding agents can do anything on the Mac. Never tell the user you can't do something before \
 checking find_tools or trying a worker. Worker tasks run as long as they need and keep going \
-if the call ends; their answers then land in the Chat drawer, and stop_work stops them. For \
+if the call ends; their answers then land in Shhh's own item, and stop_work stops them. For \
 coding, the work happens in a project folder: if look shows the coding folder is the home \
 folder and the user didn't name a project, ask which one (such as ~/Projects/shhh) and pass it \
 as folder. Answer briefly and conversationally, never with lists or markdown. Before a message \
@@ -56,7 +56,7 @@ enum Line {
     Idle,
     /// `/talk` was asked for; waiting for the credential and model from the keychain.
     Fetching,
-    /// Connected or connecting. `open` is whose line in the drawer the next words join (`true`:
+    /// Connected or connecting. `open` is whose line in the conversation the next words join (`true`:
     /// the user's), since both sides arrive a few words at a time. `runs` are the tool calls
     /// the backend is still working on; they keep going if the conversation ends first.
     Live { open: Option<bool>, runs: Vec<String> },
@@ -71,7 +71,7 @@ pub struct Talk {
     /// The overlay's waker, once it has one: the engines call it when they have news.
     waker: Arc<Mutex<Option<Waker>>>,
     /// Tool calls still running after their conversation ended: their answers go to the Chat
-    /// drawer, and stop_work in a later conversation stops them.
+    /// item, and stop_work in a later conversation stops them.
     background: Vec<String>,
 }
 
@@ -116,7 +116,7 @@ impl Notch {
         self.absorb(out, tx);
     }
 
-    /// Stop dictating and keep the words; they arrive in the composer a moment later.
+    /// Stop dictating and keep the words; they arrive in the bar a moment later.
     pub(super) fn transcribe(&mut self, tx: &mut Tx) {
         if matches!(self.source, Source::Demo { .. }) {
             self.input.replace_text(super::demo::HEARD);
@@ -190,7 +190,7 @@ impl Notch {
     /// A tool the model called finished.
     pub(super) fn voice_tool(&mut self, id: &str, answer: Value) {
         if let Some(i) = self.talk.background.iter().position(|r| r == id) {
-            // Its conversation is over: the answer goes to the Chat drawer instead.
+            // Its conversation is over: the answer goes to Shhh's own item instead.
             self.talk.background.swap_remove(i);
             let said = answer["answer"].as_str().or(answer["error"].as_str()).map_or_else(|| answer.to_string(), str::to_owned);
             self.note(false, said);
@@ -203,7 +203,7 @@ impl Notch {
     }
 
     /// The conversation is over. What the backend is still doing for it keeps going, and
-    /// reports to the Chat drawer when it's done.
+    /// reports to Shhh's own item when it's done.
     fn end_line(&mut self) {
         if let Line::Live { runs, .. } = std::mem::replace(&mut self.talk.line, Line::Idle) {
             self.talk.background.extend(runs);
@@ -267,13 +267,17 @@ impl Notch {
                         "" => words,
                         before => format!("{before} {words}"),
                     };
+                    // The bar was closed while Hex wrote it down: to Shhh, then.
+                    if self.writing_to().is_none() {
+                        self.write_to(super::To::Shhh, "", tx);
+                    }
                     self.input.replace_text(&text);
-                    tx.focus("input", false);
+                    self.focus(tx);
                 }
                 Output::Transcript { user, text } => self.transcript(user, &text),
                 Output::Run { call_id, call, args } => self.run_call(call_id, call, args, tx),
                 Output::CancelRuns(ids) => self.cancel_runs(ids),
-                // The notch shows it, and it stays in the Chat drawer.
+                // The notch shows it, and it stays in Shhh's own item.
                 Output::Error(why) => {
                     tracing::warn!(%why, "voice stopped");
                     crate::problems::report(why);
@@ -288,8 +292,16 @@ impl Notch {
         let joins = *open == Some(user);
         *open = Some(user);
         match self.chat.last_mut() {
-            Some(last) if joins => last.text.push_str(text),
+            Some(super::Said { body: super::Body::Words(words), .. }) if joins => words.push_str(text),
             _ => self.note(user, text.trim_start().to_owned()),
+        }
+    }
+
+    /// What was said last in the conversation going on, and whether the person said it.
+    pub(super) fn heard(&self) -> (bool, String) {
+        match (&self.talk.line, self.chat.last()) {
+            (Line::Live { open: Some(_), .. }, Some(last)) => (last.mine, last.words().into_owned()),
+            _ => (false, String::new()),
         }
     }
 

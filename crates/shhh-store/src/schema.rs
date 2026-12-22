@@ -166,4 +166,14 @@ ALTER TABLE threads ADD COLUMN project TEXT;
     r#"
 ALTER TABLE threads ADD COLUMN later INTEGER NOT NULL DEFAULT 0;
 "#,
+    // 8: replies got ready for the newest message, threads no AI may read, and sends held for undo.
+    r#"
+CREATE TABLE prepared (
+    thread_id   TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    message_id  TEXT NOT NULL,
+    body        TEXT NOT NULL
+);
+ALTER TABLE threads ADD COLUMN private INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN hold_until INTEGER NOT NULL DEFAULT 0;
+"#,
 ];

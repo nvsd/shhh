@@ -4,7 +4,7 @@
 //! the person can read ("Couldn't start talking: no Gemini key"). Errors logged with
 //! `tracing::error!` from Shhh's own crates, and panics, are reported too, by the [`Catch`]
 //! layer [`crate::logs::init`] installs. The notch drains them with [`drain`] and drops down
-//! with a red notice; the lines stay in its Chat drawer.
+//! with a red notice; the lines stay in Shhh's own item.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};

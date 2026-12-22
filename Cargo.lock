@@ -5048,12 +5048,14 @@ name = "shhh-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "qrcode",
  "reqwest 0.12.28",
  "rig-agent",
  "rig-core",
  "rune",
+ "rune-jpeg",
  "rune-kit-core",
  "rune-notify",
  "rune-psychoscript",

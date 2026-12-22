@@ -27,6 +27,35 @@ pub struct Choices {
     /// The folder coding agents work in; `None` is the home folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Box<str>>,
+    /// The shortcut that opens Shhh from any app, such as `Alt+Space`; `None` is
+    /// [`SHORTCUT`]. Read at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<Box<str>>,
+}
+
+/// Opens Shhh from any app, unless another was picked.
+pub const SHORTCUT: &str = "Alt+Space";
+
+/// The shortcut that opens Shhh.
+pub fn shortcut() -> Box<str> {
+    load().shortcut.unwrap_or_else(|| SHORTCUT.into())
+}
+
+/// The shortcut the way a Mac writes it: `⌥ space`.
+pub fn shortcut_keys() -> String {
+    let shortcut = shortcut();
+    let keys: Vec<&str> = shortcut
+        .split('+')
+        .map(|key| match key.trim() {
+            k if k.eq_ignore_ascii_case("alt") || k.eq_ignore_ascii_case("option") => "⌥",
+            k if k.eq_ignore_ascii_case("cmd") || k.eq_ignore_ascii_case("mod") || k.eq_ignore_ascii_case("super") => "⌘",
+            k if k.eq_ignore_ascii_case("ctrl") || k.eq_ignore_ascii_case("control") => "⌃",
+            k if k.eq_ignore_ascii_case("shift") => "⇧",
+            k if k.eq_ignore_ascii_case("space") => "space",
+            k => k,
+        })
+        .collect();
+    keys.join(" ")
 }
 
 fn path() -> PathBuf {

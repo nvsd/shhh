@@ -1,6 +1,6 @@
 //! The island's state machine: its shapes, what moves it, and the one transition function.
 
-/// How long the pointer may be gone before an open island with nothing typed folds away.
+/// How long the pointer may be gone before an island it opened folds away.
 const LEAVE_GRACE: f64 = 0.5;
 /// How long a new message shows before the island folds back into the notch.
 const ARRIVAL_SHOW: f64 = 4.0;
@@ -9,29 +9,20 @@ const PROBLEM_SHOW: f64 = 6.0;
 /// How long the wings stay out on a hover before folding on their own.
 const PEEK_SHOW: f64 = 6.0;
 
-// ── State machine ───────────────────────────────────────────────────────────────────────────
-
-/// What the open island shows under the composer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drawer {
-    /// Everything that came in, one timeline: messages, agents, sign-in alerts and Shhh's own
-    /// conversation, newest first.
-    Feed,
-    /// Your conversation with Shhh, opened from its row in the feed. Back returns to the feed.
-    Chat,
-}
-
-/// Where the pointer is, while the island is open.
+/// What keeps the open island open.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pointer {
-    Inside,
-    /// Gone since `at` (seconds on the app clock).
-    Gone { at: f64 },
+pub enum Held {
+    /// The pointer opened it and is inside: it folds soon after the pointer leaves.
+    Pointer,
+    /// The pointer opened it and has been gone since `at` (seconds on the app clock).
+    Leaving { at: f64 },
+    /// The keyboard is in use: it stays, wherever the pointer is, until it's told to fold.
+    Keyboard,
 }
 
 /// Whether a spoken conversation goes on while the island is open. Using the app never ends
-/// it: folding goes back to the pill instead of the notch, and only hanging up (the round
-/// button, `/talk`, or the voice model's own hang_up) stops it.
+/// it: folding goes back to the pill instead of the notch, and only hanging up (`v`, `/talk`,
+/// or the voice model's own hang_up) stops it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnCall {
     No,
@@ -48,9 +39,9 @@ pub enum Island {
     /// Wings beside the camera since `at`: what is waiting, at a glance. They fold on their
     /// own after a while, in case the pointer left without the island hearing (a Space switch).
     Peek { at: f64 },
-    /// The composer under the camera, with a drawer below it when one is chosen. `call` says
-    /// whether a spoken conversation goes on behind it (the voice model opened it).
-    Open { drawer: Option<Drawer>, pointer: Pointer, call: OnCall },
+    /// The feed on the left, the selected item on the right. `call` says whether a spoken
+    /// conversation goes on.
+    Open { held: Held, call: OnCall },
     /// A pill around the camera with a live waveform: Shhh is taking down what you say.
     Listening,
     /// The pill, quiet and grey: a conversation is connecting and can't hear you yet.
@@ -59,8 +50,19 @@ pub enum Island {
     Talking,
     /// Dropped down to show the newest message, since `at` (seconds on the app clock).
     Arrival { at: f64 },
-    /// Dropped down in red since `at`: something isn't working ([`Notch::problem`]).
+    /// Dropped down in red since `at`: something isn't working ([`super::Notch::problem`]).
     Problem { at: f64 },
+}
+
+/// Which item the island opens on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Land {
+    /// The first one that needs the person, or none.
+    First,
+    /// The message that just arrived.
+    Newest,
+    /// Shhh's own conversation.
+    Shhh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,9 +70,12 @@ pub enum Event {
     Enter { now: f64 },
     Leave { now: f64 },
     Press,
-    Escape,
+    /// The shortcut that opens Shhh from anywhere, and folds it again.
+    Summon,
+    /// A key was pressed in the open island.
+    Key,
     Mic,
-    /// `/talk`: start a conversation.
+    /// `v` or `/talk`: start a conversation, or hang up the one going on.
     Talk,
     /// The conversation connected: it hears you now.
     VoiceReady,
@@ -78,26 +83,32 @@ pub enum Event {
     VoiceEnded,
     /// The person (or the voice model) ended the conversation.
     Hangup,
-    /// The voice model opened a drawer while talking.
-    Show(Drawer),
-    /// The voice model put the island away: back to the talking pill, or into the notch.
+    /// Dictating was dismissed.
+    Escape,
+    /// Something needs the open island: a sign-in, or the voice model showing an item.
+    Show,
+    /// Put the island away: into the talking pill on a call, else into the notch.
     Fold,
-    Sent,
     /// A message arrived at `now` and nothing is holding it back.
     Arrive { now: f64 },
     /// Something stopped working at `now` ([`crate::problems`]).
     Fail { now: f64 },
-    /// A timer came due. `typing` says whether the composer holds text.
-    Tick { now: f64, typing: bool },
+    /// A timer came due. `busy` says whether folding now would lose the person's place.
+    Tick { now: f64, busy: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
-    FocusInput,
+    /// Select this item.
+    Select(Land),
+    /// Put the keyboard where it belongs.
+    TakeKeys,
+    /// The island folded: hand the keyboard back to the app the person was in.
+    GiveKeysBack,
     WakeAfter(f64),
     /// Start dictating.
     Listen,
-    /// Listening ended: put what was heard in the composer.
+    /// Listening ended: put what was heard in the bar.
     Transcribe,
     /// Listening was dismissed: throw the words away.
     CancelListen,
@@ -105,13 +116,6 @@ pub enum Effect {
     Converse,
     /// End the conversation.
     Hangup,
-    /// The arrival was clicked: reply to it.
-    OpenNewest,
-}
-
-/// The open island with nothing on call, the pointer inside.
-fn open(drawer: Drawer) -> Island {
-    Island::Open { drawer: Some(drawer), pointer: Pointer::Inside, call: OnCall::No }
 }
 
 /// The one transition function. Effects are returned for the caller to run.
@@ -125,102 +129,95 @@ pub fn step(island: &mut Island, event: Event) -> Vec<Effect> {
         }
         (Peek { .. }, Event::Leave { .. }) => Rest,
         (Peek { at }, Event::Tick { now, .. }) if now - at >= PEEK_SHOW => Rest,
-        (Rest | Peek { .. }, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            open(Drawer::Feed)
+
+        // Opening: a press is the pointer's, the shortcut the keyboard's.
+        (Rest | Peek { .. }, Event::Press) => open(Held::Pointer, OnCall::No, Land::First, &mut fx),
+        (Rest | Peek { .. }, Event::Summon) => open(Held::Keyboard, OnCall::No, Land::First, &mut fx),
+        (Arrival { .. }, Event::Press) => open(Held::Pointer, OnCall::No, Land::Newest, &mut fx),
+        (Arrival { .. }, Event::Summon) => open(Held::Keyboard, OnCall::No, Land::Newest, &mut fx),
+        (Problem { .. }, Event::Press) => open(Held::Pointer, OnCall::No, Land::Shhh, &mut fx),
+        (Problem { .. }, Event::Summon) => open(Held::Keyboard, OnCall::No, Land::Shhh, &mut fx),
+        (Rest | Peek { .. } | Arrival { .. } | Problem { .. }, Event::Show) => open(Held::Keyboard, OnCall::No, Land::First, &mut fx),
+        // Pressing the pill opens the app around the call; it goes on.
+        (Connecting, Event::Press | Event::Show) => open(Held::Pointer, OnCall::Connecting, Land::First, &mut fx),
+        (Talking, Event::Press | Event::Show) => open(Held::Pointer, OnCall::Yes, Land::First, &mut fx),
+        (Connecting, Event::Summon) => open(Held::Keyboard, OnCall::Connecting, Land::First, &mut fx),
+        (Talking, Event::Summon) => open(Held::Keyboard, OnCall::Yes, Land::First, &mut fx),
+
+        // Open: what holds it.
+        (Open { call, .. }, Event::Key) => Open { held: Held::Keyboard, call },
+        (Open { held: Held::Leaving { .. }, call }, Event::Enter { .. }) => Open { held: Held::Pointer, call },
+        (Open { held: Held::Pointer, call }, Event::Leave { now }) => {
+            fx.push(Effect::WakeAfter(LEAVE_GRACE));
+            Open { held: Held::Leaving { at: now }, call }
         }
-        // On a call, the round button hangs up; dictating waits until the call is over.
-        (Open { drawer, pointer, call: OnCall::Connecting | OnCall::Yes }, Event::Talk | Event::Hangup) => {
+        (Open { held: Held::Leaving { at }, call }, Event::Tick { now, busy: false }) if now - at >= LEAVE_GRACE => fold(call, &mut fx),
+        (Open { call, .. }, Event::Fold | Event::Summon) => fold(call, &mut fx),
+
+        // Talking happens in the open island too. Dictating waits until the call is over.
+        (Open { held, call: OnCall::Connecting | OnCall::Yes }, Event::Talk | Event::Hangup) => {
             fx.push(Effect::Hangup);
-            fx.push(Effect::FocusInput);
-            Open { drawer: drawer.or(Some(Drawer::Chat)), pointer, call: OnCall::No }
+            Open { held, call: OnCall::No }
         }
+        (Open { held, call: OnCall::No }, Event::Talk) => {
+            fx.push(Effect::Converse);
+            Open { held, call: OnCall::Connecting }
+        }
+        (Open { held, call: OnCall::Connecting }, Event::VoiceReady) => Open { held, call: OnCall::Yes },
+        (Open { held, call: OnCall::Connecting | OnCall::Yes }, Event::VoiceEnded) => Open { held, call: OnCall::No },
         (Open { call: OnCall::Connecting | OnCall::Yes, .. }, Event::Mic) => *island,
         (Rest | Peek { .. } | Arrival { .. } | Problem { .. } | Open { .. }, Event::Mic) => {
             fx.push(Effect::Listen);
             Listening
         }
-        (Rest | Peek { .. } | Arrival { .. } | Problem { .. } | Open { .. }, Event::Talk) => {
+        (Rest | Peek { .. } | Arrival { .. } | Problem { .. }, Event::Talk) => {
             fx.push(Effect::Converse);
             Connecting
         }
         (Connecting, Event::VoiceReady) => Talking,
+        (Connecting | Talking, Event::Talk | Event::Hangup) => {
+            fx.push(Effect::Hangup);
+            Rest
+        }
+        // Why it ended drops down as a problem.
+        (Listening | Connecting | Talking, Event::VoiceEnded) => Rest,
+        (Listening, Event::Mic | Event::Press | Event::Summon) => {
+            fx.push(Effect::Transcribe);
+            fx.push(Effect::TakeKeys);
+            Open { held: Held::Keyboard, call: OnCall::No }
+        }
+        (Listening, Event::Escape) => {
+            fx.push(Effect::CancelListen);
+            fx.push(Effect::TakeKeys);
+            Open { held: Held::Keyboard, call: OnCall::No }
+        }
+
+        // Dropping down for a moment.
         (Rest | Peek { .. } | Arrival { .. }, Event::Arrive { now }) => {
             fx.push(Effect::WakeAfter(ARRIVAL_SHOW));
             Arrival { at: now }
         }
-        (Arrival { .. }, Event::Press) => {
-            fx.push(Effect::OpenNewest);
-            fx.push(Effect::FocusInput);
-            open(Drawer::Feed)
-        }
         (Arrival { at }, Event::Tick { now, .. }) if now - at >= ARRIVAL_SHOW => Rest,
-        (Arrival { .. }, Event::Escape) => Rest,
         (Rest | Peek { .. } | Arrival { .. } | Problem { .. }, Event::Fail { now }) => {
             fx.push(Effect::WakeAfter(PROBLEM_SHOW));
             Problem { at: now }
         }
-        (Problem { .. }, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            open(Drawer::Chat)
-        }
         (Problem { at }, Event::Tick { now, .. }) if now - at >= PROBLEM_SHOW => Rest,
-        (Problem { .. }, Event::Escape) => Rest,
-        (Open { drawer, call, .. }, Event::Enter { .. }) => Open { drawer, pointer: Pointer::Inside, call },
-        (Open { drawer, call, .. }, Event::Leave { now }) => {
-            fx.push(Effect::WakeAfter(LEAVE_GRACE));
-            Open { drawer, pointer: Pointer::Gone { at: now }, call }
-        }
-        (Open { pointer: Pointer::Gone { at }, call, .. }, Event::Tick { now, typing: false }) if now - at >= LEAVE_GRACE => {
-            folded(call)
-        }
-        // Escape backs out a level at a time: Shhh's conversation to the feed, the feed to
-        // the bare composer, then the island folds.
-        (Open { drawer: Some(Drawer::Chat), pointer, call }, Event::Escape) => Open { drawer: Some(Drawer::Feed), pointer, call },
-        (Open { drawer: Some(Drawer::Feed), pointer, call }, Event::Escape) => Open { drawer: None, pointer, call },
-        (Open { drawer: None, call, .. }, Event::Escape) => folded(call),
-        (Open { pointer, call, .. }, Event::Sent) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer, call }
-        }
-        (Open { pointer, call, .. }, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer, call },
-        (Talking, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer: Pointer::Inside, call: OnCall::Yes },
-        (Connecting, Event::Show(drawer)) => Open { drawer: Some(drawer), pointer: Pointer::Inside, call: OnCall::Connecting },
-        (Open { drawer, pointer, call: OnCall::Connecting }, Event::VoiceReady) => Open { drawer, pointer, call: OnCall::Yes },
-        (Open { call, .. }, Event::Fold) => folded(call),
-        (Open { drawer, pointer, call: OnCall::Connecting | OnCall::Yes }, Event::VoiceEnded) => Open { drawer, pointer, call: OnCall::No },
-        (Listening, Event::Mic | Event::Press) => {
-            fx.push(Effect::Transcribe);
-            fx.push(Effect::FocusInput);
-            open(Drawer::Chat)
-        }
-        (Listening, Event::Escape) => {
-            fx.push(Effect::CancelListen);
-            Rest
-        }
-        // Pressing the pill opens the app around the call; it goes on.
-        (Connecting, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::Connecting }
-        }
-        (Talking, Event::Press) => {
-            fx.push(Effect::FocusInput);
-            Open { drawer: Some(Drawer::Chat), pointer: Pointer::Inside, call: OnCall::Yes }
-        }
-        (Connecting | Talking, Event::Talk | Event::Hangup) => {
-            fx.push(Effect::Hangup);
-            fx.push(Effect::FocusInput);
-            open(Drawer::Chat)
-        }
-        (Listening | Connecting | Talking, Event::VoiceEnded) => open(Drawer::Chat),
         (same, _) => same,
     };
     *island = next;
     fx
 }
 
+fn open(held: Held, call: OnCall, land: Land, fx: &mut Vec<Effect>) -> Island {
+    fx.push(Effect::Select(land));
+    fx.push(Effect::TakeKeys);
+    Island::Open { held, call }
+}
+
 /// Where an open island goes when it folds: the talking pill on a call, else the notch.
-fn folded(call: OnCall) -> Island {
+fn fold(call: OnCall, fx: &mut Vec<Effect>) -> Island {
+    fx.push(Effect::GiveKeysBack);
     match call {
         OnCall::Connecting => Island::Connecting,
         OnCall::Yes => Island::Talking,

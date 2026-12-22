@@ -1,7 +1,7 @@
 # Shhh
 
 Shhh is a voice-first personal assistant for the Mac, built in Rust on
-[Rune](https://github.com/anomalyco/rune). A small nucleus (the composer with drawers,
+[Rune](https://github.com/anomalyco/rune). A small nucleus (one keyboard-first feed in the notch,
 transcription, conversational voice, and the harness that runs plugins) plus plugins that do the
 work. Read [`docs/vision.md`](docs/vision.md) for the product and [`ARCHITECTURE.md`](ARCHITECTURE.md)
 for the crates. All commands run from the repository root.
@@ -10,14 +10,26 @@ for the crates. All commands run from the repository root.
 
 - **`apps/desktop`** (`shhh-app`): the app. Binary `shhh` (the window) and `shhh-cli` (the
   backend from a terminal).
-  - `src/notch`: the island UI. `notch/voice.rs` wires dictation (Hex) and `/talk` (Gemini
+  - `src/notch`: the island UI: everything that came in on the left (`list.rs`), the selected item on
+    the right (`pane.rs`), and one bar (`bar.rs`) whose button says what Return does (`enter.rs`,
+    which also has the keys: j k l h, Return, i, /, s, d, u, v, q, Esc, 1 to 9, ?). `mode.rs` is
+    whether keys move or type; `nav.rs` moves the selection; `window.rs` is the overlay, the
+    shortcut that opens it from any app (⌥Space; `shortcut` in `choices.json`) and handing the
+    keyboard back. Check changes headless: `shhh --demo --list-scenes`, then `--scene NAME --snap
+    out.png`, with `--script` for keys. `notch/voice.rs` wires dictation (Hex) and `/talk` (Gemini
     Live Duplex 1 by default, Gemini 4 Live with `SHHH_GEMINI_LIVE_MODEL=gemini-4-live`) into
-    it. With nothing typed, the composer's round button starts talking instead of sending.
+    it. `v` starts and ends a conversation.
   - `notch/control.rs`: the live model's quick tools on the app itself (look, show, hide,
-    open_item, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
+    open_item, answer_item, set_voice_model, set_answerer, set_folder, hold, write, stop_work, hang_up), run on
     the island and answered at once. `notch/island.rs` is the island's state machine.
-  - `notch/item.rs`: what the feed holds, named by `ItemId`. `notch/act.rs`: Archive, Mark read and
-    Later on an item, with undo. `notch/detail.rs`: the pages opened over the feed, and back.
+  - `notch/item.rs`: what the feed holds, named by `ItemId`; `notch/gather.rs` makes items from the
+    store and decides which need the person. `notch/act.rs`: sending, Archive and Later on an item,
+    with undo (a sent reply waits five seconds in the outbox: `shhh_store`'s `held.rs`).
+    `notch/page.rs`: what the right side shows for each kind of item.
+  - `src/prepare.rs`: gets each new message that isn't private ready with the person's AI account:
+    what it asks, a reply to send with Return, options to pick (`shhh_core::Prepared`).
+    `src/privacy.rs` keeps private conversations out of every AI, tool and agent; `/` has the
+    command that marks one. `src/related.rs`: items about the same thing, by local search.
     Later is `shhh_store::Triage::Later`; `src/later.rs` brings items back when they're due.
   - `src/harness`: the harness behind voice. The live model does quick work (messages,
     Google Home, plugins) itself: a few core tools are declared, and every other Shhh tool
@@ -32,6 +44,9 @@ for the crates. All commands run from the repository root.
     Workers get every tool, no turn or time limit, and keep running after a hang-up
     (`stop_work` stops them). A run's sends are held until the user confirms, for that run
     alone (`harness::held`, the run named to `shhh-cli mcp` through `SHHH_RUN`).
+    A worker that needs the person asks with `ask_user` (`harness/asks.rs`): the question is an
+    item in the feed, and the worker waits for the answer. One that spends money takes ⌘Return
+    and can't be answered by voice.
   - `src/plugins`: the plugin host. Every `mcp` and `script` plugin that is on (official ones
     not planned, plus `<data folder>/plugins/<id>` and `$SHHH_PLUGINS_DIR`) registers its
     tools as `<plugin>__<tool>`: declared ones, and what an MCP server lists (kept in

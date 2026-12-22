@@ -61,7 +61,7 @@ fn model(provider: Provider, key: String, pick: Pick<'_>) -> DynModel<Completion
     }
 }
 
-/// One of Shhh's tools as a rig tool: it reports itself for the drawer, holds sends (and
+/// One of Shhh's tools as a rig tool: it reports itself for Shhh's own item, holds sends (and
 /// reactions, edits, deletes, unlocks) the user hasn't confirmed, and caps what it hands back.
 fn tool(
     engine: &EngineHandle,

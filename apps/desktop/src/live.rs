@@ -19,13 +19,25 @@ use crate::ops::Ops;
 /// What the window asks of the backend.
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    /// The conversation on screen: load its messages and follow its changes. `true` marks it
-    /// read now (opened on purpose); `false` marks it read only if it stays on screen for
-    /// `DWELL` (passed over with J/K, or landed on after archiving).
-    Open(ThreadId, bool),
+    /// The conversation on screen: load its messages and follow its changes.
+    Open(ThreadId, Reads),
+    /// Nothing from the feed is on screen.
+    Close,
+    /// Look for other conversations about the same thing ([`crate::related`]).
+    Related(ThreadId),
+    /// Load a conversation's messages once, without showing it.
+    Peek(ThreadId),
     /// Send a message with optional local file attachments.
     Send(ThreadId, String, Vec<shhh_core::connector::OutgoingAttachment>),
+    /// Send a reply after [`HOLD`], so undo can still take it back.
+    SendHeld(ThreadId, String),
+    /// Take back the last reply sent to this conversation ([`Update::Recalled`]).
+    Recall(ThreadId),
+    /// Keep a conversation away from every AI, or let it back.
+    Private(ThreadId, bool),
     Retry(String),
+    /// Send this conversation's newest message that couldn't be sent again.
+    RetryLast(ThreadId),
     Discard(String),
     Read(ThreadId),
     Unread(ThreadId),
@@ -71,6 +83,48 @@ pub enum Cmd {
     Delegate(&'static str, String),
 }
 
+/// When the conversation on screen counts as read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// Now: it was opened on purpose.
+    Now,
+    /// Once it has been on screen for [`DWELL`], so one passed over stays unread.
+    Dwelling,
+    /// Not from being looked at: it waits on the person until they answer it or put it away.
+    Never,
+}
+
+/// The conversation on screen, as the backend follows it.
+enum Shown {
+    Nothing,
+    Open { thread: ThreadId, read: Read },
+}
+
+/// Whether the conversation on screen counts as read.
+#[derive(Clone, Copy)]
+enum Read {
+    Yes,
+    At(tokio::time::Instant),
+    Never,
+}
+
+impl Shown {
+    fn thread(&self) -> Option<&ThreadId> {
+        match self {
+            Shown::Nothing => None,
+            Shown::Open { thread, .. } => Some(thread),
+        }
+    }
+
+    /// When it starts to count as read, if it will.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Shown::Open { read: Read::At(at), .. } => Some(*at),
+            _ => None,
+        }
+    }
+}
+
 /// What the backend sends back.
 #[derive(Debug)]
 pub enum Update {
@@ -87,6 +141,10 @@ pub enum Update {
     Started(ThreadId),
     /// A conversation started here now lives under the network's id.
     Moved { from: ThreadId, to: ThreadId },
+    /// What looks related to a conversation, the best match first.
+    Related { thread: ThreadId, related: Vec<crate::related::Found> },
+    /// Undo took a reply back, or it had already gone out (`false`).
+    Recalled(bool),
     /// The conversation on screen stayed long enough to count as read, and was marked read.
     Read(ThreadId),
     /// An attachment's bytes arrived (`None`: it couldn't be fetched).
@@ -96,7 +154,7 @@ pub enum Update {
     VoiceAuth(Result<crate::talk::VoiceAuth, String>),
     /// A voice conversation's tool call finished.
     VoiceTool { id: String, answer: serde_json::Value },
-    /// What a delegated voice task is doing now, for the Shhh drawer.
+    /// What a delegated voice task is doing now, for Shhh's own item.
     VoiceProgress(String),
     Directory(Arc<crate::directory::Directory>),
     Error(String),
@@ -104,6 +162,9 @@ pub enum Update {
 
 /// How long a conversation must stay on screen before Shhh marks it read on its network.
 pub const DWELL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How long a reply sent from the notch waits before it goes out, so undo can take it back.
+pub const HOLD: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Bridge {
     cmds: Option<UnboundedSender<Cmd>>,
@@ -283,12 +344,13 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
     let knock = Out { tx: out.tx.clone(), waker: out.waker.clone() };
     crate::single::listen(&crate::backend::data_dir(), move || knock.send(Update::Show));
     tokio::spawn(crate::later::run(engine.clone()));
+    tokio::spawn(crate::prepare::run(engine.clone()));
     let mut changes = engine.subscribe();
     let mut last: Last = None;
     snapshot(&engine, &out, &mut last).await;
-    let mut open: Option<ThreadId> = None;
-    // When the open conversation, shown but not opened on purpose, counts as read.
-    let mut dwell: Option<tokio::time::Instant> = None;
+    let mut shown = Shown::Nothing;
+    // Older messages of the conversation on screen being fetched; moving on stops it.
+    let mut older: Option<tokio::task::JoinHandle<()>> = None;
     let mut login: Option<tokio::task::JoinHandle<()>> = None;
     // Voice tool calls still running, by call id, so a hang-up can stop them.
     let mut voice_runs: std::collections::HashMap<String, tokio::task::AbortHandle> = Default::default();
@@ -299,17 +361,19 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                 match c {
                     Ok(ch) => {
                         for (from, to) in &ch.moved {
-                            if open.as_ref() == Some(from) {
-                                open = Some(to.clone());
+                            if let Shown::Open { thread, .. } = &mut shown
+                                && thread == from
+                            {
+                                *thread = to.clone();
                             }
                             out.send(Update::Moved { from: from.clone(), to: to.clone() });
                         }
-                        if let Some(t) = &open && (ch.threads.contains(t) || ch.gone.contains(t)) {
+                        if let Shown::Open { thread: t, read } = &shown && (ch.threads.contains(t) || ch.gone.contains(t)) {
                             messages(&engine, t, &out).await;
                             // The open conversation stays read while new messages arrive, once
                             // it counts as read.
                             let id = t.clone();
-                            let unread = dwell.is_none() && engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
+                            let unread = matches!(read, Read::Yes) && engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
                             if unread {
                                 let _ = engine.mark_read(t).await;
                             }
@@ -318,14 +382,15 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         snapshot(&engine, &out, &mut last).await;
-                        if let Some(t) = &open { messages(&engine, t, &out).await; }
+                        if let Some(t) = shown.thread() { messages(&engine, t, &out).await; }
                     }
                     Err(_) => return,
                 }
             }
-            _ = async { tokio::time::sleep_until(dwell.unwrap()).await }, if dwell.is_some() => {
-                dwell = None;
-                if let Some(t) = open.clone() {
+            _ = async { tokio::time::sleep_until(shown.due().unwrap()).await }, if shown.due().is_some() => {
+                if let Shown::Open { thread, read } = &mut shown {
+                    *read = Read::Yes;
+                    let t = thread.clone();
                     let id = t.clone();
                     let unread = engine.query(move |s| s.thread(&id)).await.ok().flatten().is_some_and(|x| x.unread > 0);
                     let marked = if unread { engine.mark_read(&t).await } else { Ok(()) };
@@ -340,38 +405,78 @@ async fn run(mut cmds: UnboundedReceiver<Cmd>, out: Out) {
                 let e = engine.clone();
                 let o = out.clone();
                 let r: Result<(), String> = match c {
-                    Cmd::Open(t, read) => {
-                        // Moving on cancels a wait for the last one; reopening the same
-                        // conversation keeps it.
-                        if open.as_ref() != Some(&t) {
-                            dwell = None;
-                        }
-                        let fresh = open.as_ref() != Some(&t) || read;
-                        if fresh && !read {
-                            dwell = Some(tokio::time::Instant::now() + DWELL);
-                        }
+                    Cmd::Open(t, reads) => {
+                        let was = std::mem::replace(&mut shown, Shown::Nothing);
+                        let read = match (reads, &was) {
+                            (Reads::Now, _) => Read::Yes,
+                            (Reads::Never, _) => Read::Never,
+                            // Asked for again while it waits, it keeps waiting.
+                            (Reads::Dwelling, Shown::Open { thread, read: read @ (Read::Yes | Read::At(_)) }) if *thread == t => *read,
+                            (Reads::Dwelling, _) => Read::At(tokio::time::Instant::now() + DWELL),
+                        };
                         // A conversation started here and left with nothing written goes away.
-                        if let Some(prev) = open.replace(t.clone())
-                            && prev != t
+                        if let Shown::Open { thread: prev, .. } = &was
+                            && *prev != t
                             && prev.split().is_some_and(|(_, r)| shhh_core::is_new_thread(r))
                         {
-                            let _ = e.drop_if_unused(&prev).await;
+                            let _ = e.drop_if_unused(prev).await;
                         }
                         messages(&e, &t, &o).await;
-                        let _ = e.backfill(&t, 50).await;
-                        if read {
-                            dwell = None;
-                            e.mark_read(&t).await.map_err(err)
-                        } else {
-                            Ok(())
+                        if was.thread() != Some(&t) {
+                            if let Some(run) = older.take() {
+                                run.abort();
+                            }
+                            let (e, t) = (e.clone(), t.clone());
+                            older = Some(tokio::spawn(async move {
+                                let _ = e.backfill(&t, 50).await;
+                            }));
                         }
+                        shown = Shown::Open { thread: t.clone(), read };
+                        if reads == Reads::Now { e.mark_read(&t).await.map_err(err) } else { Ok(()) }
+                    }
+                    Cmd::Close => {
+                        shown = Shown::Nothing;
+                        if let Some(run) = older.take() {
+                            run.abort();
+                        }
+                        Ok(())
+                    }
+                    Cmd::Related(t) => {
+                        tokio::spawn(async move {
+                            let of = t.clone();
+                            let related = e.query(move |s| crate::related::find(s, &of)).await;
+                            o.send(Update::Related { thread: t, related });
+                        });
+                        Ok(())
+                    }
+                    Cmd::Peek(t) => {
+                        messages(&e, &t, &o).await;
+                        Ok(())
                     }
                     Cmd::Send(t, body, attachments) => e
                         .send_with_attachments(&t, &body, None, attachments)
                         .await
                         .map(|_| ())
                         .map_err(|x| format!("Couldn't send: {x}")),
+                    Cmd::SendHeld(t, body) => e.send_held(&t, &body, HOLD).await.map_err(|x| format!("Couldn't send: {x}")),
+                    Cmd::Recall(t) => {
+                        let taken = e.recall(&t).await.map_err(err);
+                        o.send(Update::Recalled(matches!(taken, Ok(Some(_)))));
+                        // The window drew it as taken back already: show how it really is.
+                        last = None;
+                        snapshot(&e, &o, &mut last).await;
+                        taken.map(|_| ())
+                    }
+                    Cmd::Private(t, v) => e.set_private(&t, v).await.map_err(err),
                     Cmd::Retry(l) => e.retry(&l).await.map_err(err),
+                    Cmd::RetryLast(t) => {
+                        let failed = e.query(move |s| s.messages(&t, None, 50)).await.unwrap_or_default();
+                        let last = failed.into_iter().rev().find(|m| matches!(m.status, shhh_core::MessageStatus::Failed(_)));
+                        match last.and_then(|m| m.local_id) {
+                            Some(l) => e.retry(&l).await.map_err(err),
+                            None => Ok(()),
+                        }
+                    }
                     Cmd::Discard(l) => e.discard(&l).await.map_err(err),
                     Cmd::Read(t) => e.mark_read(&t).await.map_err(err),
                     Cmd::Unread(t) => e.mark_unread(&t).await.map_err(err),

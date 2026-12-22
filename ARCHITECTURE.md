@@ -25,7 +25,7 @@ shhh-vault, shhh-web   (standalone)
 
 | Crate | Part of | What it holds |
 | --- | --- | --- |
-| `apps/desktop` (`shhh-app`) | Nucleus | The window (composer and drawers), `backend.rs` (keychain, data folder, connector registry), `shhh-cli`. |
+| `apps/desktop` (`shhh-app`) | Nucleus | The window (the feed in the notch), `backend.rs` (keychain, data folder, connector registry), `shhh-cli`. |
 | `shhh-plugin` | Nucleus | `plugin.json` manifest, contract version, contributions and their registry, categories, the official catalog, the plugin lifecycle state machine. |
 | `shhh-plugin-script` | Nucleus | Runs `script` plugins: JavaScript in Rune's Psychoscript VM. |
 | `shhh-voice` | Nucleus | Voice: its state machine, microphone and speaker, the `Transcriber` and `LiveEngine` traits, Hex and Gemini Live. |
@@ -63,7 +63,7 @@ Release infrastructure, not linked by the app yet ([`docs/releasing.md`](docs/re
 | A dictation or conversation engine | A `Transcriber` or `LiveEngine` in `crates/shhh-voice`. |
 | A plugin with its own drawer, without native code | A `script` plugin (`crates/shhh-plugin-script/sample/counter`). |
 | Something with modes or phases | An explicit state machine (`enum State` + `step`), like `shhh_plugin::lifecycle` ([`AGENTS.md`](AGENTS.md)). |
-| UI | `apps/desktop/src/ui/` and the composer, which grows out of the notch (`apps/desktop/src/notch/`). |
+| UI | `apps/desktop/src/notch/`, the feed that grows out of the notch, on `apps/desktop/src/ui/`. |
 
 ## Guardrails
 

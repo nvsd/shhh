@@ -21,9 +21,11 @@ mod inbox;
 pub mod login;
 pub mod mock;
 pub mod model;
+mod prepared;
 pub mod secrets;
 mod time;
 
+pub use prepared::{Choice, Prepared};
 pub use connector::{Action, Backfill, Connector, ConnectorError, ConnectorInit, EventSink, Outgoing, SendReceipt};
 pub use event::{Envelope, Event, MessageUpsert, Place, PlaceKind, ThreadUpsert};
 pub use inbox::{Filter, Inbox};

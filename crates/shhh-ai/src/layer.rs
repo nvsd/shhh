@@ -29,20 +29,28 @@ fn transcript(history: &[HistoryTurn]) -> String {
     s
 }
 
-async fn thread_context(
+/// A thread's title, latest messages and their ids. A private thread is refused here, so no
+/// action can read one.
+pub(crate) async fn thread_context(
     engine: &EngineHandle,
     thread: &ThreadId,
-) -> (String, Vec<HistoryTurn>, Vec<MessageId>) {
+) -> Result<(String, Vec<HistoryTurn>, Vec<MessageId>), ConnectorError> {
     let t = thread.clone();
-    engine
+    let read = engine
         .query(move |s| {
-            let title = s.thread(&t).ok().flatten().map(|t| t.title).unwrap_or_default();
+            let row = s.thread(&t).ok().flatten();
+            // Failing to read the row counts as private: nothing goes out on a guess.
+            if row.as_ref().is_none_or(|r| r.private) {
+                return None;
+            }
+            let title = row.map(|t| t.title).unwrap_or_default();
             let msgs = s.messages(&t, None, CONTEXT_MESSAGES).unwrap_or_default();
             let ids = msgs.iter().map(|m| m.id.clone()).collect();
             let history = s.history(&t, CONTEXT_MESSAGES).unwrap_or_default();
-            (title, history, ids)
+            Some((title, history, ids))
         })
-        .await
+        .await;
+    read.ok_or_else(|| ConnectorError::Fatal("This conversation is private, so no AI reads it".into()))
 }
 
 /// Writes a reply in the person's voice. The draft goes to the composer, never sent on its own.
@@ -52,7 +60,7 @@ pub async fn draft_reply(
     thread: &ThreadId,
     instruction: Option<&str>,
 ) -> Result<AiResult, ConnectorError> {
-    let (title, history, used) = thread_context(engine, thread).await;
+    let (title, history, used) = thread_context(engine, thread).await?;
     if history.is_empty() {
         return Err(ConnectorError::Fatal("Nothing to reply to yet".into()));
     }
@@ -74,7 +82,7 @@ pub async fn summarise(
     engine: &EngineHandle,
     thread: &ThreadId,
 ) -> Result<AiResult, ConnectorError> {
-    let (title, history, used) = thread_context(engine, thread).await;
+    let (title, history, used) = thread_context(engine, thread).await?;
     if history.is_empty() {
         return Err(ConnectorError::Fatal("Nothing to summarise".into()));
     }
@@ -145,6 +153,10 @@ pub async fn ask_inbox(
                 .filter_map(|f| {
                     let msg = s.message(&f.id).ok().flatten()?;
                     let thread = s.thread(&msg.thread).ok().flatten();
+                    // Private conversations never reach the model.
+                    if thread.as_ref().is_none_or(|t| t.private) {
+                        return None;
+                    }
                     let channel = thread.as_ref().map(|t| t.channel).unwrap_or(shhh_core::Channel::Other);
                     let title = thread.map(|t| t.title).unwrap_or_default();
                     Some((channel, title, msg))

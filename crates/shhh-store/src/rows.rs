@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use shhh_core::model::{AccountId, MessageId, MessageStatus, Part, Reaction, ThreadKind};
-use shhh_core::{Channel, ThreadId};
+use shhh_core::{Channel, Prepared, ThreadId};
 
 /// One row for search hydration: seq, id, thread, account, channel, sender name, from me,
 /// sent at, body text.
@@ -80,6 +80,10 @@ pub struct ThreadSummary {
     pub sender: String,
     /// The project it belongs to, by the network's id ([`shhh_core::event::ThreadUpsert::project`]).
     pub project: Option<String>,
+    /// Never shown to an AI.
+    pub private: bool,
+    /// What was got ready for its newest message, if anything.
+    pub prepared: Option<Prepared>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

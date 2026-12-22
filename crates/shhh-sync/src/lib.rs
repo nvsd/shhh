@@ -703,6 +703,46 @@ impl EngineHandle {
         Ok(id.1)
     }
 
+    /// Queues a message that waits `hold` before it goes out, so [`Self::recall`] can still take
+    /// it back.
+    pub async fn send_held(&self, thread: &ThreadId, body: &str, hold: Duration) -> Result<()> {
+        let (thread, body) = (thread.clone(), body.to_owned());
+        self.write(move |s| {
+            let r = s.enqueue_send(&thread, &body, None).and_then(|(local, _)| s.hold_send(&local, hold));
+            let mut ch = Changes::default();
+            ch.threads.insert(thread);
+            (r, ch)
+        })
+        .await??;
+        self.inner.outbox_wake.notify_one();
+        Ok(())
+    }
+
+    /// Takes back the last message queued for `thread`. `None` when it has already gone out.
+    pub async fn recall(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let thread = thread.clone();
+        let taken = self
+            .write(move |s| {
+                let r = s.recall(&thread);
+                let mut ch = Changes::default();
+                ch.threads.insert(thread);
+                (r, ch)
+            })
+            .await??;
+        Ok(taken)
+    }
+
+    /// Keeps a thread away from every AI, or lets it back.
+    pub async fn set_private(&self, thread: &ThreadId, private: bool) -> Result<()> {
+        self.thread_write(thread, move |s, t| s.set_private(t, private)).await
+    }
+
+    /// Keeps what an AI got ready for `message`, the newest in `thread`.
+    pub async fn set_prepared(&self, thread: &ThreadId, message: &MessageId, prepared: shhh_core::Prepared) -> Result<()> {
+        let message = message.clone();
+        self.thread_write(thread, move |s, t| s.set_prepared(t, &message, &prepared)).await
+    }
+
     /// Puts a failed message back in the queue (the retry action on a red message).
     pub async fn retry(&self, local_id: &str) -> Result<()> {
         let local = local_id.to_owned();
@@ -1081,8 +1121,12 @@ async fn outbox_loop(inner: std::sync::Weak<Inner>) {
             let Some(strong) = inner.upgrade() else {
                 return;
             };
-            let wake = strong.outbox_wake.notified();
-            let _ = tokio::time::timeout(Duration::from_secs(30), wake).await;
+            let engine = EngineHandle { inner: strong };
+            // A held message goes out the moment its hold ends.
+            let held = engine.query(|s| s.next_held().ok().flatten()).await;
+            let most = Duration::from_secs(30);
+            let wake = engine.inner.outbox_wake.notified();
+            let _ = tokio::time::timeout(held.map_or(most, |h| h.min(most)), wake).await;
         }
         let Some(strong) = inner.upgrade() else {
             return;

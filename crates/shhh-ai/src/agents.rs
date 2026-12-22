@@ -134,36 +134,12 @@ impl Login for AgentLogin {
 
 // ---- transcripts -----------------------------------------------------------------------------
 
-/// What a session is doing, from the end of its transcript.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activity {
-    /// Mid-turn: the agent is thinking or running tools.
-    Working,
-    /// The agent finished its turn; your move.
-    Waiting,
-    Idle,
-}
-
-impl Activity {
-    pub fn label(self) -> &'static str {
-        match self {
-            Activity::Working => "working",
-            Activity::Waiting => "waiting on you",
-            Activity::Idle => "idle",
-        }
-    }
-
-    /// The activity a session's subtitle ends with ("shhh · main · waiting on you").
-    pub fn from_subtitle(subtitle: &str) -> Option<Activity> {
-        let last = subtitle.rsplit(" · ").next()?;
-        [Activity::Working, Activity::Waiting, Activity::Idle].into_iter().find(|a| a.label() == last)
-    }
-}
-
+pub use crate::activity::Activity;
+use crate::project_thread::{Did, Moved, Standing, Thread, keeps_output};
 pub use crate::steps::{TOOL_MARK, ToolCall, tool_call};
-use crate::steps::{antigravity_tool, claude_diff, claude_tool, codex_diff, codex_tool, diff, tool_body};
+use crate::steps::{antigravity_tool, claude_diff, claude_tool, codex_diff, codex_tool, tool_body};
 pub use crate::prompt::{Origin, UNKNOWN_PROJECT, spoken};
-use crate::prompt::{decode_entities, project_name_in, project_origin};
+use crate::prompt::{decode_entities, is_injected, project_name_in, project_origin};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -201,6 +177,8 @@ pub struct Session {
     pub origin: Origin,
     /// The Claude Project named in the session's system prompt, when it has one.
     pub project_name: Option<Box<str>>,
+    /// What it says and does as that project's thread.
+    pub thread: Thread,
 }
 
 impl Session {
@@ -226,6 +204,7 @@ impl Session {
                 && let Some(name) = project_name_in(line)
             {
                 self.project_name = Some(name);
+                self.thread.named_in(line);
             }
             // Some writers put a record number before the JSON; read from the first brace.
             let Some(v) = serde_json::from_str::<Value>(line)
@@ -281,6 +260,7 @@ impl Session {
         self.first_prompt = probe.first_prompt;
         self.origin = probe.origin;
         self.project_name = probe.project_name;
+        self.thread = probe.thread;
         let from = len - TAIL_BYTES;
         let bytes = read_from(path, from);
         let skip = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
@@ -345,6 +325,7 @@ impl Session {
                 if text.is_empty() {
                     return None;
                 }
+                self.thread.standing.step(Moved::PersonSpoke);
                 Some(Entry { id, from_me: true, text, at: at.unwrap_or(self.last_at) })
             }
             "assistant" => {
@@ -356,17 +337,21 @@ impl Session {
                 self.mid_turn = uses_tool || stop == Some("tool_use");
                 for b in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
                     let Some(tid) = b["id"].as_str() else { continue };
-                    let (verb, detail) = claude_tool(b["name"].as_str().unwrap_or("Tool"), &b["input"], self.cwd.as_deref());
-                    self.tools.push(Entry {
-                        id: tid.to_owned(),
-                        from_me: false,
-                        text: tool_body(&verb, &detail, &claude_diff(&b["input"])),
-                        at: at.unwrap_or(self.last_at),
-                    });
+                    let name = b["name"].as_str().unwrap_or("Tool");
+                    let text = match self.thread.call(name, &b["input"]) {
+                        Some(Did::Said(text) | Did::Step(text)) => text,
+                        Some(Did::Nothing) => continue,
+                        None => {
+                            let (verb, detail) = claude_tool(name, &b["input"], self.cwd.as_deref());
+                            tool_body(&verb, &detail, &claude_diff(&b["input"]))
+                        }
+                    };
+                    self.tools.push(Entry { id: tid.to_owned(), from_me: false, text, at: at.unwrap_or(self.last_at) });
                 }
                 let text = content_text(content, &["text"]);
                 let text = text.trim();
-                if text.is_empty() {
+                // What a project's thread says outside its posts never reaches the person.
+                if text.is_empty() || self.thread.posts() {
                     return None;
                 }
                 Some(Entry { id, from_me: false, text: text.to_owned(), at: at.unwrap_or(self.last_at) })
@@ -601,7 +586,7 @@ impl Session {
         let Some(t) = tool_call(&call.text) else { return };
         let verb = if failed { format!("{}!", t.verb.trim_end_matches('!')) } else { t.verb.to_owned() };
         // What an edit changed says more than the tool's "file updated".
-        let output = if !failed && diff(t.output).is_some() { t.output } else { output };
+        let output = if !failed && keeps_output(t.output) { t.output } else { output };
         let text = tool_body(&verb, t.detail, output);
         let e = Entry { text, ..call.clone() };
         self.tools.push(e);
@@ -611,6 +596,9 @@ impl Session {
         let age = now.saturating_sub(modified);
         match (self.mid_turn, age < WORKING_WINDOW) {
             (true, true) => Activity::Working,
+            _ if self.thread.standing == Standing::Resolved => Activity::Resolved,
+            _ if self.thread.standing == Standing::AsksYou && age < WAITING_WINDOW => Activity::Waiting,
+            _ if self.thread.standing == Standing::Reported => Activity::Idle,
             (false, _) if age < WAITING_WINDOW && self.entries.last().is_some_and(|e| !e.from_me) => {
                 Activity::Waiting
             }
@@ -619,8 +607,11 @@ impl Session {
     }
 
     pub fn title(&self) -> String {
-        self.title
-            .clone()
+        self.thread
+            .title
+            .as_deref()
+            .or(self.title.as_deref())
+            .map(str::to_owned)
             .or_else(|| self.first_prompt.as_deref().map(crate::title_from))
             .unwrap_or_else(|| "Session".into())
     }
@@ -636,6 +627,7 @@ impl Session {
         if let Some(b) = &self.branch {
             parts.push(b.clone());
         }
+        parts.extend(self.thread.progress.as_ref().map(|p| p.part()));
         parts.push(activity.label().to_owned());
         parts.join(" · ")
     }
@@ -662,25 +654,6 @@ fn content_text(content: &Value, kinds: &[&str]) -> String {
             .join("\n\n"),
         _ => String::new(),
     }
-}
-
-/// Text the agent or its harness put in the user's turn, not something the person typed.
-fn is_injected(text: &str) -> bool {
-    const TAGS: [&str; 12] = [
-        "This session is being continued from a previous conversation",
-        "The summarized conversation",
-        "Summary of the conversation so far",
-        "<command-",
-        "<local-command",
-        "<system-reminder>",
-        "<environment_context>",
-        "<user_instructions>",
-        "<user-prompt-submit-hook>",
-        "<bash-",
-        "Caveat: The messages below",
-        "[Request interrupted",
-    ];
-    TAGS.iter().any(|t| text.starts_with(t))
 }
 
 /// Unix seconds from an RFC 3339 time (`2026-12-17T08:55:02.123Z`, or with an offset).

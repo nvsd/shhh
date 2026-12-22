@@ -78,6 +78,18 @@ impl Notch {
         self.pages.last()
     }
 
+    /// The Claude Project the thread on screen belongs to, by its key.
+    pub(super) fn project_shown(&self) -> Option<Box<str>> {
+        match self.pages.as_slice() {
+            [Page { id: ItemId::Project(key), .. }, _] => Some(key.clone()),
+            [page] => match self.item(&page.id).as_deref() {
+                Some(Item { kind: Kind::Session { project, .. }, .. }) => project.clone(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Put `item` in the pane, in place of what's there.
     pub(super) fn open_page(&mut self, item: Option<&Item>, reads: Reads) {
         self.pages.clear();

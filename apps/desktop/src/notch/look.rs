@@ -56,6 +56,10 @@ pub fn theirs() -> Color {
 pub fn mine() -> Color {
     grey(0.86)
 }
+/// A part of something that hasn't happened yet.
+pub fn rest() -> Color {
+    grey(0.42)
+}
 pub fn dark() -> Color {
     grey(0.14)
 }
@@ -154,6 +158,14 @@ macro_rules! stroke_icon {
     };
 }
 
+stroke_icon!(I_CHECK, "notch-check", "M5 12.5l4.5 4.5L19 7.5");
+stroke_icon!(I_ARROW, "notch-arrow", "M7 17L17 7M9 7h8v8");
+stroke_icon!(I_DOC, "notch-doc", "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6");
+stroke_icon!(
+    I_PULL,
+    "notch-pull",
+    "M6 8.5a2.5 2.5 0 1 0 0 -5a2.5 2.5 0 0 0 0 5zM6 8.5v12M18 20.5a2.5 2.5 0 1 0 0 -5a2.5 2.5 0 0 0 0 5zM18 15.5v-6a3 3 0 0 0 -3 -3h-3"
+);
 stroke_icon!(I_WAVE, "notch-wave", "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4");
 stroke_icon!(
     I_MIC,

@@ -13,12 +13,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod agents;
 pub mod antigravity_remote;
 pub mod claude_projects;
 pub mod gemini_web;
 pub mod layer;
 pub mod prepare;
+pub mod project_thread;
 pub mod prompt;
 pub mod providers;
 pub mod steps;

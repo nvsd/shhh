@@ -34,6 +34,8 @@ mod mode;
 mod nav;
 mod page;
 mod pane;
+mod project;
+mod prose;
 mod said;
 mod sign_in;
 mod steps;

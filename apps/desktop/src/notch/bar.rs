@@ -75,7 +75,7 @@ fn resting(s: &Notch) -> (String, El) {
             Kind::Ask(ask) if ask.spends => return (name, quiet("Nothing is paid until you press ⌘↵")),
             Kind::Ask(_) => return (name, quiet("Press i to answer in your own words")),
             _ if it.failed() => return (name, text("Your message wasn't sent.").font(INPUT).color(look::red()).truncate()),
-            Kind::Project(_) if it.thread.is_none() => return (name, quiet("Connect Claude Projects to talk to the coordinator")),
+            Kind::Project(_) if it.thread.is_none() => return (name, quiet("Its chat isn't connected")),
             _ => {}
         }
         if let Some(o) = it.options().get(s.choice) {

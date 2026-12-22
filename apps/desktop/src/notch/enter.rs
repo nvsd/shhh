@@ -4,7 +4,7 @@
 use rune::{Key, KeyEvent, Tx};
 use shhh_core::ThreadId;
 
-use super::item::{Item, ItemId, Kind};
+use super::item::{Coordinator, Item, ItemId, Kind};
 use super::mode::{self, Mode, Press};
 use super::{Event, Island, Notch, SignIn, Source, To, act, compose, demo, sign_in};
 use crate::harness::asks::{self, Answer};
@@ -35,6 +35,8 @@ pub enum Does {
     /// Start writing.
     Write,
     SignIn(ItemId),
+    /// Connect Claude Projects, for a project whose chat isn't here.
+    Connect,
     /// On to the next item that needs the person.
     Next,
     /// Fold the island.
@@ -109,6 +111,7 @@ impl Notch {
                 SignIn::Active { .. } if self.sign_in.secret_label().is_some() => Button::new("Continue", Does::Write),
                 _ => next(),
             },
+            Kind::Project(p) if p.coordinator == Coordinator::SignIn => Button::new("Connect", Does::Connect),
             Kind::Conversation { .. } | Kind::Session { .. } | Kind::Project(_) => {
                 let Some(thread) = &it.thread else { return next() };
                 if let Some(button) = self.button_draft(thread) {
@@ -162,6 +165,11 @@ impl Notch {
             }
             Does::Write => self.write(tx),
             Does::SignIn(id) => self.fix_alert(&id, tx),
+            Does::Connect => {
+                if let Some(spec) = crate::connectors::by_id("claude-projects") {
+                    self.start_sign_in(spec, tx);
+                }
+            }
             Does::Next => self.go_next(tx),
             Does::Leave => self.on(Event::Fold, tx),
             Does::Nothing => {}

@@ -1,10 +1,11 @@
 //! Shhh on sample data (`--demo`), and the scenes headless renders draw.
 
+use shhh_ai::project_thread::{Checklist, Progress};
 use shhh_core::{Choice, Prepared, ThreadId};
 use shhh_store::Triage;
 
 use super::island::Held;
-use super::item::{Item, ItemId, Kind, Project, ProjectThread, Stand, ThreadState};
+use super::item::{Coordinator, Item, ItemId, Kind, Project, ProjectThread, Stand, ThreadState};
 use super::mode::Mode;
 use super::nav::Width;
 use super::page::Related;
@@ -70,13 +71,20 @@ fn project() -> Item {
         brand: Brand::Claude,
         thread: id(name),
         line: line.into(),
+        progress: None,
     };
     let project = Project {
+        coordinator: Coordinator::Here,
         threads: vec![
             thread("safari", "Fix Safari export button", ThreadState::WaitingOnYou, "3m", "The fix works. Can I push it?"),
             thread("home", "Control Google Home", ThreadState::WaitingOnYou, "9m", "Which speaker should answer by default?"),
-            thread("group", "Group project threads", ThreadState::Working, "now", "Building the grouped rows"),
+            ProjectThread {
+                progress: Some(Progress { done: 2, of: 5, now: "Build the grouped rows".into() }),
+                ..thread("group", "Group project threads", ThreadState::Working, "now", "Building the grouped rows")
+            },
             thread("tools", "Voice model quick tools", ThreadState::Idle, "3h", "Merged, and nothing left over."),
+            thread("tabs", "Remove the old tabs", ThreadState::Resolved, "1d", "Merged."),
+            thread("keys", "Pick the keyboard commands", ThreadState::Resolved, "1d", "All twelve keys are in."),
         ],
     };
     Item {
@@ -197,9 +205,30 @@ pub fn page(thread: &ThreadId) -> (Vec<Said>, Vec<Related>) {
         ),
         "coordinator" => (
             vec![
-                say(true, 60, "Group the Claude project threads in Shhh."),
-                say(false, 58, "On it. I started a thread for it."),
-                say(false, 1, "Two threads need you: the Safari fix wants approval to push, and Google Home needs a speaker."),
+                say(true, 60, "Group the Claude project threads in Shhh, and check the installer on Windows."),
+                say(false, 58, "On it. I started a thread for each.\n[Thread: Group project threads (working)](https://claude.ai/code/project/chan_sample?thread=cmsg_group)\n[Thread: Check the Windows installer (working)](https://claude.ai/code/project/chan_sample?thread=cmsg_windows)"),
+                say(true, 12, "How are we doing?"),
+                say(
+                    false,
+                    1,
+                    "Two threads need you:\n\n- **Safari export:** the fix works in all three browsers, and it wants approval to push.\n- **Google Home:** every speaker answers now. Which one is the default?\n\nThe voice tools merged in [PR 14](https://github.com/nvsd/shhh/pull/14).",
+                ),
+            ],
+            Vec::new(),
+        ),
+        "group" => (
+            vec![
+                say(true, 58, "Group the Claude project threads in Shhh."),
+                did(50, "Read", "src/notch/gather.rs", Vec::new()),
+                say(false, 20, "The mockup is ready: threads sit under their project, the ones that need you first. I'm building it now, and the first half is up in [PR 21](https://github.com/nvsd/shhh/pull/21).\n\n[Grouped threads mockup](https://claude.ai/artifact/sample)"),
+                did(9, "Edited", "src/notch/list.rs", Vec::new()),
+                did(4, "Ran", "cargo build -p shhh-app", Vec::new()),
+                Said {
+                    at: ago(3),
+                    body: Body::Plan(Checklist::read("✓ Read how threads come in\n✓ Mock it up\n✱ Build the grouped rows\n○ Check it in rendered scenes\n○ Open a pull request").unwrap_or(Checklist { steps: Vec::new() })),
+                    ..Said::new(false, "")
+                },
+                did(0, "Ran", "shhh --demo --scene project --snap out.png", Vec::new()),
             ],
             Vec::new(),
         ),
@@ -274,10 +303,26 @@ impl Notch {
             }
             "choice" => s.on_item(thread("home")),
             "project" => s.on_item(ItemId::Project("chan_sample".into())),
-            "project-thread" => {
+            "project-full" => {
+                s.on_item(ItemId::Project("chan_sample".into()));
+                s.width = Width::Full;
+            }
+            // Claude Projects isn't connected: only what ran on this Mac.
+            "project-local" => {
+                for it in &mut s.items {
+                    if let Kind::Project(p) = &mut it.kind {
+                        p.coordinator = Coordinator::SignIn;
+                        it.thread = None;
+                    }
+                }
+                s.on_item(ItemId::Project("chan_sample".into()));
+            }
+            "project-thread" | "project-thread-full" => {
                 s.on_item(ItemId::Project("chan_sample".into()));
                 s.open_project_thread(&id("group"));
-                s.width = Width::Full;
+                if name == "project-thread-full" {
+                    s.width = Width::Full;
+                }
             }
             "ask" => s.on_item(ItemId::Ask(1)),
             "alert" => {

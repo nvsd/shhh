@@ -322,7 +322,7 @@ fn question(body: El, ask: &Ask) -> El {
 type Keys = (&'static [&'static str], &'static str);
 
 const SHEET: [(&str, &[Keys]); 3] = [
-    ("Move", &[(&["j", "k"], "Down and up the list"), (&["l", "h"], "Into the full page, and back"), (&["q"], "Close Shhh")]),
+    ("Move", &[(&["j", "k"], "Down and up the list"), (&["⌃n", "⌃p"], "The same, round from end to end"), (&["l", "h"], "Into the full page, and back"), (&["q"], "Close Shhh")]),
     (
         "Act",
         &[
@@ -339,12 +339,12 @@ const SHEET: [(&str, &[Keys]); 3] = [
 ];
 
 fn sheet() -> El {
-    let page = col().key("sheet").w_full().grow(1.0).shrink().px(22.0).pt(18.0).gap(18.0).scroll(ScrollSpec::default()).child(text("Keys").font(TITLE).color(INK));
+    let page = col().key("sheet").w_full().grow(1.0).shrink().px(22.0).pt(18.0).gap(13.0).scroll(ScrollSpec::default()).child(text("Keys").font(TITLE).color(INK));
     SHEET.iter().fold(page, |page, (group, keys)| {
         let list = keys.iter().fold(col().grow(1.0).shrink(), |list, (caps, does)| {
             let caps = caps.iter().fold(row().w(84.0).gap(5.0).center_y(), |r, cap| r.child(key_cap(cap)));
-            list.child(row().h(29.0).center_y().child(caps).child(text(*does).font(TEXT).color(INK)))
+            list.child(row().h(27.0).center_y().child(caps).child(text(*does).font(TEXT).color(INK)))
         });
-        page.child(row().w_full().child(row().w(72.0).h(29.0).center_y().child(text(*group).font(BODY).color(muted()))).child(list))
+        page.child(row().w_full().child(row().w(72.0).h(27.0).center_y().child(text(*group).font(BODY).color(muted()))).child(list))
     })
 }

@@ -6,6 +6,7 @@ use shhh_core::ThreadId;
 
 use super::item::{Coordinator, Item, ItemId, Kind};
 use super::mode::{self, Mode, Press};
+use super::nav::Ends;
 use super::{Event, Island, Notch, SignIn, Source, To, act, compose, demo, sign_in};
 use crate::harness::asks::{self, Answer};
 
@@ -340,7 +341,8 @@ impl Notch {
             self.set_mode(mode::Event::Stop, tx);
         }
         match press {
-            Press::Move(by) => self.go_by(by, tx),
+            Press::Move(by) => self.go_by(by, Ends::Stop, tx),
+            Press::Cycle(by) => self.go_by(by, Ends::Round, tx),
             Press::In => self.go_in(tx),
             Press::Out => {
                 self.go_out();

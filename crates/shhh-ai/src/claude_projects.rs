@@ -29,6 +29,8 @@ use shhh_core::model::{AccountState, MessageStatus, Part, Participant, ThreadKin
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, warn};
 
+use crate::project_thread::{chat_words, thread_link, web_url};
+
 /// Default API host for Claude Code cloud & Projects endpoints.
 pub const DEFAULT_API_BASE: &str = "https://api.anthropic.com";
 /// OAuth token refresh host used by the Claude Code CLI.
@@ -910,24 +912,17 @@ fn to_message_upsert(
     viewer_account_id: Option<&str>,
     historical: bool,
 ) -> Option<MessageUpsert> {
-    let mut text = msg.body.as_deref().unwrap_or("").trim().to_owned();
+    let mut text = chat_words(project_id, msg.body.as_deref().unwrap_or("")).unwrap_or_default();
     if text.is_empty()
         && let Some(notice) = msg.server_notice.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
         text = notice.to_owned();
     }
     if !msg.bound_sessions.is_empty() {
-        let labels: Vec<String> = msg
-            .bound_sessions
-            .iter()
-            .map(|s| {
-                let title = s.title.as_deref().unwrap_or(&s.id);
-                match s.status.as_deref() {
-                    Some(st) if !st.is_empty() => format!("[Thread: {title} ({st})]"),
-                    _ => format!("[Thread: {title}]"),
-                }
-            })
-            .collect();
+        let root = msg.thread_root_id.as_deref().unwrap_or(&msg.id);
+        let url = web_url(project_id, Some(root));
+        let labels: Vec<String> =
+            msg.bound_sessions.iter().map(|s| thread_link(s.title.as_deref().unwrap_or(&s.id), s.status.as_deref(), &url)).collect();
         if text.is_empty() {
             text = labels.join("\n");
         } else {

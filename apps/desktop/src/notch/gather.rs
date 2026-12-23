@@ -6,7 +6,7 @@ use shhh_core::Channel;
 use shhh_core::model::AccountState;
 use shhh_store::Triage;
 
-use super::item::{Item, ItemId, Kind, Project, ProjectThread, Stand, ThreadState};
+use super::item::{Coordinator, Item, ItemId, Kind, Project, ProjectThread, Stand, ThreadState};
 use crate::model::{Activity, AccountView, Convo};
 use crate::ui::icons::Brand;
 
@@ -28,7 +28,8 @@ pub fn items(accounts: &[AccountView], convos: &[Convo]) -> Vec<Item> {
         .filter(|c| waiting(c) || c.failed || c.triage.stays() || now.saturating_sub(c.feed_at()) < LATELY_FOR)
         .map(|c| conversation(c, now))
         .collect();
-    projects(here().collect(), now, &mut all);
+    let connected = accounts.iter().any(|a| crate::connectors::by_account(&a.id).is_some_and(|s| s.id == "claude-projects"));
+    projects(here().collect(), connected, now, &mut all);
     all.extend(here().filter(|c| c.claude_project.is_none()).filter_map(|c| session(c, None, now)));
     all.sort_by_key(|it| std::cmp::Reverse((it.needs, it.at)));
     let needing = all.iter().take_while(|it| it.needs).count();
@@ -130,7 +131,8 @@ fn session(c: &Convo, project: Option<(&str, &str)>, now: u64) -> Option<Item> {
 }
 
 /// Claude Projects: one item each, and one for each of their threads that needs the person.
-fn projects(convos: Vec<&Convo>, now: u64, all: &mut Vec<Item>) {
+/// `connected`: whether the account their own chats come from is.
+fn projects(convos: Vec<&Convo>, connected: bool, now: u64, all: &mut Vec<Item>) {
     // Each project's coordinator conversation and threads, in first-seen order.
     let mut found: Vec<(&str, Option<&Convo>, Vec<&Convo>)> = Vec::new();
     for c in convos {
@@ -161,7 +163,14 @@ fn projects(convos: Vec<&Convo>, now: u64, all: &mut Vec<Item>) {
         threads.truncate(PROJECT_THREADS);
         let newest = threads.iter().chain(coordinator.iter()).max_by_key(|c| c.feed_at());
         let at = newest.map_or(0, |c| c.feed_at());
-        let project = Project { threads: threads.iter().map(|c| project_thread(c, now)).collect() };
+        let project = Project {
+            coordinator: match (coordinator, connected) {
+                (Some(_), _) => Coordinator::Here,
+                (None, false) => Coordinator::SignIn,
+                (None, true) => Coordinator::Unknown,
+            },
+            threads: threads.iter().map(|c| project_thread(c, now)).collect(),
+        };
         all.push(Item {
             id: ItemId::Project(key.into()),
             brand: Brand::of(Channel::Ai, "ai:claude-projects"),
@@ -186,16 +195,18 @@ fn project_thread(c: &Convo, now: u64) -> ProjectThread {
         state: match c.agent {
             _ if agent_needs(c) => ThreadState::WaitingOnYou,
             Some(Activity::Working) => ThreadState::Working,
+            Some(Activity::Resolved) => ThreadState::Resolved,
             _ => ThreadState::Idle,
         },
         age: crate::ui::time::age(c.last_activity, now),
         brand: c.brand(),
         thread: c.id.clone(),
         line: line(c),
+        progress: shhh_ai::activity::progress_in(&c.subtitle),
     }
 }
 
-/// A project in a line: "2 waiting on you, 3 working".
+/// A project in a line: "2 waiting on you, 3 working", or what its newest thread last said.
 pub fn summary(p: &Project) -> String {
     let mut parts = Vec::new();
     for (state, word) in [(ThreadState::WaitingOnYou, "waiting on you"), (ThreadState::Working, "working")] {
@@ -205,8 +216,7 @@ pub fn summary(p: &Project) -> String {
         }
     }
     if parts.is_empty() {
-        let n = p.threads.len();
-        parts.push(if n == 1 { "1 thread".to_owned() } else { format!("{n} threads") });
+        parts.push(p.threads.first().map_or_else(|| "No threads on this Mac".to_owned(), |t| format!("{}: {}", t.title, t.line)));
     }
     parts.join(", ")
 }

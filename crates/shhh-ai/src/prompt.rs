@@ -77,7 +77,8 @@ pub fn spoken(text: &str) -> String {
             let Some(gt) = after.find('>') else { break };
             let body = &after[gt + 1..];
             let Some(end) = body.find(&close) else { break };
-            let t = strip_tags(&body[..end]);
+            // The harness's own lines can lead the words inside the element too.
+            let t = unwrap_harness(&strip_tags(&body[..end]));
             if !t.is_empty() {
                 said.push(t);
             }
@@ -88,7 +89,9 @@ pub fn spoken(text: &str) -> String {
         }
     }
     if said.is_empty() {
-        strip_tags(text)
+        // A wake or a note from the harness that nobody spoke in.
+        let silent = ["<wake", "<system-note", "<coordinator-relay"].iter().any(|t| text.starts_with(t));
+        if silent { String::new() } else { strip_tags(text) }
     } else {
         said.join("\n\n")
     }
@@ -200,4 +203,23 @@ fn strip_tags(text: &str) -> String {
         .replace("&amp;", "&");
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
     lines.join("\n").split("\n\n\n").collect::<Vec<_>>().join("\n\n").trim().to_owned()
+}
+
+/// Text the agent or its harness put in the user's turn, not something the person typed.
+pub(crate) fn is_injected(text: &str) -> bool {
+    const TAGS: [&str; 12] = [
+        "This session is being continued from a previous conversation",
+        "The summarized conversation",
+        "Summary of the conversation so far",
+        "<command-",
+        "<local-command",
+        "<system-reminder>",
+        "<environment_context>",
+        "<user_instructions>",
+        "<user-prompt-submit-hook>",
+        "<bash-",
+        "Caveat: The messages below",
+        "[Request interrupted",
+    ];
+    TAGS.iter().any(|t| text.starts_with(t))
 }

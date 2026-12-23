@@ -26,6 +26,9 @@ for the crates. All commands run from the repository root.
     store and decides which need the person. `notch/act.rs`: sending, Archive and Later on an item,
     with undo (a sent reply waits five seconds in the outbox: `shhh_store`'s `held.rs`).
     `notch/page.rs`: what the right side shows for each kind of item.
+    `notch/project.rs`: a Claude Project and its threads (chat, checklist, pull requests and
+    artifacts); `shhh_ai::project_thread` reads those from a thread's transcript and the project's
+    chat. `notch/prose.rs`: an agent's markdown.
   - `src/prepare.rs`: gets each new message that isn't private ready with the person's AI account:
     what it asks, a reply to send with Return, options to pick (`shhh_core::Prepared`).
     `src/privacy.rs` keeps private conversations out of every AI, tool and agent; `/` has the

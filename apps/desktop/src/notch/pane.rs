@@ -4,13 +4,14 @@
 
 use rune::{Cursor, El, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text};
 
-use super::item::{Item, ItemId, Kind, Project, ThreadState};
-use super::look::{self, BLACK, BODY, HEADLINE, INK, LABEL, META, SAY, STRONG, TEXT, TITLE, faint, hover, key_cap, muted, pink, raised, soft};
+use super::item::{Item, ItemId, Kind};
+use super::look::{self, BLACK, BODY, HEADLINE, INK, LABEL, META, SAY, STRONG, TEXT, TITLE, faint, hover, key_cap, muted, raised, soft};
 use super::mode::Mode;
 use super::nav::Width;
 use super::page::Page;
+use super::prose::prose;
 use super::said::{Body, Said, Step};
-use super::{Notch, SignIn, compose, sign_in, steps};
+use super::{Notch, SignIn, compose, project, sign_in, steps};
 use crate::discord_md::plain;
 use crate::harness::asks::Ask;
 use crate::live::Reads;
@@ -71,10 +72,17 @@ fn opened(s: &Notch, page: &Page) -> El {
         .gap(10.0)
         .items_baseline()
         .child(text(page.who.clone()).font(TITLE).color(INK).shrink().truncate())
-        .child(text(page.source.clone()).font(BODY).color(muted()).shrink().truncate())
+        .child(source(page, kind))
         .child(spacer())
+        .child(match (&page.id, kind) {
+            (ItemId::Project(key), _) => project::on_the_web(key),
+            _ => el(),
+        })
         .child(text(item.as_deref().map_or_else(|| page.time.clone(), |it| it.time.clone())).font(META).color(faint()));
-    let talk = matches!(kind, Some(Kind::Conversation { mail: false, .. } | Kind::Shhh | Kind::Project(_)));
+    if let (ItemId::Project(key), Some(Kind::Project(p))) = (&page.id, kind) {
+        return col().key("page").w_full().grow(1.0).shrink().child(head).child(project::view(s, page, key, p));
+    }
+    let talk = matches!(kind, Some(Kind::Conversation { mail: false, .. } | Kind::Shhh));
     let scroll = if talk { ScrollSpec::stick_bottom() } else { ScrollSpec::default() };
     let mut body = col().key(format!("page-{}", page.id.row_key())).w_full().grow(1.0).shrink().px(22.0).pt(14.0).pb(16.0).scroll(scroll);
     if talk {
@@ -85,31 +93,40 @@ fn opened(s: &Notch, page: &Page) -> El {
         Some(Kind::Alert { why, .. }) => body.child(text(why.clone()).font(SAY).color(INK).wrap().max_w(MEASURE)),
         Some(Kind::Ask(ask)) => question(body, ask),
         Some(Kind::Shhh) => shhh(s, body),
-        Some(Kind::Project(p)) => project(bubbles(body, &page.lines), p),
         Some(Kind::Conversation { mail: true, .. }) => mail(body, &page.lines),
         Some(Kind::Conversation { .. }) => bubbles(body, &page.lines),
-        Some(Kind::Session { .. }) | None => {
+        Some(Kind::Session { .. } | Kind::Project(_)) | None => {
             let asks = item.as_deref().and_then(|it| it.prepared.as_ref()).filter(|p| p.needs).map(|p| &*p.ask);
-            agent(body, &page.lines, asks.unwrap_or_default(), s.width)
+            match s.project_shown() {
+                Some(key) if s.width == Width::Split => project::thread(s, body, page, asks.unwrap_or_default(), item.as_deref(), &key),
+                _ => agent(body, &page.lines, asks.unwrap_or_default(), s.width),
+            }
         }
     };
     if let Some(it) = item.as_deref() {
         body = options(s, body, it);
-        if let Kind::Session { project: Some(key), .. } = &it.kind
-            && let Some(p) = s.project(key)
-        {
-            body = threads(body, "The rest of the project", p, page.thread.as_ref());
-        }
     }
     col().key("page").w_full().grow(1.0).shrink().child(head).child(related(body, page))
 }
 
+/// Where it's from. A project's thread leads back to its project.
+fn source(page: &Page, kind: Option<&Kind>) -> El {
+    let from = text(page.source.clone()).font(BODY).color(muted()).shrink().truncate();
+    let Some(Kind::Session { project: Some(key), .. }) = kind else { return from };
+    let id = ItemId::Project(key.clone());
+    row().key("to-project").role("button").label(format!("Open the {}", page.source)).shrink().cursor(Cursor::Pointer).child(from).on_press(move |s: &mut Notch, tx: &mut Tx| {
+        s.select(Some(id.clone()), Reads::Now, tx);
+        s.focus(tx);
+    })
+}
+
 // ── Conversations ───────────────────────────────────────────────────────────────────────────
 
-fn bubble(key: String, said: &Said, now: u64) -> El {
+pub fn bubble(key: String, said: &Said, now: u64) -> El {
     let words = match &said.body {
         Body::Words(words) => words.clone(),
         Body::Step(step) => return steps::step(key, step, &when(said, now)),
+        Body::Plan(plan) => return project::checklist(plan, false),
     };
     let (fill, ink) = if said.mine { (look::mine(), look::dark()) } else { (look::theirs(), INK) };
     let bubble = el().max_w(BUBBLE).shrink().px(14.0).py(9.0).radius(16.0).fill(fill).child(text(words).font(TEXT).color(ink).selectable(true).wrap().shrink());
@@ -169,7 +186,7 @@ fn agent(body: El, lines: &[Said], asks: &str, width: Width) -> El {
     let (turn, waiting) = if turn.is_empty() { (lines, true) } else { (turn, false) };
     let last = turn.iter().rev().find_map(|l| match &l.body {
         Body::Words(words) => Some(plain(words)),
-        Body::Step(_) => None,
+        Body::Step(_) | Body::Plan(_) => None,
     });
     let last = last.unwrap_or_default();
     let (say, more) = if !asks.is_empty() {
@@ -193,7 +210,7 @@ fn agent(body: El, lines: &[Said], asks: &str, width: Width) -> El {
         .iter()
         .filter_map(|l| match &l.body {
             Body::Step(step) => Some((step, l.at)),
-            Body::Words(_) => None,
+            Body::Words(_) | Body::Plan(_) => None,
         })
         .collect();
     let from = done.len().saturating_sub(LAST_STEPS);
@@ -208,12 +225,16 @@ fn agent(body: El, lines: &[Said], asks: &str, width: Width) -> El {
 
 fn transcript(body: El, lines: &[Said]) -> El {
     let now = shhh_core::now_unix();
+    let plan = lines.iter().rposition(|l| matches!(l.body, Body::Plan(_)));
     lines.iter().enumerate().fold(body, |body, (i, said)| match &said.body {
+        // Each one replaces the one before.
+        Body::Plan(list) if plan == Some(i) => body.child(col().max_w(MEASURE).w_full().py(8.0).child(project::checklist(list, false))),
+        Body::Plan(_) => body,
         Body::Step(step) if !step.diff.is_empty() => body.child(steps::diff(format!("said-{i}"), step)),
         Body::Step(step) => body.child(steps::step(format!("said-{i}"), step, &when(said, now))),
         Body::Words(_) if said.mine => body.child(bubble(format!("said-{i}"), said, now)),
         Body::Words(words) => {
-            body.child(text(plain(words)).key(format!("said-{i}")).font(TEXT).color(INK).selectable(true).wrap().max_w(MEASURE).py(8.0))
+            body.child(col().key(format!("said-{i}")).w_full().max_w(MEASURE).py(8.0).child(prose(words, TEXT, INK)))
         }
     })
 }
@@ -247,43 +268,6 @@ fn options(s: &Notch, body: El, it: &Item) -> El {
             });
         body.child(card)
     })
-}
-
-fn project(body: El, p: &Project) -> El {
-    if p.threads.is_empty() {
-        return body.child(text("No threads of this project have run on this Mac.").font(BODY).color(muted()).pt(12.0));
-    }
-    threads(body, "Threads on this Mac", p, None)
-}
-
-/// A project's threads but `but`, the ones that need the person first.
-fn threads(body: El, title: &'static str, p: &Project, but: Option<&shhh_core::ThreadId>) -> El {
-    let rest: Vec<_> = p.shown().filter(|t| Some(&t.thread) != but).collect();
-    if rest.is_empty() {
-        return body;
-    }
-    let list = col().key("threads").w_full().pt(18.0).child(text(title).font(META).color(muted()).pb(4.0));
-    body.child(rest.into_iter().fold(list, |list, t| {
-        let ink = match t.state {
-            ThreadState::WaitingOnYou => pink(),
-            ThreadState::Working => look::blue(),
-            ThreadState::Idle => faint(),
-        };
-        let thread = t.thread.clone();
-        list.child(
-            link(format!("thread-{}", t.thread.0.replace('/', "|")), &t.title)
-                .child(text(t.title.clone()).font(BODY).color(soft()).shrink().truncate())
-                .child(spacer())
-                .child(text(t.state.label()).font(META).color(ink))
-                .child(text(t.age.clone()).font(META).color(faint()))
-                .on_press(move |s: &mut Notch, tx: &mut Tx| {
-                    if !s.open_project_thread(&thread) {
-                        s.select(Some(ItemId::Thread(thread.clone())), Reads::Now, tx);
-                    }
-                    s.focus(tx);
-                }),
-        )
-    }))
 }
 
 /// One line that opens something else.

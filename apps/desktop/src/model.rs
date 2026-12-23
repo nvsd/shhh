@@ -79,7 +79,7 @@ impl Convo {
     /// Whether the Inbox (and Unread) show it. Coding sessions live under AI and come to the
     /// Inbox only while they wait on you, so a busy day of agents doesn't bury people.
     pub fn in_inbox(&self) -> bool {
-        !self.away() && !matches!(self.agent, Some(Activity::Working | Activity::Idle))
+        !self.away() && !matches!(self.agent, Some(Activity::Working | Activity::Idle | Activity::Resolved))
     }
 
     /// Unread and not muted: what the list marks in signal colour.
@@ -525,6 +525,7 @@ impl Convo {
                 "working"
                     | "waiting on you"
                     | "idle"
+                    | "resolved"
                     | "Gemini Ultra"
                     | "gemini.google.com"
                     | "claude.ai"

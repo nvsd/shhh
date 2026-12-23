@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 
+use shhh_ai::project_thread::Progress;
 use shhh_core::{Prepared, ThreadId};
 use shhh_store::Triage;
 
@@ -129,6 +130,7 @@ impl Item {
 /// A Claude Project in the feed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Project {
+    pub coordinator: Coordinator,
     /// Newest first.
     pub threads: Vec<ProjectThread>,
 }
@@ -144,6 +146,16 @@ impl Project {
     }
 }
 
+/// Whether the project's own chat is here to read and write in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coordinator {
+    Here,
+    /// Connecting Claude Projects would bring it in.
+    SignIn,
+    /// Claude Projects is connected, and it hasn't come in.
+    Unknown,
+}
+
 /// One of a project's threads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectThread {
@@ -155,6 +167,8 @@ pub struct ProjectThread {
     pub thread: ThreadId,
     /// What it last said.
     pub line: String,
+    /// How far along its checklist it is.
+    pub progress: Option<Progress>,
 }
 
 /// The groups a project's threads show in, in this order.
@@ -163,16 +177,18 @@ pub enum ThreadState {
     WaitingOnYou,
     Working,
     Idle,
+    Resolved,
 }
 
 impl ThreadState {
-    pub const ALL: [ThreadState; 3] = [ThreadState::WaitingOnYou, ThreadState::Working, ThreadState::Idle];
+    pub const ALL: [ThreadState; 4] = [ThreadState::WaitingOnYou, ThreadState::Working, ThreadState::Idle, ThreadState::Resolved];
 
     pub fn label(self) -> &'static str {
         match self {
             ThreadState::WaitingOnYou => "Waiting on you",
             ThreadState::Working => "Working",
             ThreadState::Idle => "Idle",
+            ThreadState::Resolved => "Resolved",
         }
     }
 }
@@ -253,6 +269,12 @@ impl Notch {
             (ItemId::Project(k), Kind::Project(p)) if **k == *key => Some(p.as_ref()),
             _ => None,
         })
+    }
+
+    /// What the Claude Project `key` is called.
+    pub(super) fn project_name(&self, key: &str) -> String {
+        let named = |it: &&Item| matches!(&it.id, ItemId::Project(k) if **k == *key);
+        self.items.iter().find(named).map_or_else(|| "this project".to_owned(), |it| it.who.clone())
     }
 
     /// How many items need the person.

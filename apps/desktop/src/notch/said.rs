@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use shhh_ai::project_thread::{Checklist, is_plumbing};
+
 use crate::model::{Msg, MsgKind};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +20,8 @@ pub struct Said {
 pub enum Body {
     Words(String),
     Step(Step),
+    /// The checklist a project's thread keeps, as it wrote it then.
+    Plan(Checklist),
 }
 
 /// Something a coding agent did.
@@ -48,6 +52,8 @@ impl Said {
     /// `msg` as it shows, or nothing when it has no words. `group`: messages name their sender.
     pub fn read(msg: &Msg, group: bool) -> Option<Said> {
         let body = match (&msg.kind, shhh_ai::agents::tool_call(&msg.text)) {
+            (MsgKind::Tool, Some(t)) if is_plumbing(t.verb) => return None,
+            (MsgKind::Tool, Some(t)) if let Some(plan) = Checklist::of_call(t.verb, t.output) => Body::Plan(plan),
             (MsgKind::Tool, Some(t)) => Body::Step(Step {
                 verb: t.verb.into(),
                 detail: t.detail.into(),
@@ -73,6 +79,10 @@ impl Said {
         match &self.body {
             Body::Words(text) => Cow::Borrowed(text),
             Body::Step(step) => Cow::Owned(format!("{} {}", step.verb, step.detail)),
+            Body::Plan(plan) => {
+                let p = plan.progress();
+                Cow::Owned(format!("{} of {} {}", p.done, p.of, p.now))
+            }
         }
     }
 }

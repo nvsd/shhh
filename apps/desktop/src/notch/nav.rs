@@ -17,6 +17,24 @@ pub enum Width {
     Full,
 }
 
+/// What moving past the end of a list does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Stop,
+    /// On to the other end.
+    Round,
+}
+
+impl Ends {
+    /// The row `by` away from `at`, in a list of `len`.
+    fn row(self, at: usize, by: isize, len: usize) -> Option<usize> {
+        match self {
+            Ends::Stop => at.checked_add_signed(by).filter(|i| *i < len),
+            Ends::Round => at.checked_add(len)?.checked_add_signed(by)?.checked_rem(len),
+        }
+    }
+}
+
 impl Notch {
     /// Select `id`, or nothing: the list lights it and the pane opens it. One of a project's
     /// threads without a row of its own opens inside its project.
@@ -104,20 +122,20 @@ impl Notch {
     }
 
     /// Up or down: the project's threads while one is open, else the list.
-    pub(super) fn go_by(&mut self, by: isize, tx: &mut Tx) {
+    pub(super) fn go_by(&mut self, by: isize, ends: Ends, tx: &mut Tx) {
         if let [project, page] = self.pages.as_slice()
             && let ItemId::Project(key) = &project.id
         {
             let threads: Vec<_> = self.project(key).map(|p| p.shown().map(|t| t.thread.clone()).collect()).unwrap_or_default();
             let at = threads.iter().position(|t| Some(t) == page.thread.as_ref());
-            if let Some(next) = at.and_then(|at| at.checked_add_signed(by)).and_then(|i| threads.get(i)) {
+            if let Some(next) = at.and_then(|at| ends.row(at, by, threads.len())).and_then(|i| threads.get(i)) {
                 self.open_project_thread(next);
             }
             return;
         }
         let feed = self.timeline();
         let next = match self.marked_at(&feed) {
-            Some(at) => at.checked_add_signed(by).filter(|i| *i < feed.len()),
+            Some(at) => ends.row(at, by, feed.len()),
             None if by > 0 => Some(0),
             None => feed.len().checked_sub(1),
         };

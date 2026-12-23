@@ -48,8 +48,10 @@ pub fn step(mode: &mut Mode, event: Event) -> Option<Effect> {
 /// What a key means while letters are commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
-    /// Up or down the list.
+    /// Up or down the list, stopping at its ends.
     Move(isize),
+    /// Up or down the list, going round from one end to the other.
+    Cycle(isize),
     /// Further in: the full page, or a project's first thread.
     In,
     /// Back out one step.
@@ -76,12 +78,15 @@ impl Press {
     /// Whether holding the key repeats it. The rest act once per press, so a held key can't run
     /// through the list.
     pub fn repeats(self) -> bool {
-        matches!(self, Press::Move(_))
+        matches!(self, Press::Move(_) | Press::Cycle(_))
     }
 }
 
 /// Reads a key as a command.
 pub fn press(ev: &KeyEvent) -> Option<Press> {
+    if let Some(by) = crate::ctrl_np(ev) {
+        return Some(Press::Cycle(by as isize));
+    }
     Some(match &ev.key {
         Key::Enter if ev.mods.cmd => Press::Spend,
         Key::Enter => Press::Enter,

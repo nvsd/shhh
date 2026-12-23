@@ -12,7 +12,7 @@ for the crates. All commands run from the repository root.
   backend from a terminal).
   - `src/notch`: the island UI: everything that came in on the left (`list.rs`), the selected item on
     the right (`pane.rs`), and one bar (`bar.rs`) whose button says what Return does (`enter.rs`,
-    which also has the keys: j k l h, Return, i, /, s, d, u, v, q, Esc, 1 to 9, ?). `mode.rs` is
+    which also has the keys: j k l h, Ctrl+N and Ctrl+P, Return, i, /, s, d, u, v, q, Esc, 1 to 9, ?). `mode.rs` is
     whether keys move or type; `nav.rs` moves the selection; `window.rs` is the overlay, the
     shortcut that opens it from any app (⌥Space; `shortcut` in `choices.json`) and handing the
     keyboard back. Check changes headless: `shhh --demo --list-scenes`, then `--scene NAME --snap

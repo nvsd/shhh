@@ -41,10 +41,10 @@ pub mod ui;
 pub mod updater;
 pub use shhh_sync::web_window;
 
-/// Ctrl+N (`1`) or Ctrl+P (`-1`), the Emacs list keys. On macOS only, where Ctrl is not the
-/// shortcut key; elsewhere Ctrl+N stays New message.
+/// Ctrl+N (`1`) or Ctrl+P (`-1`): down and up a list.
 pub fn ctrl_np(ev: &KeyEvent) -> Option<i32> {
-    if !cfg!(target_os = "macos") || !ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+    // Off the Mac, Ctrl is the shortcut key too, so it says both.
+    if !ev.mods.ctrl || (cfg!(target_os = "macos") && ev.mods.cmd) || ev.mods.alt || ev.mods.shift {
         return None;
     }
     let c = match &ev.key {
